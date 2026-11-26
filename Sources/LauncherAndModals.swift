@@ -7,12 +7,14 @@ struct LauncherView: View {
     let onOptimizedScan: () -> Void
     let onFullScan: () -> Void
     let onOpenDashboard: () -> Void
-    let onImportPythonista: () -> Void
+    let onImportFiles: () -> Void
+    let onImportFolder: () -> Void
+    let onOpenInFilesApp: () -> Void
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
-                Spacer(minLength: 18)
+            VStack(spacing: 14) {
+                Spacer(minLength: 14)
                 Text("🎬 QFX Box Office Suite")
                     .font(.system(size: 24, weight: .bold))
                     .foregroundColor(Color(hex: "#F9FAFB"))
@@ -69,14 +71,46 @@ struct LauncherView: View {
                     action: onOpenDashboard
                 )
 
-                ActionCardButton(
-                    title: "📥 Import Pythonista Data",
-                    subtitle: "Import folders or JSON/CSV files from Pythonista 3 into QFXSuite",
-                    color: Color(hex: "#374151"),
-                    action: onImportPythonista
-                )
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button(action: onImportFiles) {
+                            Text("📄 Pick JSON/CSV")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .background(Color(hex: "#374151"))
+                                .cornerRadius(10)
+                        }
 
-                Spacer(minLength: 18)
+                        Button(action: onImportFolder) {
+                            Text("📁 Pick Folder")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .background(Color(hex: "#374151"))
+                                .cornerRadius(10)
+                        }
+                    }
+
+                    Button(action: onOpenInFilesApp) {
+                        Text("📂 Open QFXSuite Folder in Files App")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(Color(hex: "#93C5FD"))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 42)
+                            .background(Color(hex: "#1E293B"))
+                            .cornerRadius(10)
+                    }
+
+                    Text("For nested 'seat layout/' trees, tap 'Open QFXSuite Folder in Files App' and paste directly from Pythonista 3.")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                        .multilineTextAlignment(.center)
+                }
+
+                Spacer(minLength: 14)
             }
             .padding(.horizontal, 20)
             .frame(maxWidth: 480)
