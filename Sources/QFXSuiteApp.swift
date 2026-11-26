@@ -91,15 +91,13 @@ struct RootContainerView: View {
                 CalendarModalView(selectedDate: $targetDate, cachedDates: storage.availableDates)
                     .presentationDetents([.medium])
             }
-            // Direct File Importer (JSON / CSV / TXT) - No confirmationDialog collision
             .fileImporter(
                 isPresented: $isFileImporterPresented,
-                allowedContentTypes: [.json, .commaSeparatedText, .plainText],
+                allowedContentTypes: [.zip, .json, .commaSeparatedText, .plainText],
                 allowsMultipleSelection: true
             ) { result in
                 handleImportResult(result)
             }
-            // Direct Folder Importer (Works on iCloud Drive / Local Non-Sandboxed Folders)
             .fileImporter(
                 isPresented: $isFolderImporterPresented,
                 allowedContentTypes: [.folder],
