@@ -22,7 +22,7 @@ struct RootContainerView: View {
     @State private var targetDate: String = QFXHelpers.todayString()
     @State private var path: [AppRoute] = []
     @State private var showCalendar = false
-    @State private var isImporterPresented = false
+    @State private var showCopyPicker = false
     @State private var isImporting = false
     @State private var importAlertMsg: String?
 
@@ -57,21 +57,21 @@ struct RootContainerView: View {
                             path.append(.dashboard(initialDate: targetDate))
                         },
                         onImportFiles: {
-                            isImporterPresented = true
+                            showCopyPicker = true
                         },
                         onImportFolder: {
-                            isImporterPresented = true
+                            showCopyPicker = true
                         },
                         onOpenInFilesApp: {
-                            importAlertMsg = "Open Apple's 'Files' app → Browse → On My iPhone → QFXSuite, and paste your state/, seat layout/, and shows/ folders there. Then tap Reload in the Dashboard."
+                            importAlertMsg = "Compress your 'QFX' folder in Pythonista 3 into 'QFX.zip', then tap 'Pick JSON/CSV' and select 'QFX.zip'."
                         }
                     )
                 }
 
                 if isImporting {
-                    Color.black.opacity(0.6).ignoresSafeArea()
-                    ProgressView("Importing QFXSuite files...")
-                        .padding(20)
+                    Color.black.opacity(0.65).ignoresSafeArea()
+                    ProgressView("Extracting & importing QFX data...")
+                        .padding(22)
                         .background(Color(hex: "#131926"))
                         .cornerRadius(12)
                 }
@@ -90,13 +90,9 @@ struct RootContainerView: View {
                 CalendarModalView(selectedDate: $targetDate, cachedDates: storage.availableDates)
                     .presentationDetents([.medium])
             }
-            .fileImporter(
-                isPresented: $isImporterPresented,
-                allowedContentTypes: [.item],
-                allowsMultipleSelection: true
-            ) { result in
-                switch result {
-                case .success(let urls):
+            .sheet(isPresented: $showCopyPicker) {
+                CopyDocumentPicker { urls in
+                    showCopyPicker = false
                     guard !urls.isEmpty else { return }
                     isImporting = true
                     Task {
@@ -104,8 +100,6 @@ struct RootContainerView: View {
                         isImporting = false
                         importAlertMsg = msg
                     }
-                case .failure(let error):
-                    importAlertMsg = "Import error: \(error.localizedDescription)"
                 }
             }
             .alert("QFXSuite Import", isPresented: Binding(
@@ -120,6 +114,36 @@ struct RootContainerView: View {
                 storage.ensureBaseFoldersExist()
                 await storage.refreshCache()
             }
+        }
+    }
+}
+
+/// Uses asCopy: true so iOS immediately copies QFX.zip / JSON / CSV files into the app's sandbox
+struct CopyDocumentPicker: UIViewControllerRepresentable {
+    let onPick: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let types: [UTType] = [.zip, .archive, .json, .commaSeparatedText, .plainText]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: ([URL]) -> Void
+        init(onPick: @escaping ([URL]) -> Void) { self.onPick = onPick }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onPick(urls)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onPick([])
         }
     }
 }
