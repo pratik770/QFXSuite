@@ -84,7 +84,7 @@ struct LauncherView: View {
                         }
 
                         Button(action: onImportFolder) {
-                            Text("📁 Pick Folder")
+                            Text("🌐 Import URL")
                                 .font(.system(size: 14, weight: .bold))
                                 .foregroundColor(.white)
                                 .frame(maxWidth: .infinity)
@@ -95,19 +95,14 @@ struct LauncherView: View {
                     }
 
                     Button(action: onOpenInFilesApp) {
-                        Text("📂 Open QFXSuite Folder in Files App")
-                            .font(.system(size: 14, weight: .bold))
+                        Text("📂 Copy Folders via Files App (On My iPhone → QFXSuite)")
+                            .font(.system(size: 13, weight: .bold))
                             .foregroundColor(Color(hex: "#93C5FD"))
                             .frame(maxWidth: .infinity)
                             .frame(height: 42)
                             .background(Color(hex: "#1E293B"))
                             .cornerRadius(10)
                     }
-
-                    Text("For nested 'seat layout/' trees, tap 'Open QFXSuite Folder in Files App' and paste directly from Pythonista 3.")
-                        .font(.system(size: 11))
-                        .foregroundColor(Color(hex: "#9CA3AF"))
-                        .multilineTextAlignment(.center)
                 }
 
                 Spacer(minLength: 14)
@@ -184,6 +179,7 @@ struct ScanningProgressView: View {
 struct CalendarModalView: View {
     @Binding var selectedDate: String
     let cachedDates: Set<String>
+    var allowAllOption: Bool = false
     @Environment(\.dismiss) private var dismiss
 
     @State private var displayYear: Int = Calendar.current.component(.year, from: Date())
@@ -247,8 +243,21 @@ struct CalendarModalView: View {
                 .font(.system(size: 11))
                 .foregroundColor(Color(hex: "#9CA3AF"))
 
-            HStack(spacing: 10) {
-                Button("Today (\(QFXHelpers.todayString()))") {
+            HStack(spacing: 8) {
+                if allowAllOption {
+                    Button("All Dates") {
+                        selectedDate = "ALL"
+                        dismiss()
+                    }
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background(selectedDate == "ALL" ? Color(hex: "#2563EB") : Color(hex: "#374151"))
+                    .cornerRadius(8)
+                }
+
+                Button("Today") {
                     selectedDate = QFXHelpers.todayString()
                     dismiss()
                 }
@@ -262,7 +271,7 @@ struct CalendarModalView: View {
                 Button("Close") { dismiss() }
                     .font(.system(size: 13, weight: .bold))
                     .foregroundColor(Color(hex: "#D1D5DB"))
-                    .frame(width: 90, height: 36)
+                    .frame(width: 76, height: 36)
                     .background(Color(hex: "#1F2937"))
                     .cornerRadius(8)
             }
@@ -270,7 +279,10 @@ struct CalendarModalView: View {
         .padding(16)
         .background(Color(hex: "#131926").ignoresSafeArea())
         .onAppear {
-            let parts = selectedDate.split(separator: "-")
+            let anchorDate = (selectedDate == "ALL" || selectedDate.isEmpty)
+                ? (cachedDates.sorted(by: >).first ?? QFXHelpers.todayString())
+                : selectedDate
+            let parts = anchorDate.split(separator: "-")
             if parts.count == 3, let y = Int(parts[0]), let m = Int(parts[1]) {
                 displayYear = y
                 displayMonth = m
