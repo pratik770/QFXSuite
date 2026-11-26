@@ -152,10 +152,11 @@ struct AnalyticsView: View {
                         shows: shows,
                         sortMetric: sortMetric
                     )
-                default:
+                                default:
                     AnalyticsCitiesTab(
                         shows: shows,
-                        sortMetric: sortMetric
+                        sortMetric: sortMetric,
+                        onSelectShow: onSelectShow
                     )
                 }
             }
