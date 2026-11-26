@@ -1,20 +1,41 @@
 import SwiftUI
+import UIKit
 
 enum AnalyticsRangePreset: String, CaseIterable, Identifiable {
     case all = "All"
     case today = "Today"
     case weekly = "Weekly"
-    case last7 = "7D"
-    case last15 = "15D"
-    case last30 = "30D"
+    case monthly = "Monthly"
+    case last7 = "Last 7D"
+    case last15 = "Last 15D"
+    case last30 = "Last 30D"
 
     var id: String { rawValue }
+}
+
+enum AnalyticsSlotFilter: String, CaseIterable, Identifiable {
+    case all = "ALL"
+    case morning = "Morning (<12PM)"
+    case afternoon = "Afternoon (12-4PM)"
+    case evening = "Evening (4-8PM)"
+    case night = "Night (8PM+)"
+
+    var id: String { rawValue }
+
+    static func classify(timeStr: String) -> AnalyticsSlotFilter {
+        let mins = QFXHelpers.parseTimeMinutes(timeStr)
+        if mins < 12 * 60 { return .morning }
+        if mins < 16 * 60 { return .afternoon }
+        if mins < 20 * 60 { return .evening }
+        return .night
+    }
 }
 
 enum AnalyticsSortMetric: String, CaseIterable, Identifiable {
     case gross = "Gross"
     case sold = "Tickets"
     case occupancy = "Occ %"
+    case perShow = "Per Show"
 
     var id: String { rawValue }
 }
@@ -29,7 +50,15 @@ struct AnalyticsStatEntry: Identifiable {
     let bo: Int
     let onl: Int
     let shows: Int
+    let activeDays: Int
     let occ: Double
+
+    var grossPerShow: Double { shows > 0 ? gross / Double(shows) : 0.0 }
+    var atp: Int { sold > 0 ? Int((gross / Double(sold)).rounded()) : 0 }
+    var onlPct: Int {
+        let tot = bo + onl
+        return tot > 0 ? Int((Double(onl) / Double(tot) * 100.0).rounded()) : 0
+    }
 }
 
 struct AnalyticsDaySummary: Identifiable {
@@ -49,6 +78,21 @@ struct AnalyticsDaySummary: Identifiable {
 }
 
 enum AnalyticsAggregator {
+    /// Computes Day 1, Day 2, ... Day N index per movie across all cached dates
+    static func movieDayIndexMap(allShows: [ShowRecord]) -> [String: [String: Int]] {
+        let byMovie = Dictionary(grouping: allShows) { $0.movie.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var map: [String: [String: Int]] = [:]
+        for (movie, list) in byMovie where !movie.isEmpty {
+            let sortedDates = Array(Set(list.map(\.date))).sorted()
+            var dMap: [String: Int] = [:]
+            for (idx, d) in sortedDates.enumerated() {
+                dMap[d] = idx + 1
+            }
+            map[movie] = dMap
+        }
+        return map
+    }
+
     static func aggregate(
         shows: [ShowRecord],
         by keyPath: KeyPath<ShowRecord, String>,
@@ -106,6 +150,7 @@ enum AnalyticsAggregator {
             let cap = list.reduce(0) { $0 + $1.capacity }
             let bo = list.reduce(0) { $0 + $1.boxoffice_sold }
             let onl = list.reduce(0) { $0 + $1.online_sold }
+            let days = Set(list.map(\.date)).count
             let occ = cap > 0 ? (Double(sold) / Double(cap)) * 100.0 : 0.0
             return AnalyticsStatEntry(
                 key: key,
@@ -116,6 +161,7 @@ enum AnalyticsAggregator {
                 bo: bo,
                 onl: onl,
                 shows: list.count,
+                activeDays: days,
                 occ: occ
             )
         }.sorted { a, b in
@@ -126,12 +172,146 @@ enum AnalyticsAggregator {
                 return a.sold != b.sold ? a.sold > b.sold : a.gross > b.gross
             case .occupancy:
                 return a.occ != b.occ ? a.occ > b.occ : a.gross > b.gross
+            case .perShow:
+                return a.grossPerShow != b.grossPerShow ? a.grossPerShow > b.grossPerShow : a.gross > b.gross
             }
         }
     }
+
+    /// Renders a clean 4:5 (1080x1350) PNG executive summary card matching Card 4:5
+    @MainActor
+    static func renderExecutiveCard4x5(
+        titleRange: String,
+        dateSpan: String,
+        totalGross: Double,
+        totalNet: Double,
+        totalSold: Int,
+        totalCap: Int,
+        totalShows: Int,
+        totalBO: Int,
+        totalONL: Int,
+        topMovies: [AnalyticsStatEntry]
+    ) -> URL? {
+        let size = CGSize(width: 1080, height: 1350)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let img = renderer.image { ctx in
+            let cg = ctx.cgContext
+            UIColor(red: 0.043, green: 0.059, blue: 0.090, alpha: 1.0).setFill()
+            cg.fill(CGRect(origin: .zero, size: size))
+
+            // Header Card
+            let headerRect = CGRect(x: 48, y: 54, width: 984, height: 290)
+            let headerPath = UIBezierPath(roundedRect: headerRect, cornerRadius: 24)
+            UIColor(red: 0.075, green: 0.098, blue: 0.149, alpha: 1.0).setFill()
+            headerPath.fill()
+
+            let titleAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 34, weight: .bold),
+                .foregroundColor: UIColor.white
+            ]
+            "🎬 QFX BOX OFFICE ANALYTICS".draw(at: CGPoint(x: 80, y: 84), withAttributes: titleAttrs)
+
+            let subAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 22, weight: .semibold),
+                .foregroundColor: UIColor(red: 0.58, green: 0.77, blue: 0.99, alpha: 1.0)
+            ]
+            "\(titleRange) • \(dateSpan)".draw(at: CGPoint(x: 80, y: 134), withAttributes: subAttrs)
+
+            let grossAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 48, weight: .heavy),
+                .foregroundColor: UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 1.0)
+            ]
+            "NPR \(QFXHelpers.fmtNp(totalGross))".draw(at: CGPoint(x: 80, y: 184), withAttributes: grossAttrs)
+
+            let occ = totalCap > 0 ? Double(totalSold) / Double(totalCap) * 100.0 : 0.0
+            let atp = totalSold > 0 ? Int((totalGross / Double(totalSold)).rounded()) : 0
+            let kpiAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 22, weight: .medium),
+                .foregroundColor: UIColor(red: 0.82, green: 0.84, blue: 0.86, alpha: 1.0)
+            ]
+            "Net: NPR \(QFXHelpers.fmtNp(totalNet)) • \(QFXHelpers.fmtNp(totalSold))/\(QFXHelpers.fmtNp(totalCap)) (\(String(format: "%.1f", occ))%) • \(totalShows) shows • ATP \(atp)".draw(
+                at: CGPoint(x: 80, y: 254),
+                withAttributes: kpiAttrs
+            )
+
+            let chTot = max(1, totalBO + totalONL)
+            let onlPct = Int((Double(totalONL) / Double(chTot) * 100.0).rounded())
+            let boPct = 100 - onlPct
+            let chAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 22, weight: .bold),
+                .foregroundColor: UIColor(red: 0.38, green: 0.65, blue: 0.98, alpha: 1.0)
+            ]
+            "BO: \(QFXHelpers.fmtNp(totalBO)) (\(boPct)%)  vs  Online: \(QFXHelpers.fmtNp(totalONL)) (\(onlPct)%)".draw(
+                at: CGPoint(x: 80, y: 294),
+                withAttributes: chAttrs
+            )
+
+            // Top Movies List
+            let secAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 28, weight: .bold),
+                .foregroundColor: UIColor.white
+            ]
+            "Top Movies by Cumulative Gross".draw(at: CGPoint(x: 56, y: 384), withAttributes: secAttrs)
+
+            let maxGross = max(1.0, topMovies.first?.gross ?? 1.0)
+            var yPos: CGFloat = 440
+            for (idx, m) in topMovies.prefix(7).enumerated() {
+                let rowRect = CGRect(x: 48, y: yPos, width: 984, height: 112)
+                let rowPath = UIBezierPath(roundedRect: rowRect, cornerRadius: 16)
+                UIColor(red: 0.086, green: 0.106, blue: 0.149, alpha: 1.0).setFill()
+                rowPath.fill()
+
+                let share = totalGross > 0 ? (m.gross / totalGross) * 100.0 : 0.0
+                let nameStr = "#\(idx + 1) \(m.key) (\(String(format: "%.1f", share))% • \(m.activeDays)d)"
+                nameStr.draw(at: CGPoint(x: 74, y: yPos + 16), withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 24, weight: .bold),
+                    .foregroundColor: UIColor.white
+                ])
+
+                let valStr = "NPR \(QFXHelpers.fmtNp(m.gross))"
+                valStr.draw(at: CGPoint(x: 760, y: yPos + 16), withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 24, weight: .bold),
+                    .foregroundColor: UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 1.0)
+                ])
+
+                // Bar track
+                let trackRect = CGRect(x: 74, y: yPos + 54, width: 932, height: 14)
+                UIColor(red: 0.12, green: 0.16, blue: 0.22, alpha: 1.0).setFill()
+                UIBezierPath(roundedRect: trackRect, cornerRadius: 7).fill()
+
+                let fillW = max(12.0, 932.0 * CGFloat(m.gross / maxGross))
+                let fillRect = CGRect(x: 74, y: yPos + 54, width: fillW, height: 14)
+                UIColor(red: 0.06, green: 0.73, blue: 0.51, alpha: 1.0).setFill()
+                UIBezierPath(roundedRect: fillRect, cornerRadius: 7).fill()
+
+                let metaStr = "\(QFXHelpers.fmtNp(m.sold)) tix (\(String(format: "%.1f", m.occ))% occ) • \(m.shows) shows • ONL \(m.onlPct)%"
+                metaStr.draw(at: CGPoint(x: 74, y: yPos + 76), withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 19, weight: .regular),
+                    .foregroundColor: UIColor(red: 0.61, green: 0.64, blue: 0.69, alpha: 1.0)
+                ])
+
+                yPos += 124
+            }
+        }
+
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("QFX_Analytics_Card.png")
+        try? img.pngData()?.write(to: outURL)
+        return outURL
+    }
 }
 
-/// Native multi-day visual bar / stacked BO vs ONL chart matching QFXAnalytics TrendChartView
+/// Share sheet wrapper for Card 4:5 and CSV export
+struct ShareActivitySheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+/// Native multi-day visual bar / stacked BO vs ONL chart
 struct TrendChartView: View {
     let days: [AnalyticsDaySummary]
     var stackedChannels: Bool = false
@@ -194,11 +374,7 @@ struct TrendChartView: View {
                                         .foregroundColor(Color(hex: "#34D399"))
 
                                     RoundedRectangle(cornerRadius: 4)
-                                        .fill(LinearGradient(
-                                            colors: [Color(hex: "#8B5CF6"), Color(hex: "#3B82F6")],
-                                            startPoint: .top,
-                                            endPoint: .bottom
-                                        ))
+                                        .fill(Color(hex: "#10B981"))
                                         .frame(width: 22, height: CGFloat(barH))
                                 }
 
