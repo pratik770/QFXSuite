@@ -142,8 +142,17 @@ struct AnalyticsCalendarTab: View {
                 }
 
                 if let d = pickedCalDate, let st = dailyMap[d] {
+                    let dayShows = shows
+                        .filter { $0.date == d }
+                        .sorted { a, b in
+                            if a.cinema != b.cinema { return a.cinema < b.cinema }
+                            let ha = QFXHelpers.hallSortKey(a.hall), hb = QFXHelpers.hallSortKey(b.hall)
+                            if ha != hb { return ha < hb }
+                            return QFXHelpers.parseTimeMinutes(a.show_time) < QFXHelpers.parseTimeMinutes(b.show_time)
+                        }
+
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("📅 \(d) Summary")
+                        Text("📅 \(d) Summary (Tap a show for Seat Map)")
                             .font(.system(size: 14, weight: .bold))
                             .foregroundColor(Color(hex: "#93C5FD"))
                         Text("Gross: NPR \(QFXHelpers.fmtNp(st.gross)) • Net: NPR \(QFXHelpers.fmtNp(st.net))")
@@ -157,8 +166,30 @@ struct AnalyticsCalendarTab: View {
                     .padding(12)
                     .background(Color(hex: "#131926"))
                     .cornerRadius(10)
+
+                    LazyVStack(spacing: 6) {
+                        ForEach(dayShows) { s in
+                            Button {
+                                onSelectShow(s)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("\(s.cinema) • \(s.hall) • \(s.show_time) — \(s.movie)\(s.has_seat_snapshot ? " [SNAP]" : "")")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundColor(Color(hex: "#F3F4F6"))
+                                        .multilineTextAlignment(.leading)
+                                    Text("ID:\(s.ss_id) • \(QFXHelpers.fmtNp(s.sold))/\(QFXHelpers.fmtNp(s.capacity)) (\(String(format: "%.1f", s.occupancy_pct))%) • NPR \(QFXHelpers.fmtNp(s.gross_npr))")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Color(hex: "#9CA3AF"))
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(Color(hex: "#161B26"))
+                                .cornerRadius(8)
+                            }
+                        }
+                    }
                 } else {
-                    Text("Tap any highlighted green day to inspect daily gross, net, and BO vs Online totals.")
+                    Text("Tap any highlighted green day to inspect daily totals & open show seat maps.")
                         .font(.system(size: 11))
                         .foregroundColor(Color(hex: "#9CA3AF"))
                         .multilineTextAlignment(.center)
