@@ -1,4 +1,5 @@
 import SwiftUI
+import ZIPFoundation
 
 @MainActor
 final class QFXStorage: ObservableObject {
@@ -307,21 +308,16 @@ final class QFXStorage: ObservableObject {
                 guard fm.fileExists(atPath: pickedURL.path, isDirectory: &isDirectory) else { continue }
 
                 if isDirectory.boolValue {
-                    let folderName = pickedURL.lastPathComponent
-                    if validSubdirs.contains(folderName) {
-                        let destDir = root.appendingPathComponent(folderName, isDirectory: true)
-                        copiedFiles += Self.mergeDirectory(from: pickedURL, to: destDir, fm: fm)
-                    } else if let topItems = try? fm.contentsOfDirectory(at: pickedURL, includingPropertiesForKeys: [.isDirectoryKey]) {
-                        for item in topItems {
-                            let name = item.lastPathComponent
-                            let subIsDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                            if subIsDir && validSubdirs.contains(name) {
-                                let destDir = root.appendingPathComponent(name, isDirectory: true)
-                                copiedFiles += Self.mergeDirectory(from: item, to: destDir, fm: fm)
-                            } else if !subIsDir {
-                                copiedFiles += Self.routeSingleFile(item, intoRoot: root, fm: fm)
-                            }
-                        }
+                    copiedFiles += Self.importFolderContents(from: pickedURL, intoRoot: root, validSubdirs: validSubdirs, fm: fm)
+                } else if pickedURL.pathExtension.lowercased() == "zip" {
+                    let tempDir = fm.temporaryDirectory.appendingPathComponent("qfx_unzip_\(UUID().uuidString)", isDirectory: true)
+                    defer { try? fm.removeItem(at: tempDir) }
+                    do {
+                        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                        try fm.unzipItem(at: pickedURL, to: tempDir)
+                        copiedFiles += Self.importFolderContents(from: tempDir, intoRoot: root, validSubdirs: validSubdirs, fm: fm)
+                    } catch {
+                        continue
                     }
                 } else {
                     copiedFiles += Self.routeSingleFile(pickedURL, intoRoot: root, fm: fm)
@@ -331,12 +327,40 @@ final class QFXStorage: ObservableObject {
             if copiedFiles > 0 {
                 return "Imported \(copiedFiles) QFXSuite file(s)!"
             } else {
-                return "No matching QFXSuite files found. Tip: You can also paste folders directly into 'On My iPhone → QFXSuite' in the Files app."
+                return "No matching QFXSuite files found in selection."
             }
         }.value
 
         await refreshCache(force: true)
         return summary
+    }
+
+    nonisolated private static func importFolderContents(from folderURL: URL, intoRoot root: URL, validSubdirs: Set<String>, fm: FileManager) -> Int {
+        var count = 0
+        let folderName = folderURL.lastPathComponent
+        if validSubdirs.contains(folderName) {
+            let destDir = root.appendingPathComponent(folderName, isDirectory: true)
+            return Self.mergeDirectory(from: folderURL, to: destDir, fm: fm)
+        }
+        guard let topItems = try? fm.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: [.isDirectoryKey]) else {
+            return 0
+        }
+        for item in topItems {
+            let name = item.lastPathComponent
+            if name.hasPrefix(".") || name == "__MACOSX" { continue }
+            let subIsDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if subIsDir {
+                if validSubdirs.contains(name) {
+                    let destDir = root.appendingPathComponent(name, isDirectory: true)
+                    count += Self.mergeDirectory(from: item, to: destDir, fm: fm)
+                } else {
+                    count += Self.importFolderContents(from: item, intoRoot: root, validSubdirs: validSubdirs, fm: fm)
+                }
+            } else {
+                count += Self.routeSingleFile(item, intoRoot: root, fm: fm)
+            }
+        }
+        return count
     }
 
     nonisolated private static func routeSingleFile(_ fileURL: URL, intoRoot root: URL, fm: FileManager) -> Int {
