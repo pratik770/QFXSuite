@@ -2,70 +2,178 @@ import SwiftUI
 
 struct AnalyticsMoviesTab: View {
     let shows: [ShowRecord]
+    let allShowsForTrajectory: [ShowRecord]
     let totalGross: Double
     let sortMetric: AnalyticsSortMetric
 
+    @State private var trajectoryMovie: String? = nil
+
     var body: some View {
         let ranked = AnalyticsAggregator.aggregate(shows: shows, by: \.movie, sortBy: sortMetric)
-        let dailyTrend = AnalyticsAggregator.sortedDailyList(shows: shows)
+        let maxMovieGross = max(1.0, ranked.first?.gross ?? 1.0)
 
-        List {
-            if dailyTrend.count > 1 {
-                Section {
-                    TrendChartView(days: dailyTrend, stackedChannels: false)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                }
-            }
+        ScrollView {
+            VStack(spacing: 10) {
+                // Top Movies by Cumulative Gross (NPR) Bar Chart Card
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Top Movies by Cumulative Gross (NPR)")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                    Text("Tap any movie below for Day 1 / Day 2 / Day N trajectory")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
 
-            if ranked.isEmpty {
-                Text("No cached movie records match the current filters.")
-                    .font(.system(size: 13))
-                    .foregroundColor(Color(hex: "#9CA3AF"))
-                    .listRowBackground(Color(hex: "#161B26"))
-            } else {
-                ForEach(Array(ranked.enumerated()), id: \.element.id) { idx, item in
-                    let share = totalGross > 0 ? (item.gross / totalGross) * 100.0 : 0.0
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("#\(idx + 1) \(item.key)")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(Color(hex: "#F9FAFB"))
-                            Spacer()
-                            Text("\(String(format: "%.1f", share))% share")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundColor(Color(hex: "#A78BFA"))
-                        }
+                    if ranked.isEmpty {
+                        Text("No cached movie records match the current filters.")
+                            .font(.system(size: 12))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
+                            .padding(.vertical, 8)
+                    } else {
+                        ForEach(ranked.prefix(7)) { item in
+                            Button {
+                                trajectoryMovie = item.key
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text(item.key)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundColor(Color(hex: "#E5E7EB"))
+                                        .lineLimit(1)
+                                        .frame(width: 96, alignment: .leading)
 
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                RoundedRectangle(cornerRadius: 4).fill(Color(hex: "#1F2937"))
-                                RoundedRectangle(cornerRadius: 4)
-                                    .fill(Color(hex: "#7C3AED"))
-                                    .frame(width: max(4, geo.size.width * CGFloat(min(1.0, max(0.0, share / 100.0)))))
+                                    GeometryReader { geo in
+                                        ZStack(alignment: .leading) {
+                                            RoundedRectangle(cornerRadius: 4)
+                                                .fill(Color(hex: "#1F2937"))
+                                            RoundedRectangle(cornerRadius: 4)
+                                                .fill(Color(hex: "#10B981"))
+                                                .frame(width: max(5, geo.size.width * CGFloat(min(1.0, max(0.0, item.gross / maxMovieGross)))))
+                                        }
+                                    }
+                                    .frame(height: 12)
+
+                                    Text("NPR \(QFXHelpers.fmtNp(item.gross))")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundColor(Color(hex: "#D1D5DB"))
+                                        .lineLimit(1)
+                                        .frame(width: 104, alignment: .trailing)
+                                }
                             }
                         }
-                        .frame(height: 6)
-
-                        Text("NPR \(QFXHelpers.fmtNp(item.gross)) • \(QFXHelpers.fmtNp(item.sold))/\(QFXHelpers.fmtNp(item.cap)) (\(String(format: "%.1f", item.occ))%) • \(item.shows) shows")
-                            .font(.system(size: 11))
-                            .foregroundColor(Color(hex: "#9CA3AF"))
-
-                        if item.bo > 0 || item.onl > 0 {
-                            let totCh = item.bo + item.onl
-                            let onlPct = totCh > 0 ? Int((Double(item.onl) / Double(totCh) * 100.0).rounded()) : 0
-                            Text("BO: \(QFXHelpers.fmtNp(item.bo))  |  Online: \(QFXHelpers.fmtNp(item.onl)) (\(onlPct)%)")
-                                .font(.system(size: 11))
-                                .foregroundColor(Color(hex: "#60A5FA"))
-                        }
                     }
-                    .padding(.vertical, 4)
-                    .listRowBackground(Color(hex: "#161B26"))
+                }
+                .padding(12)
+                .background(Color(hex: "#131926"))
+                .cornerRadius(12)
+
+                // Detailed Ranked Movie Cards
+                ForEach(Array(ranked.enumerated()), id: \.element.id) { idx, item in
+                    let share = totalGross > 0 ? (item.gross / totalGross) * 100.0 : 0.0
+                    Button {
+                        trajectoryMovie = item.key
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("#\(idx + 1) \(item.key)  (\(String(format: "%.1f", share))% share • \(item.activeDays)d)")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .multilineTextAlignment(.leading)
+
+                                Text("NPR \(QFXHelpers.fmtNp(item.gross)) (\(QFXHelpers.fmtNp(item.grossPerShow))/show) • \(QFXHelpers.fmtNp(item.sold)) tix (\(String(format: "%.1f", item.occ))% occ) • ONL \(item.onlPct)%")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(Color(hex: "#9CA3AF"))
+                                    .multilineTextAlignment(.leading)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Color(hex: "#6B7280"))
+                        }
+                        .padding(12)
+                        .background(Color(hex: "#161B26"))
+                        .cornerRadius(10)
+                    }
+                }
+            }
+            .padding(.bottom, 16)
+        }
+        .sheet(isPresented: Binding(
+            get: { trajectoryMovie != nil },
+            set: { if !$0 { trajectoryMovie = nil } }
+        )) {
+            if let movie = trajectoryMovie {
+                MovieTrajectorySheet(movieName: movie, allShows: allShowsForTrajectory)
+                    .presentationDetents([.medium, .large])
+            }
+        }
+    }
+}
+
+struct MovieTrajectorySheet: View {
+    let movieName: String
+    let allShows: [ShowRecord]
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let movieShows = allShows.filter { $0.movie.trimmingCharacters(in: .whitespacesAndNewlines) == movieName }
+        let dailyList = AnalyticsAggregator.sortedDailyList(shows: movieShows)
+        let totalGross = movieShows.reduce(0.0) { $0 + $1.gross_npr }
+        let totalSold = movieShows.reduce(0) { $0 + $1.sold }
+
+        NavigationStack {
+            List {
+                Section {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Total Run: \(dailyList.count) day(s) • \(movieShows.count) shows")
+                            .font(.system(size: 12))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
+                        Text("Cumulative: NPR \(QFXHelpers.fmtNp(totalGross)) • \(QFXHelpers.fmtNp(totalSold)) tickets")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(Color(hex: "#34D399"))
+                    }
+                    .listRowBackground(Color(hex: "#131926"))
+                }
+
+                if dailyList.count > 1 {
+                    Section {
+                        TrendChartView(days: dailyList, stackedChannels: false)
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                    }
+                }
+
+                Section(header: Text("Day-by-Day Trajectory").foregroundColor(Color(hex: "#93C5FD"))) {
+                    ForEach(Array(dailyList.enumerated()), id: \.element.id) { idx, day in
+                        let totCh = day.bo + day.onl
+                        let onlPct = totCh > 0 ? Int((Double(day.onl) / Double(totCh) * 100.0).rounded()) : 0
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text("Day \(idx + 1) • \(day.date)")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(.white)
+                                Spacer()
+                                Text("NPR \(QFXHelpers.fmtNp(day.gross))")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(Color(hex: "#34D399"))
+                            }
+                            Text("\(QFXHelpers.fmtNp(day.sold))/\(QFXHelpers.fmtNp(day.cap)) tix (\(String(format: "%.1f", day.occupancy))%) • \(day.shows) shows • ONL \(onlPct)%")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(hex: "#9CA3AF"))
+                        }
+                        .listRowBackground(Color(hex: "#161B26"))
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(Color(hex: "#0B0F17").ignoresSafeArea())
+            .navigationTitle(movieName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
                 }
             }
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
     }
 }
 
