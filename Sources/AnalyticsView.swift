@@ -11,6 +11,7 @@ struct AnalyticsView: View {
     @State private var searchQuery: String = ""
     @State private var selectedTab: Int = 0
     @State private var pickedCalDate: String? = nil
+    @State private var copiedBanner = false
 
     var body: some View {
         VStack(spacing: 8) {
@@ -25,7 +26,7 @@ struct AnalyticsView: View {
             let distinctDays = Set(shows.map(\.date)).count
             let avgDailyGross = distinctDays > 0 ? totalGross / Double(distinctDays) : 0.0
 
-            // Top KPI Summary Card
+            // Top Executive KPI Card
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("NPR \(QFXHelpers.fmtNp(totalGross))")
@@ -53,7 +54,7 @@ struct AnalyticsView: View {
             .background(Color(hex: "#131926"))
             .cornerRadius(12)
 
-            // Date Range Presets
+            // Date Range Presets: All, Today, Weekly, 7D, 15D, 30D
             HStack(spacing: 5) {
                 ForEach(AnalyticsRangePreset.allCases) { preset in
                     Button {
@@ -119,7 +120,7 @@ struct AnalyticsView: View {
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
 
-            // 5 Modular Tabs
+            // 5 Tabs matching QFXAnalyticsApp
             Picker("Analytics Tab", selection: $selectedTab) {
                 Text("Movies").tag(0)
                 Text("Calendar").tag(1)
@@ -129,7 +130,6 @@ struct AnalyticsView: View {
             }
             .pickerStyle(.segmented)
 
-            // Tab View Router
             Group {
                 switch selectedTab {
                 case 0:
@@ -139,7 +139,7 @@ struct AnalyticsView: View {
                         sortMetric: sortMetric
                     )
                 case 1:
-                    AnalyticsCalendarTab(
+                    CalendarPanelView(
                         shows: shows,
                         availableDates: storage.availableDates,
                         pickedCalDate: $pickedCalDate,
@@ -152,7 +152,7 @@ struct AnalyticsView: View {
                         shows: shows,
                         sortMetric: sortMetric
                     )
-                                default:
+                default:
                     AnalyticsCitiesTab(
                         shows: shows,
                         sortMetric: sortMetric,
@@ -163,10 +163,13 @@ struct AnalyticsView: View {
         }
         .padding(.horizontal, 12)
         .background(Color(hex: "#0B0F17").ignoresSafeArea())
-        .navigationTitle("QFX Analytics")
+        .navigationTitle(copiedBanner ? "Copied Report!" : "QFX Analytics")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Copy") {
+                    copyAnalyticsReport(shows: filteredShows())
+                }
                 Button("Reset") {
                     rangePreset = .all
                     selectedCity = "ALL"
@@ -223,6 +226,32 @@ struct AnalyticsView: View {
                 if !hay.contains(q) { return false }
             }
             return true
+        }
+    }
+
+    private func copyAnalyticsReport(shows: [ShowRecord]) {
+        let totalGross = shows.reduce(0.0) { $0 + $1.gross_npr }
+        let totalNet = shows.reduce(0.0) { $0 + $1.net_npr }
+        let totalSold = shows.reduce(0) { $0 + $1.sold }
+        let totalCap = shows.reduce(0) { $0 + $1.capacity }
+        let totalBO = shows.reduce(0) { $0 + $1.boxoffice_sold }
+        let totalONL = shows.reduce(0) { $0 + $1.online_sold }
+        let occ = totalCap > 0 ? Double(totalSold) / Double(totalCap) * 100.0 : 0.0
+        let days = Set(shows.map(\.date)).count
+
+        var lines = [
+            "📈 QFX Analytics Report (\(rangePreset.rawValue) | City: \(selectedCity) | Movie: \(selectedMovie))",
+            "Days: \(days) | Shows: \(shows.count) | Tickets: \(QFXHelpers.fmtNp(totalSold))/\(QFXHelpers.fmtNp(totalCap)) (\(String(format: "%.1f", occ))%)",
+            "Gross: NPR \(QFXHelpers.fmtNp(totalGross)) | Net: NPR \(QFXHelpers.fmtNp(totalNet)) | BO: \(QFXHelpers.fmtNp(totalBO)) vs ONL: \(QFXHelpers.fmtNp(totalONL))",
+            ""
+        ]
+        for (idx, item) in AnalyticsAggregator.aggregate(shows: shows, by: \.movie, sortBy: sortMetric).enumerated() {
+            lines.append("\(idx + 1). \(item.key): NPR \(QFXHelpers.fmtNp(item.gross)) | \(QFXHelpers.fmtNp(item.sold)) tix (\(String(format: "%.1f", item.occ))%)")
+        }
+        UIPasteboard.general.string = lines.joined(separator: "\n")
+        copiedBanner = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            copiedBanner = false
         }
     }
 }
