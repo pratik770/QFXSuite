@@ -9,10 +9,18 @@ struct AnalyticsChannelTab: View {
         let totalBoth = totalBO + totalONL
         let boPct = totalBoth > 0 ? (Double(totalBO) / Double(totalBoth)) * 100.0 : 0.0
         let onlPct = totalBoth > 0 ? (Double(totalONL) / Double(totalBoth)) * 100.0 : 0.0
-
         let sortedChannels = computeChannelTotals()
+        let dailyTrend = AnalyticsAggregator.sortedDailyList(shows: shows)
 
         List {
+            if dailyTrend.count > 1 {
+                Section {
+                    TrendChartView(days: dailyTrend, stackedChannels: true)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                }
+            }
+
             Section {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
