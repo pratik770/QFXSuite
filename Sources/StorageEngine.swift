@@ -69,11 +69,11 @@ final class QFXStorage: ObservableObject {
             .appendingPathComponent("seat layout", isDirectory: true)
             .appendingPathComponent(QFXHelpers.sanitizeSegment(dateStr, fallback: "Unknown_Date"), isDirectory: true)
 
-        guard let enumerator = FileManager.default.enumerator(at: dateDir, includingPropertiesForKeys: [.fileSizeKey]) else {
+        guard let items = FileManager.default.enumerator(at: dateDir, includingPropertiesForKeys: [.fileSizeKey])?.allObjects as? [URL] else {
             return found
         }
         let regex = try? NSRegularExpression(pattern: #"\(([^()]+)\)_"#)
-        for case let fileURL as URL in enumerator where fileURL.pathExtension.lowercased() == "json" {
+        for fileURL in items where fileURL.pathExtension.lowercased() == "json" {
             let name = fileURL.lastPathComponent
             let nsName = name as NSString
             if let match = regex?.firstMatch(in: name, range: NSRange(location: 0, length: nsName.length)),
@@ -160,8 +160,8 @@ final class QFXStorage: ObservableObject {
                 for dURL in dateDirs where dURL.lastPathComponent.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
                     let dStr = dURL.lastPathComponent
                     var idSet = Set<String>()
-                    if let enumerator = fm.enumerator(at: dURL, includingPropertiesForKeys: nil) {
-                        for case let fURL as URL in enumerator where fURL.pathExtension.lowercased() == "json" {
+                    if let allItems = fm.enumerator(at: dURL, includingPropertiesForKeys: nil)?.allObjects as? [URL] {
+                        for fURL in allItems where fURL.pathExtension.lowercased() == "json" {
                             let name = fURL.lastPathComponent
                             let nsName = name as NSString
                             if let m = regex?.firstMatch(in: name, range: NSRange(location: 0, length: nsName.length)) {
@@ -297,6 +297,25 @@ final class QFXStorage: ObservableObject {
         return nil
     }
 
+    func importFromURL(_ urlString: String) async -> String {
+        guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return "Invalid URL."
+        }
+        do {
+            let (tempFileURL, response) = try await URLSession.shared.download(from: url)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                return "Server returned HTTP \(http.statusCode)"
+            }
+            let zipDest = FileManager.default.temporaryDirectory.appendingPathComponent("qfx_dl_\(UUID().uuidString).zip")
+            try? FileManager.default.removeItem(at: zipDest)
+            try FileManager.default.moveItem(at: tempFileURL, to: zipDest)
+            defer { try? FileManager.default.removeItem(at: zipDest) }
+            return await importPickedURLs([zipDest])
+        } catch {
+            return "Download failed: \(error.localizedDescription)"
+        }
+    }
+
     func importPickedURLs(_ urls: [URL]) async -> String {
         let root = self.rootDir
         let summary: String = await Task.detached(priority: .userInitiated) {
@@ -405,9 +424,9 @@ final class QFXStorage: ObservableObject {
     nonisolated private static func mergeDirectory(from srcDir: URL, to dstDir: URL, fm: FileManager) -> Int {
         var count = 0
         try? fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
-        guard let enumerator = fm.enumerator(at: srcDir, includingPropertiesForKeys: [.isDirectoryKey]) else { return 0 }
+        guard let allItems = fm.enumerator(at: srcDir, includingPropertiesForKeys: [.isDirectoryKey])?.allObjects as? [URL] else { return 0 }
         let basePath = srcDir.standardizedFileURL.path
-        for case let itemURL as URL in enumerator {
+        for itemURL in allItems {
             let itemPath = itemURL.standardizedFileURL.path
             guard itemPath.hasPrefix(basePath) else { continue }
             let relPath = String(itemPath.dropFirst(basePath.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
