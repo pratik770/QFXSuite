@@ -32,7 +32,8 @@ struct AnalyticsStatEntry: Identifiable {
     let occ: Double
 }
 
-struct AnalyticsDaySummary {
+struct AnalyticsDaySummary: Identifiable {
+    var id: String { date }
     let date: String
     let gross: Double
     let net: Double
@@ -90,6 +91,10 @@ enum AnalyticsAggregator {
         return result
     }
 
+    static func sortedDailyList(shows: [ShowRecord]) -> [AnalyticsDaySummary] {
+        dailySummaries(shows: shows).values.sorted { $0.date < $1.date }
+    }
+
     private static func buildEntries(
         from grouped: [String: [ShowRecord]],
         sortBy metric: AnalyticsSortMetric
@@ -123,5 +128,101 @@ enum AnalyticsAggregator {
                 return a.occ != b.occ ? a.occ > b.occ : a.gross > b.gross
             }
         }
+    }
+}
+
+/// Native multi-day visual bar / stacked BO vs ONL chart matching QFXAnalytics TrendChartView
+struct TrendChartView: View {
+    let days: [AnalyticsDaySummary]
+    var stackedChannels: Bool = false
+
+    var body: some View {
+        let visibleDays = Array(days.suffix(14))
+        let maxGross = max(1.0, visibleDays.map(\.gross).max() ?? 1.0)
+        let maxTix = max(1, visibleDays.map { max($0.sold, $0.bo + $0.onl) }.max() ?? 1)
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(stackedChannels ? "📊 Daily BO vs Online Ticket Trend" : "📈 Daily Gross Trend (Last \(visibleDays.count) Active Days)")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(Color(hex: "#93C5FD"))
+                Spacer()
+                if stackedChannels {
+                    HStack(spacing: 8) {
+                        Label("BO", systemImage: "circle.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(Color(hex: "#F59E0B"))
+                        Label("ONL", systemImage: "circle.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(Color(hex: "#10B981"))
+                    }
+                }
+            }
+
+            if visibleDays.isEmpty {
+                Text("No multi-day trend points available.")
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(hex: "#9CA3AF"))
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .bottom, spacing: 8) {
+                        ForEach(visibleDays) { d in
+                            VStack(spacing: 4) {
+                                if stackedChannels {
+                                    let tot = max(1, d.bo + d.onl)
+                                    let barH = max(8.0, (Double(tot) / Double(maxTix)) * 84.0)
+                                    let boRatio = Double(d.bo) / Double(tot)
+                                    let boH = barH * boRatio
+                                    let onlH = max(0.0, barH - boH)
+
+                                    Text("\(QFXHelpers.fmtNp(d.sold))")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundColor(Color(hex: "#D1D5DB"))
+
+                                    VStack(spacing: 1) {
+                                        RoundedRectangle(cornerRadius: 3)
+                                            .fill(Color(hex: "#10B981"))
+                                            .frame(width: 22, height: CGFloat(onlH))
+                                        RoundedRectangle(cornerRadius: 3)
+                                            .fill(Color(hex: "#F59E0B"))
+                                            .frame(width: 22, height: CGFloat(boH))
+                                    }
+                                } else {
+                                    let barH = max(8.0, (d.gross / maxGross) * 84.0)
+                                    Text(compactK(d.gross))
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundColor(Color(hex: "#34D399"))
+
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .fill(LinearGradient(
+                                            colors: [Color(hex: "#8B5CF6"), Color(hex: "#3B82F6")],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        ))
+                                        .frame(width: 22, height: CGFloat(barH))
+                                }
+
+                                Text(String(d.date.suffix(5)))
+                                    .font(.system(size: 9, design: .monospaced))
+                                    .foregroundColor(Color(hex: "#9CA3AF"))
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+            }
+        }
+        .padding(12)
+        .background(Color(hex: "#131926"))
+        .cornerRadius(12)
+    }
+
+    private func compactK(_ val: Double) -> String {
+        if val >= 100_000 {
+            return String(format: "%.1fL", val / 100_000.0)
+        } else if val >= 1_000 {
+            return String(format: "%.0fk", val / 1_000.0)
+        }
+        return "\(Int(val.rounded()))"
     }
 }
