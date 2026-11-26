@@ -127,9 +127,11 @@ struct AnalyticsCinemasTab: View {
 struct AnalyticsCitiesTab: View {
     let shows: [ShowRecord]
     let sortMetric: AnalyticsSortMetric
+    let onSelectShow: (ShowRecord) -> Void
 
     @AppStorage("qfx_watched_city") private var watchedCity: String = "Narayanghat"
     @State private var cityWatchInput: String = ""
+    @State private var expandedCinema: String? = nil
 
     var body: some View {
         let ranked = AnalyticsAggregator.aggregate(shows: shows, by: \.city, sortBy: sortMetric)
@@ -138,7 +140,7 @@ struct AnalyticsCitiesTab: View {
         let watchedCinemas = AnalyticsAggregator.aggregate(shows: watchedShows, by: \.cinema, sortBy: sortMetric)
 
         List {
-            Section(header: Text("City Watchlist (All Cinemas in Target City)").foregroundColor(Color(hex: "#A78BFA"))) {
+            Section(header: Text("City Watchlist (Tap Cinema for Shows & Seat Maps)").foregroundColor(Color(hex: "#A78BFA"))) {
                 HStack(spacing: 8) {
                     TextField("Enter city (e.g. Narayanghat)", text: $cityWatchInput)
                         .font(.system(size: 13))
@@ -151,6 +153,7 @@ struct AnalyticsCitiesTab: View {
                         let cleaned = cityWatchInput.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !cleaned.isEmpty {
                             watchedCity = cleaned
+                            expandedCinema = nil
                         }
                     }
                     .font(.system(size: 12, weight: .bold))
@@ -169,15 +172,50 @@ struct AnalyticsCitiesTab: View {
                         .listRowBackground(Color(hex: "#161B26"))
                 } else {
                     ForEach(watchedCinemas) { item in
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("📍 \(item.key)")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(Color(hex: "#34D399"))
-                            Text("NPR \(QFXHelpers.fmtNp(item.gross)) • \(QFXHelpers.fmtNp(item.sold))/\(QFXHelpers.fmtNp(item.cap)) (\(String(format: "%.1f", item.occ))%) • \(item.shows) shows")
-                                .font(.system(size: 11))
-                                .foregroundColor(Color(hex: "#D1D5DB"))
+                        Button {
+                            expandedCinema = (expandedCinema == item.key) ? nil : item.key
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text("📍 \(item.key)")
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundColor(Color(hex: "#34D399"))
+                                    Spacer()
+                                    Text(expandedCinema == item.key ? "▲" : "▼")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Color(hex: "#9CA3AF"))
+                                }
+                                Text("NPR \(QFXHelpers.fmtNp(item.gross)) • \(QFXHelpers.fmtNp(item.sold))/\(QFXHelpers.fmtNp(item.cap)) (\(String(format: "%.1f", item.occ))%) • \(item.shows) shows")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(Color(hex: "#D1D5DB"))
+                            }
                         }
                         .listRowBackground(Color(hex: "#161B26"))
+
+                        if expandedCinema == item.key {
+                            let cinemaShows = watchedShows
+                                .filter { $0.cinema == item.key }
+                                .sorted { a, b in
+                                    if a.date != b.date { return a.date > b.date }
+                                    return QFXHelpers.parseTimeMinutes(a.show_time) < QFXHelpers.parseTimeMinutes(b.show_time)
+                                }
+
+                            ForEach(cinemaShows) { s in
+                                Button {
+                                    onSelectShow(s)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("   🎬 \(s.date) • \(s.hall) • \(s.show_time) — \(s.movie)\(s.has_seat_snapshot ? " [SNAP]" : "")")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundColor(Color(hex: "#93C5FD"))
+                                        Text("      \(QFXHelpers.fmtNp(s.sold))/\(QFXHelpers.fmtNp(s.capacity)) (\(String(format: "%.1f", s.occupancy_pct))%) • NPR \(QFXHelpers.fmtNp(s.gross_npr))")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(Color(hex: "#9CA3AF"))
+                                    }
+                                }
+                                .listRowBackground(Color(hex: "#111827"))
+                            }
+                        }
                     }
                 }
             }
