@@ -374,8 +374,11 @@ enum QFXHelpers {
             guard let colonIdx = sub.lastIndex(of: ":") else { continue }
             let k = String(sub[..<colonIdx]).trimmingCharacters(in: .whitespaces)
             let vStr = String(sub[sub.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: "")
-            if !k.isEmpty, let cnt = Int(Double(vStr) ?? 0), cnt > 0 {
-                out[k, default: 0] += cnt
+            if !k.isEmpty, let parsedVal = Double(vStr) {
+                let cnt = Int(parsedVal)
+                if cnt > 0 {
+                    out[k, default: 0] += cnt
+                }
             }
         }
         return out
