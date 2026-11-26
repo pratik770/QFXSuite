@@ -11,6 +11,7 @@ struct DashboardView: View {
     @State private var statusFilter: String = "ALL"
     @State private var searchQuery: String = ""
     @State private var tabIndex: Int = 0
+    @State private var showDateCalendar = false
     @State private var showCopyPicker = false
     @State private var isImporting = false
     @State private var importAlertMsg: String?
@@ -59,11 +60,14 @@ struct DashboardView: View {
                 .cornerRadius(12)
 
                 HStack(spacing: 6) {
-                    Menu {
-                        Button("ALL") { selectedDate = "ALL" }
-                        ForEach(validDates(), id: \.self) { d in Button(d) { selectedDate = d } }
+                    // Interactive Calendar Button for Date Filter
+                    Button {
+                        showDateCalendar = true
                     } label: {
-                        FilterChipLabel(title: selectedDate == "ALL" ? "Date: ALL" : selectedDate, active: selectedDate != "ALL")
+                        FilterChipLabel(
+                            title: selectedDate == "ALL" ? "📅 All" : "📅 \(selectedDate.suffix(5))",
+                            active: selectedDate != "ALL"
+                        )
                     }
 
                     Menu {
@@ -189,6 +193,14 @@ struct DashboardView: View {
                 }
                 Button("Import") { showCopyPicker = true }
             }
+        }
+        .sheet(isPresented: $showDateCalendar) {
+            CalendarModalView(
+                selectedDate: $selectedDate,
+                cachedDates: storage.availableDates,
+                allowAllOption: true
+            )
+            .presentationDetents([.medium])
         }
         .sheet(isPresented: $showCopyPicker) {
             CopyDocumentPicker { urls in
