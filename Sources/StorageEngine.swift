@@ -13,12 +13,11 @@ final class QFXStorage: ObservableObject {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
-        func ensureBaseFoldersExist() {
+    func ensureBaseFoldersExist() {
         let fm = FileManager.default
         for sub in QFXConfig.exportSubdirs.values {
             try? fm.createDirectory(at: rootDir.appendingPathComponent(sub, isDirectory: true), withIntermediateDirectories: true)
         }
-        // Write a marker file so iOS Files app immediately shows 'On My iPhone -> QFXSuite'
         let marker = rootDir.appendingPathComponent("QFXSuite_Ready.txt")
         if !fm.fileExists(atPath: marker.path) {
             try? "Place state/, seat layout/, and shows/ folders here.".data(using: .utf8)?.write(to: marker)
