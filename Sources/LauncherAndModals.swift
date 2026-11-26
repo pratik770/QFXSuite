@@ -3,10 +3,12 @@ import SwiftUI
 struct LauncherView: View {
     @Binding var targetDate: String
     let cachedShowCount: Int
+    let cachedDateCount: Int
     let onOpenCalendar: () -> Void
     let onOptimizedScan: () -> Void
     let onFullScan: () -> Void
     let onOpenDashboard: () -> Void
+    let onOpenAnalytics: () -> Void
     let onImportFiles: () -> Void
     let onImportFolder: () -> Void
     let onOpenInFilesApp: () -> Void
@@ -19,7 +21,7 @@ struct LauncherView: View {
                     .font(.system(size: 24, weight: .bold))
                     .foregroundColor(Color(hex: "#F9FAFB"))
 
-                Text("Select target date via calendar, run scan, or open cached dashboard")
+                Text("Select target date via calendar, run scan, or open dashboard & analytics")
                     .font(.system(size: 13))
                     .foregroundColor(Color(hex: "#9CA3AF"))
                     .multilineTextAlignment(.center)
@@ -69,6 +71,13 @@ struct LauncherView: View {
                     subtitle: "Browse cached box office reports, channels & tap shows for live/cached seat map",
                     color: Color(hex: "#2563EB"),
                     action: onOpenDashboard
+                )
+
+                ActionCardButton(
+                    title: "📈 QFX Analytics (\(cachedDateCount) days)",
+                    subtitle: "Multi-day trends, calendar heatmap, BO vs Online split, Cinema & City rankings",
+                    color: Color(hex: "#7C3AED"),
+                    action: onOpenAnalytics
                 )
 
                 VStack(spacing: 8) {
