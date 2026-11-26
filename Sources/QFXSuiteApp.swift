@@ -11,6 +11,7 @@ enum QFXConfig {
     static let movieShowsURL = "\(baseAPI)/movie-shows"
     static let seatLayoutURL = "\(baseAPI)/seat-layout"
     static let optimizedGraceMinutes = 30
+    static let batchConcurrency = 4
     static let defaultAuthToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ0b2tlbiI6IjBmZDc1OWM2LTczMTYtNDdlZi1iZmYyLTg3ZWYwNTYxYWUxMCIsImlhdCI6MTc2MDQ3MDMzMX0.wkfUdwL5dZB3iPf_JeaLNI1GvtzqAXBntuu1AAtkwLk"
 
     static let exportSubdirs: [String: String] = [
@@ -170,7 +171,6 @@ struct ShowRecord: Codable, Identifiable, Hashable {
     var occupancy_pct: Double
     var discovery_url: String
 
-    // Transient runtime snapshot before writing to seat layout/
     var transient_snapshot: [SeatItem]? = nil
 
     enum CodingKeys: String, CodingKey {
@@ -239,8 +239,24 @@ struct ShowRecord: Codable, Identifiable, Hashable {
     }
 }
 
-// MARK: - Formatting & Domain Helpers (1:1 with qfxsuite.py)
+// MARK: - Formatting & Domain Helpers (Cached Formatters for Speed)
 enum QFXHelpers {
+    private static let ymdFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+        return df
+    }()
+
+    private static let timeFormatters: [DateFormatter] = {
+        ["h:mm a", "h:mma", "HH:mm:ss", "HH:mm"].map { fmt in
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.dateFormat = fmt
+            return df
+        }
+    }()
+
     static func fmtNp(_ num: Double) -> String {
         let val = Int(num.rounded())
         let neg = val < 0
@@ -257,9 +273,7 @@ enum QFXHelpers {
         return (neg ? "-" : "") + groups.reversed().joined(separator: ",") + "," + last3
     }
 
-    static func fmtNp(_ num: Int) -> String {
-        fmtNp(Double(num))
-    }
+    static func fmtNp(_ num: Int) -> String { fmtNp(Double(num)) }
 
     static func sanitizeSegment(_ text: String?, fallback: String = "Unknown", isTime: Bool = false) -> String {
         var val = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -272,11 +286,7 @@ enum QFXHelpers {
 
     static func parseTimeMinutes(_ timeStr: String) -> Int {
         let t = timeStr.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let formats = ["h:mm a", "h:mma", "HH:mm:ss", "HH:mm"]
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        for f in formats {
-            df.dateFormat = f
+        for df in timeFormatters {
             if let dt = df.date(from: t) {
                 let comps = Calendar.current.dateComponents([.hour, .minute], from: dt)
                 return (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
@@ -286,18 +296,11 @@ enum QFXHelpers {
     }
 
     static func todayString() -> String {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM-dd"
-        return df.string(from: Date())
+        ymdFormatter.string(from: Date())
     }
 
     static func isShowStarted(dateStr: String, timeStr: String, now: Date = Date()) -> Bool {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM-dd"
-        guard let showDate = df.date(from: String(dateStr.prefix(10))) else { return false }
-
+        guard let showDate = ymdFormatter.date(from: String(dateStr.prefix(10))) else { return false }
         let cal = Calendar.current
         let todayStart = cal.startOfDay(for: now)
         let showDayStart = cal.startOfDay(for: showDate)
@@ -313,11 +316,7 @@ enum QFXHelpers {
     }
 
     static func isShowFinalized(dateStr: String, timeStr: String, now: Date = Date(), graceMinutes: Int = QFXConfig.optimizedGraceMinutes) -> Bool {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM-dd"
-        guard let showDate = df.date(from: String(dateStr.prefix(10))) else { return false }
-
+        guard let showDate = ymdFormatter.date(from: String(dateStr.prefix(10))) else { return false }
         let cal = Calendar.current
         let mins = parseTimeMinutes(timeStr)
         if mins == 9999 {
@@ -350,12 +349,8 @@ enum QFXHelpers {
         let ch = channelName.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let cid = (channelId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let col = bookingColor.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if ch == "BOXOFFICE" || cid == "4" || col == "#ff3131" {
-            return "BOXOFFICE"
-        }
-        if !ch.isEmpty || !cid.isEmpty || col == "#0e4e91" {
-            return "ONLINE"
-        }
+        if ch == "BOXOFFICE" || cid == "4" || col == "#ff3131" { return "BOXOFFICE" }
+        if !ch.isEmpty || !cid.isEmpty || col == "#0e4e91" { return "ONLINE" }
         return "UNKNOWN"
     }
 
@@ -373,7 +368,9 @@ enum QFXHelpers {
             let sub = part.trimmingCharacters(in: .whitespaces)
             guard let colonIdx = sub.lastIndex(of: ":") else { continue }
             let k = String(sub[..<colonIdx]).trimmingCharacters(in: .whitespaces)
-            let vStr = String(sub[sub.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: "")
+            let vStr = String(sub[sub.index(after: colonIdx)...])
+                .trimmingCharacters(in: .whitespaces)
+                .replacingOccurrences(of: ",", with: "")
             if !k.isEmpty, let parsedVal = Double(vStr) {
                 let cnt = Int(parsedVal)
                 if cnt > 0 {
@@ -406,12 +403,24 @@ enum QFXHelpers {
     }
 }
 
-// MARK: - Storage Engine (Documents Subfolders, CSV Fallback, & Folder Importer)
-final class QFXStorage {
+// MARK: - Storage Engine (In-Memory Cache + Multi-Mode Importer)
+@MainActor
+final class QFXStorage: ObservableObject {
     static let shared = QFXStorage()
+
+    @Published private(set) var cachedShowsList: [ShowRecord] = []
+    @Published private(set) var availableDates: Set<String> = []
+    private var isCacheLoaded = false
 
     var rootDir: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    func ensureBaseFoldersExist() {
+        let fm = FileManager.default
+        for sub in QFXConfig.exportSubdirs.values {
+            try? fm.createDirectory(at: rootDir.appendingPathComponent(sub, isDirectory: true), withIntermediateDirectories: true)
+        }
     }
 
     func exportURL(category: String, filename: String) -> URL {
@@ -463,7 +472,7 @@ final class QFXStorage {
             return found
         }
         let regex = try? NSRegularExpression(pattern: #"\(([^()]+)\)_"#)
-        for case let fileURL as URL in enumerator where fileURL.pathExtension == "json" {
+        for case let fileURL as URL in enumerator where fileURL.pathExtension.lowercased() == "json" {
             let name = fileURL.lastPathComponent
             let nsName = name as NSString
             if let match = regex?.firstMatch(in: name, range: NSRange(location: 0, length: nsName.length)),
@@ -473,32 +482,6 @@ final class QFXStorage {
             }
         }
         return found
-    }
-
-    func cachedDates() -> Set<String> {
-        var dates = Set<String>()
-        let fm = FileManager.default
-        let scanDirs = [
-            rootDir,
-            rootDir.appendingPathComponent("state", isDirectory: true),
-            rootDir.appendingPathComponent("shows", isDirectory: true)
-        ]
-        for dir in scanDirs {
-            if let files = try? fm.contentsOfDirectory(atPath: dir.path) {
-                for f in files where f.hasPrefix("qfxb_state_") || f.hasPrefix("qfxb_shows_") {
-                    if let r = f.range(of: #"\d{4}-\d{2}-\d{2}"#, options: .regularExpression) {
-                        dates.insert(String(f[r]))
-                    }
-                }
-            }
-        }
-        let layoutRoot = rootDir.appendingPathComponent("seat layout", isDirectory: true)
-        if let dirs = try? fm.contentsOfDirectory(atPath: layoutRoot.path) {
-            for d in dirs where d.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
-                dates.insert(d)
-            }
-        }
-        return dates
     }
 
     func loadDailyState(date: String) -> [String: ShowRecord] {
@@ -515,77 +498,105 @@ final class QFXStorage {
         return [:]
     }
 
-    func loadAllCachedShows() -> [ShowRecord] {
-        var records: [String: ShowRecord] = [:]
-        let fm = FileManager.default
+    func refreshCache(force: Bool = false) async {
+        if isCacheLoaded && !force { return }
+        let root = self.rootDir
 
-        // 1. Load state/qfxb_state_*.json and root qfxb_state_*.json
-        let stateDirs = [
-            rootDir.appendingPathComponent("state", isDirectory: true),
-            rootDir
-        ]
-        for dir in stateDirs {
-            guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
-            for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
-                where file.lastPathComponent.hasPrefix("qfxb_state_") && file.pathExtension == "json" {
-                if let data = try? Data(contentsOf: file),
-                   let dict = try? JSONDecoder().decode([String: ShowRecord].self, from: data) {
-                    let fallbackDate = String(file.lastPathComponent.dropFirst(11).prefix(10))
-                    for (sidKey, var item) in dict {
-                        if item.date.isEmpty { item.date = fallbackDate }
-                        if item.ss_id.isEmpty { item.ss_id = sidKey }
-                        if item.channel_counts.isEmpty && !item.channel_breakdown.isEmpty {
-                            item.channel_counts = QFXHelpers.parseChannelBreakdownString(item.channel_breakdown)
-                        }
-                        if item.occupancy_pct == 0 && item.capacity > 0 {
-                            item.occupancy_pct = (Double(item.sold) / Double(item.capacity) * 1000).rounded() / 10
-                        }
-                        records["\(item.date)_\(item.ss_id)"] = item
-                    }
-                }
-            }
-        }
+        let loaded: [ShowRecord] = await Task.detached(priority: .userInitiated) {
+            var records: [String: ShowRecord] = [:]
+            let fm = FileManager.default
 
-        // 2. Fallback: Load shows/qfxb_shows_*.csv and root qfxb_shows_*.csv for CSV-only dates
-        let csvDirs = [
-            rootDir.appendingPathComponent("shows", isDirectory: true),
-            rootDir
-        ]
-        for dir in csvDirs {
-            guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
-            for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
-                where file.lastPathComponent.hasPrefix("qfxb_shows_") && file.pathExtension == "csv" {
-                if let content = try? String(contentsOf: file, encoding: .utf8) {
-                    let fallbackDate = String(file.lastPathComponent.dropFirst(11).prefix(10))
-                    for row in parseShowsCSV(content, fallbackDate: fallbackDate) {
-                        let key = "\(row.date)_\(row.ss_id)"
-                        if records[key] == nil {
-                            records[key] = row
+            let stateDirs = [
+                root.appendingPathComponent("state", isDirectory: true),
+                root
+            ]
+            for dir in stateDirs {
+                guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
+                for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+                    where file.lastPathComponent.hasPrefix("qfxb_state_") && file.pathExtension.lowercased() == "json" {
+                    if let data = try? Data(contentsOf: file),
+                       let dict = try? JSONDecoder().decode([String: ShowRecord].self, from: data) {
+                        let fallbackDate = String(file.lastPathComponent.dropFirst(11).prefix(10))
+                        for (sidKey, var item) in dict {
+                            if item.date.isEmpty { item.date = fallbackDate }
+                            if item.ss_id.isEmpty { item.ss_id = sidKey }
+                            if item.channel_counts.isEmpty && !item.channel_breakdown.isEmpty {
+                                item.channel_counts = QFXHelpers.parseChannelBreakdownString(item.channel_breakdown)
+                            }
+                            if item.occupancy_pct == 0 && item.capacity > 0 {
+                                item.occupancy_pct = (Double(item.sold) / Double(item.capacity) * 1000).rounded() / 10
+                            }
+                            records["\(item.date)_\(item.ss_id)"] = item
                         }
                     }
                 }
             }
-        }
 
-        // 3. Index seat layout/ snapshots across all dates
-        var layoutCacheByDate: [String: [String: URL]] = [:]
-        for key in records.keys {
-            guard var item = records[key] else { continue }
-            let idx = layoutCacheByDate[item.date] ?? {
-                let scanned = indexSeatLayoutIDs(for: item.date)
-                layoutCacheByDate[item.date] = scanned
-                return scanned
-            }()
-            if idx[item.ss_id] != nil {
-                item.has_seat_snapshot = true
-                records[key] = item
+            let csvDirs = [
+                root.appendingPathComponent("shows", isDirectory: true),
+                root
+            ]
+            for dir in csvDirs {
+                guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
+                for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+                    where file.lastPathComponent.hasPrefix("qfxb_shows_") && file.pathExtension.lowercased() == "csv" {
+                    if let content = try? String(contentsOf: file, encoding: .utf8) {
+                        let fallbackDate = String(file.lastPathComponent.dropFirst(11).prefix(10))
+                        for row in Self.parseShowsCSV(content, fallbackDate: fallbackDate) {
+                            let key = "\(row.date)_\(row.ss_id)"
+                            if records[key] == nil {
+                                records[key] = row
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Index seat layout/ snapshots
+            let layoutRoot = root.appendingPathComponent("seat layout", isDirectory: true)
+            var layoutIDsByDate: [String: Set<String>] = [:]
+            if let dateDirs = try? fm.contentsOfDirectory(at: layoutRoot, includingPropertiesForKeys: [.isDirectoryKey]) {
+                let regex = try? NSRegularExpression(pattern: #"\(([^()]+)\)_"#)
+                for dURL in dateDirs where dURL.lastPathComponent.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
+                    let dStr = dURL.lastPathComponent
+                    var idSet = Set<String>()
+                    if let enumerator = fm.enumerator(at: dURL, includingPropertiesForKeys: nil) {
+                        for case let fURL as URL in enumerator where fURL.pathExtension.lowercased() == "json" {
+                            let name = fURL.lastPathComponent
+                            let nsName = name as NSString
+                            if let m = regex?.firstMatch(in: name, range: NSRange(location: 0, length: nsName.length)) {
+                                idSet.insert(nsName.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces))
+                            }
+                        }
+                    }
+                    layoutIDsByDate[dStr] = idSet
+                }
+            }
+
+            for (key, var item) in records {
+                if layoutIDsByDate[item.date]?.contains(item.ss_id) == true {
+                    item.has_seat_snapshot = true
+                    records[key] = item
+                }
+            }
+
+            return Array(records.values)
+        }.value
+
+        var dates = Set(loaded.map(\.date))
+        let layoutRoot = rootDir.appendingPathComponent("seat layout", isDirectory: true)
+        if let dirs = try? FileManager.default.contentsOfDirectory(atPath: layoutRoot.path) {
+            for d in dirs where d.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
+                dates.insert(d)
             }
         }
 
-        return Array(records.values)
+        cachedShowsList = loaded
+        availableDates = dates
+        isCacheLoaded = true
     }
 
-    private func parseShowsCSV(_ csvText: String, fallbackDate: String) -> [ShowRecord] {
+    nonisolated private static func parseShowsCSV(_ csvText: String, fallbackDate: String) -> [ShowRecord] {
         let lines = csvText.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         guard lines.count > 1 else { return [] }
         let headers = parseCSVLine(lines[0])
@@ -644,7 +655,7 @@ final class QFXStorage {
         return out
     }
 
-    private func parseCSVLine(_ line: String) -> [String] {
+    nonisolated private static func parseCSVLine(_ line: String) -> [String] {
         var result: [String] = []
         var current = ""
         var inQuotes = false
@@ -686,45 +697,90 @@ final class QFXStorage {
         return nil
     }
 
-    /// Copy Pythonista QFXSuite folder contents (state, seat layout, shows, etc.) into App Documents
-    func importFromExternalFolder(_ folderURL: URL) -> String {
-        guard folderURL.startAccessingSecurityScopedResource() else {
-            return "Permission denied for selected folder"
-        }
-        defer { folderURL.stopAccessingSecurityScopedResource() }
+    /// Handles folders OR individual/multiple JSON & CSV files from UIDocumentPickerViewController
+    func importPickedURLs(_ urls: [URL]) async -> String {
+        let root = self.rootDir
+        let summary: String = await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            var copiedFiles = 0
+            let validSubdirs = Set(QFXConfig.exportSubdirs.values)
 
-        let fm = FileManager.default
-        var copiedFiles = 0
-        let validSubdirs = Set(QFXConfig.exportSubdirs.values)
+            for pickedURL in urls {
+                let accessed = pickedURL.startAccessingSecurityScopedResource()
+                defer { if accessed { pickedURL.stopAccessingSecurityScopedResource() } }
 
-        // Check if user picked the parent QFXSuite folder OR a specific subfolder (like 'state' or 'seat layout')
-        let folderName = folderURL.lastPathComponent
-        if validSubdirs.contains(folderName) {
-            let destDir = rootDir.appendingPathComponent(folderName, isDirectory: true)
-            copiedFiles += mergeDirectory(from: folderURL, to: destDir, fm: fm)
-        } else if let topItems = try? fm.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: [.isDirectoryKey]) {
-            for item in topItems {
-                let name = item.lastPathComponent
-                let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                if isDir && validSubdirs.contains(name) {
-                    let destDir = rootDir.appendingPathComponent(name, isDirectory: true)
-                    copiedFiles += mergeDirectory(from: item, to: destDir, fm: fm)
-                } else if !isDir && (name.hasPrefix("qfxb_state_") || name.hasPrefix("qfxb_shows_")) {
-                    let destFile = rootDir.appendingPathComponent(name)
-                    try? fm.removeItem(at: destFile)
-                    if (try? fm.copyItem(at: item, to: destFile)) != nil {
-                        copiedFiles += 1
+                var isDirectory: ObjCBool = false
+                guard fm.fileExists(atPath: pickedURL.path, isDirectory: &isDirectory) else { continue }
+
+                if isDirectory.boolValue {
+                    let folderName = pickedURL.lastPathComponent
+                    if validSubdirs.contains(folderName) {
+                        let destDir = root.appendingPathComponent(folderName, isDirectory: true)
+                        copiedFiles += Self.mergeDirectory(from: pickedURL, to: destDir, fm: fm)
+                    } else if let topItems = try? fm.contentsOfDirectory(at: pickedURL, includingPropertiesForKeys: [.isDirectoryKey]) {
+                        for item in topItems {
+                            let name = item.lastPathComponent
+                            let subIsDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                            if subIsDir && validSubdirs.contains(name) {
+                                let destDir = root.appendingPathComponent(name, isDirectory: true)
+                                copiedFiles += Self.mergeDirectory(from: item, to: destDir, fm: fm)
+                            } else if !subIsDir {
+                                copiedFiles += Self.routeSingleFile(item, intoRoot: root, fm: fm)
+                            }
+                        }
                     }
+                } else {
+                    copiedFiles += Self.routeSingleFile(pickedURL, intoRoot: root, fm: fm)
                 }
             }
-        }
 
-        return copiedFiles > 0
-            ? "Imported \(copiedFiles) file(s) from \(folderName)!"
-            : "No QFXSuite files (state/, seat layout/, shows/) found in \(folderName)"
+            if copiedFiles > 0 {
+                return "Imported \(copiedFiles) QFXSuite file(s)!"
+            } else {
+                return "No matching QFXSuite files found. Tip: You can also paste folders directly into 'On My iPhone → QFXSuite' in the Files app."
+            }
+        }.value
+
+        await refreshCache(force: true)
+        return summary
     }
 
-    private func mergeDirectory(from srcDir: URL, to dstDir: URL, fm: FileManager) -> Int {
+    nonisolated private static func routeSingleFile(_ fileURL: URL, intoRoot root: URL, fm: FileManager) -> Int {
+        let name = fileURL.lastPathComponent
+        let ext = fileURL.pathExtension.lowercased()
+        var destDir: URL? = nil
+
+        if name.hasPrefix("qfxb_state_") && ext == "json" {
+            destDir = root.appendingPathComponent("state", isDirectory: true)
+        } else if name.hasPrefix("qfxb_shows_") && ext == "csv" {
+            destDir = root.appendingPathComponent("shows", isDirectory: true)
+        } else if name.hasPrefix("qfxb_summary_") && ext == "csv" {
+            destDir = root.appendingPathComponent("summary", isDirectory: true)
+        } else if name.hasPrefix("qfxb_movies_") && ext == "csv" {
+            destDir = root.appendingPathComponent("movies", isDirectory: true)
+        } else if name.hasPrefix("qfxb_city_movie_cinema_") && ext == "csv" {
+            destDir = root.appendingPathComponent("city_movie_cinema", isDirectory: true)
+        } else if name.hasPrefix("qfxb_links_") && ext == "txt" {
+            destDir = root.appendingPathComponent("links", isDirectory: true)
+        } else if ext == "json", name.range(of: #"\(\d+\)_"#, options: .regularExpression) != nil,
+                  let data = try? Data(contentsOf: fileURL),
+                  let parsed = try? JSONDecoder().decode(SeatLayoutFile.self, from: data) {
+            destDir = root
+                .appendingPathComponent("seat layout", isDirectory: true)
+                .appendingPathComponent(QFXHelpers.sanitizeSegment(parsed.date, fallback: "Unknown_Date"), isDirectory: true)
+                .appendingPathComponent(QFXHelpers.sanitizeSegment(parsed.city, fallback: "Unknown_City"), isDirectory: true)
+                .appendingPathComponent(QFXHelpers.sanitizeSegment(parsed.cinema, fallback: "Unknown_Cinema"), isDirectory: true)
+                .appendingPathComponent(QFXHelpers.sanitizeSegment(parsed.hall, fallback: "Unknown_Hall"), isDirectory: true)
+        }
+
+        guard let targetFolder = destDir else { return 0 }
+        try? fm.createDirectory(at: targetFolder, withIntermediateDirectories: true)
+        let targetFile = targetFolder.appendingPathComponent(name)
+        try? fm.removeItem(at: targetFile)
+        return (try? fm.copyItem(at: fileURL, to: targetFile)) != nil ? 1 : 0
+    }
+
+    nonisolated private static func mergeDirectory(from srcDir: URL, to dstDir: URL, fm: FileManager) -> Int {
         var count = 0
         try? fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
         guard let enumerator = fm.enumerator(at: srcDir, includingPropertiesForKeys: [.isDirectoryKey]) else { return 0 }
@@ -750,15 +806,17 @@ final class QFXStorage {
     }
 }
 
-// MARK: - Native Folder Picker (UIDocumentPickerViewController)
-struct FolderDocumentPicker: UIViewControllerRepresentable {
-    let onPick: (URL) -> Void
+// MARK: - SwiftUI Native File/Folder Importer Modifier (Reliable iOS 17+ Picker)
+struct QFXImportSheet: UIViewControllerRepresentable {
+    let allowFolders: Bool
+    let onComplete: ([URL]) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+    func makeCoordinator() -> Coordinator { Coordinator(onComplete: onComplete) }
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
-        picker.allowsMultipleSelection = false
+        let types: [UTType] = allowFolders ? [.folder] : [.json, .commaSeparatedText, .plainText]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: !allowFolders)
+        picker.allowsMultipleSelection = !allowFolders
         picker.delegate = context.coordinator
         return picker
     }
@@ -766,13 +824,15 @@ struct FolderDocumentPicker: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
 
     final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPick: (URL) -> Void
-        init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
+        let onComplete: ([URL]) -> Void
+        init(onComplete: @escaping ([URL]) -> Void) { self.onComplete = onComplete }
 
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            if let first = urls.first {
-                onPick(first)
-            }
+            onComplete(urls)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onComplete([])
         }
     }
 }
@@ -820,7 +880,7 @@ final class QFXWebSession: NSObject, ObservableObject, WKNavigationDelegate {
                 if isLoaded { break }
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
     }
 
@@ -868,7 +928,7 @@ final class QFXWebSession: NSObject, ObservableObject, WKNavigationDelegate {
             _ = try? await webView.evaluateJavaScript(inject)
 
             for _ in 0..<75 {
-                try await Task.sleep(nanoseconds: 200_000_000)
+                try await Task.sleep(nanoseconds: 150_000_000)
                 if let err = (try? await webView.evaluateJavaScript("(window.__qfxbErrors && window.__qfxbErrors[\(reqJSON)]) || ''")) as? String, !err.isEmpty {
                     lastError = NSError(domain: "QFXAPI", code: -1, userInfo: [NSLocalizedDescriptionKey: err])
                     break
@@ -890,7 +950,7 @@ final class QFXWebSession: NSObject, ObservableObject, WKNavigationDelegate {
     }
 }
 
-// MARK: - Scraper Engine (1:1 Port of run_qfxb_scan & parse_seat_plan)
+// MARK: - High-Speed Scraper Engine (Batched Concurrent Seat Fetching)
 @MainActor
 final class QFXScraperEngine: ObservableObject {
     @Published var isScanning = false
@@ -955,7 +1015,7 @@ final class QFXScraperEngine: ObservableObject {
                 for (idx, (cityId, cityName)) in sortedCities.enumerated() {
                     if Task.isCancelled { return }
                     statusBanner = "🔎 [\(modeLabel)] City \(idx + 1)/\(sortedCities.count) (\(cityName))..."
-                    try? await Task.sleep(nanoseconds: optimized ? 400_000_000 : 500_000_000)
+                    try? await Task.sleep(nanoseconds: optimized ? 250_000_000 : 350_000_000)
 
                     let nsURL = "\(QFXConfig.nowShowingURL)?city_id=\(cityId)"
                     guard let nsPayload = try? await webSession.fetchJSON(url: nsURL, token: token) else {
@@ -974,7 +1034,7 @@ final class QFXScraperEngine: ObservableObject {
 
                     for movieId in movieIds {
                         if Task.isCancelled { return }
-                        try? await Task.sleep(nanoseconds: optimized ? 300_000_000 : 400_000_000)
+                        try? await Task.sleep(nanoseconds: optimized ? 200_000_000 : 300_000_000)
 
                         let showsURL = "\(QFXConfig.movieShowsURL)/\(movieId)?fromDate=\(targetDate)&city_id=\(cityId)"
                         guard let showsPayload = try? await webSession.fetchJSON(url: showsURL, token: token) else {
@@ -1066,30 +1126,47 @@ final class QFXScraperEngine: ObservableObject {
                     }
                 }
 
-                appendLog("[QFXB] \(modeLabel): Fetching \(toFetch.count)/\(orderedKeys.count) shows (\(skippedCount) cached skipped)...")
+                appendLog("[QFXB] \(modeLabel): Batched fetch for \(toFetch.count)/\(orderedKeys.count) shows (\(skippedCount) cached skipped)...")
 
-                for (idx, sidKey) in toFetch.enumerated() {
+                // Batched concurrent seat layout fetching (chunks of 4)
+                let batchSize = QFXConfig.batchConcurrency
+                var completedCount = 0
+                for chunkStart in stride(from: 0, to: toFetch.count, by: batchSize) {
                     if Task.isCancelled { return }
-                    guard var info = discoveredShows[sidKey] else { continue }
+                    let chunk = Array(toFetch[chunkStart..<min(chunkStart + batchSize, toFetch.count)])
+                    let sampleCinema = discoveredShows[chunk[0]]?.cinema ?? ""
                     statusBanner = optimized
-                        ? "⚡ Fetching \(idx + 1)/\(toFetch.count) (\(skippedCount) cached) • \(info.cinema)"
-                        : "🎟️ Fetching seat plan \(idx + 1)/\(toFetch.count) (\(info.cinema))..."
-                    try? await Task.sleep(nanoseconds: optimized ? 250_000_000 : 350_000_000)
+                        ? "⚡ Fetching \(completedCount + 1)–\(min(completedCount + chunk.count, toFetch.count))/\(toFetch.count) (\(skippedCount) cached) • \(sampleCinema)"
+                        : "🎟️ Seat plans \(completedCount + 1)–\(min(completedCount + chunk.count, toFetch.count))/\(toFetch.count) • \(sampleCinema)"
 
-                    let seatURL = "\(QFXConfig.seatLayoutURL)/\(info.ss_id)"
-                    do {
-                        let layoutPayload = try await webSession.fetchJSON(url: seatURL, token: token)
-                        if applySeatPlan(layoutPayload, to: &info) {
-                            fetchedLiveCount += 1
+                    await withTaskGroup(of: (String, [String: Any]?).self) { group in
+                        for (offset, sidKey) in chunk.enumerated() {
+                            group.addTask {
+                                try? await Task.sleep(nanoseconds: UInt64(offset) * 120_000_000)
+                                let url = "\(QFXConfig.seatLayoutURL)/\(sidKey)"
+                                let payload = try? await self.webSession.fetchJSON(url: url, token: token)
+                                return (sidKey, payload)
+                            }
                         }
-                    } catch {
-                        failedFetches.append("seat-layout ss_id=\(info.ss_id) (\(info.cinema) \(info.show_time))")
+
+                        for await (sidKey, payload) in group {
+                            completedCount += 1
+                            guard var info = discoveredShows[sidKey] else { continue }
+                            if let layoutPayload = payload {
+                                if applySeatPlan(layoutPayload, to: &info) {
+                                    fetchedLiveCount += 1
+                                }
+                            } else {
+                                failedFetches.append("seat-layout ss_id=\(info.ss_id) (\(info.cinema) \(info.show_time))")
+                            }
+                            discoveredShows[sidKey] = info
+                        }
                     }
-                    discoveredShows[sidKey] = info
                 }
 
                 statusBanner = "💾 Saving \(modeLabel) reports..."
                 saveAllExports(targetDate: targetDate, showsDict: discoveredShows, linkLines: linkLogLines, existingPaths: &existingLayoutPaths)
+                await storage.refreshCache(force: true)
 
                 let elapsed = String(format: "%.1f", Date().timeIntervalSince(tStart))
                 let totalSold = discoveredShows.values.reduce(0) { $0 + $1.sold }
@@ -1208,7 +1285,6 @@ final class QFXScraperEngine: ObservableObject {
     private func saveAllExports(targetDate: String, showsDict: [String: ShowRecord], linkLines: [String], existingPaths: inout [String: URL]) {
         let storage = QFXStorage.shared
 
-        // 1. Save individual seat layout files & slim state JSON
         for (sidKey, show) in showsDict {
             if let snap = show.transient_snapshot, !snap.isEmpty {
                 let targetFile = storage.seatLayoutURL(for: show)
@@ -1231,11 +1307,9 @@ final class QFXScraperEngine: ObservableObject {
         let stateURL = storage.exportURL(category: "state", filename: "qfxb_state_\(targetDate).json")
         try? storage.atomicWriteJSON(showsDict, to: stateURL)
 
-        // 2. Save links txt
         let linksURL = storage.exportURL(category: "links", filename: "qfxb_links_\(targetDate).txt")
         try? storage.atomicWriteText(linkLines.joined(separator: "\n"), to: linksURL)
 
-        // 3. Save shows CSV
         let sortedShows = showsDict.values.sorted { ($0.city, $0.cinema, $0.hall, $0.show_time) < ($1.city, $1.cinema, $1.hall, $1.show_time) }
         var showsCSV = "date,ss_id,is_new,city,cinema,hall,movie,format,show_time,ticket_prices,sold,boxoffice_sold,online_sold,channel_breakdown,capacity,occupancy_pct,gross_npr,net_npr\n"
         for r in sortedShows {
@@ -1249,7 +1323,6 @@ final class QFXScraperEngine: ObservableObject {
         }
         try? storage.atomicWriteText(showsCSV, to: storage.exportURL(category: "shows", filename: "qfxb_shows_\(targetDate).csv"))
 
-        // 4. Save summary CSV (City / Cinema / Hall)
         struct HallAgg { var shows = 0, sold = 0, bo = 0, onl = 0, cap = 0; var gross = 0.0, net = 0.0 }
         var hallStats: [String: (city: String, cinema: String, hall: String, st: HallAgg)] = [:]
         for r in sortedShows {
@@ -1267,7 +1340,6 @@ final class QFXScraperEngine: ObservableObject {
         }
         try? storage.atomicWriteText(summaryCSV, to: storage.exportURL(category: "summary", filename: "qfxb_summary_\(targetDate).csv"))
 
-        // 5. Save movies CSV
         var movieStats: [String: HallAgg] = [:]
         for r in sortedShows {
             var st = movieStats[r.movie, default: HallAgg()]
@@ -1283,7 +1355,6 @@ final class QFXScraperEngine: ObservableObject {
         }
         try? storage.atomicWriteText(moviesCSV, to: storage.exportURL(category: "movies", filename: "qfxb_movies_\(targetDate).csv"))
 
-        // 6. Save city_movie_cinema CSV
         var cmcCSV = "Date,City,City_Total_Tickets,City_Total_Gross_NPR,Movie,Movie_City_Tickets,Movie_City_Gross_NPR,Cinema,Shows,Tickets_Sold,BoxOffice_Sold,Online_Sold,Total_Capacity,Occupancy_Pct,Gross_NPR,Net_NPR\n"
         let byCity = Dictionary(grouping: sortedShows) { $0.city }
         for (cityName, cityRows) in byCity.sorted(by: { $0.value.reduce(0) { $0 + $1.gross_npr } > $1.value.reduce(0) { $0 + $1.gross_npr } }) {
@@ -1341,14 +1412,22 @@ enum AppRoute: Hashable {
     case seatMap(show: ShowRecord)
 }
 
+enum ImportMode: Identifiable {
+    case folder
+    case files
+    var id: Int { hashValue }
+}
+
 struct RootContainerView: View {
     @StateObject private var scraper = QFXScraperEngine()
+    @StateObject private var storage = QFXStorage.shared
     @State private var targetDate: String = QFXHelpers.todayString()
     @State private var path: [AppRoute] = []
     @State private var showCalendar = false
-    @State private var showFolderImporter = false
+    @State private var showImportOptions = false
+    @State private var activeImportMode: ImportMode?
+    @State private var isImporting = false
     @State private var importAlertMsg: String?
-    @State private var cachedDates: Set<String> = []
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -1360,9 +1439,12 @@ struct RootContainerView: View {
                 } else {
                     LauncherView(
                         targetDate: $targetDate,
+                        cachedShowCount: storage.cachedShowsList.count,
                         onOpenCalendar: {
-                            cachedDates = QFXStorage.shared.cachedDates()
-                            showCalendar = true
+                            Task {
+                                await storage.refreshCache()
+                                showCalendar = true
+                            }
                         },
                         onOptimizedScan: {
                             scraper.runScan(targetDate: targetDate, optimized: true) { doneDate in
@@ -1378,9 +1460,17 @@ struct RootContainerView: View {
                             path.append(.dashboard(initialDate: targetDate))
                         },
                         onImportPythonista: {
-                            showFolderImporter = true
+                            showImportOptions = true
                         }
                     )
+                }
+
+                if isImporting {
+                    Color.black.opacity(0.6).ignoresSafeArea()
+                    ProgressView("Importing QFXSuite files...")
+                        .padding(20)
+                        .background(Color(hex: "#131926"))
+                        .cornerRadius(12)
                 }
             }
             .navigationDestination(for: AppRoute.self) { route in
@@ -1394,21 +1484,43 @@ struct RootContainerView: View {
                 }
             }
             .sheet(isPresented: $showCalendar) {
-                CalendarModalView(selectedDate: $targetDate, cachedDates: cachedDates)
+                CalendarModalView(selectedDate: $targetDate, cachedDates: storage.availableDates)
                     .presentationDetents([.medium])
             }
-            .sheet(isPresented: $showFolderImporter) {
-                FolderDocumentPicker { url in
-                    importAlertMsg = QFXStorage.shared.importFromExternalFolder(url)
+            .confirmationDialog("Import Pythonista Data", isPresented: $showImportOptions, titleVisibility: .visible) {
+                Button("Pick Folder (state / seat layout / shows)") {
+                    activeImportMode = .folder
+                }
+                Button("Pick Multiple JSON / CSV Files") {
+                    activeImportMode = .files
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Tip: You can also copy folders directly into 'On My iPhone → QFXSuite' inside the iOS Files app.")
+            }
+            .sheet(item: $activeImportMode) { mode in
+                QFXImportSheet(allowFolders: mode == .folder) { urls in
+                    activeImportMode = nil
+                    guard !urls.isEmpty else { return }
+                    isImporting = true
+                    Task {
+                        let msg = await storage.importPickedURLs(urls)
+                        isImporting = false
+                        importAlertMsg = msg
+                    }
                 }
             }
-            .alert("Pythonista Data Import", isPresented: Binding(
+            .alert("Pythonista Import", isPresented: Binding(
                 get: { importAlertMsg != nil },
                 set: { if !$0 { importAlertMsg = nil } }
             )) {
                 Button("OK", role: .cancel) {}
             } message: {
                 Text(importAlertMsg ?? "")
+            }
+            .task {
+                storage.ensureBaseFoldersExist()
+                await storage.refreshCache()
             }
         }
     }
@@ -1417,6 +1529,7 @@ struct RootContainerView: View {
 // MARK: - 1. Launcher View
 struct LauncherView: View {
     @Binding var targetDate: String
+    let cachedShowCount: Int
     let onOpenCalendar: () -> Void
     let onOptimizedScan: () -> Void
     let onFullScan: () -> Void
@@ -1477,15 +1590,15 @@ struct LauncherView: View {
                 )
 
                 ActionCardButton(
-                    title: "📊 QFX Dashboard",
+                    title: "📊 QFX Dashboard (\(QFXHelpers.fmtNp(cachedShowCount)) cached)",
                     subtitle: "Browse cached box office reports, channels & tap shows for live/cached seat map",
                     color: Color(hex: "#2563EB"),
                     action: onOpenDashboard
                 )
 
                 ActionCardButton(
-                    title: "📥 Import Pythonista Folder",
-                    subtitle: "Select your Pythonista QFX folder to import state/, seat layout/, and shows/",
+                    title: "📥 Import Pythonista Data",
+                    subtitle: "Import folders or JSON/CSV files from Pythonista 3 into QFXSuite",
                     color: Color(hex: "#374151"),
                     action: onImportPythonista
                 )
@@ -1679,26 +1792,26 @@ struct CalendarModalView: View {
     }
 }
 
-// MARK: - 4. Dashboard View (Movies, Cities, Cinemas, Shows)
+// MARK: - 4. Dashboard View (In-Memory Fast Filtering)
 struct DashboardView: View {
     let initialDate: String
     let onSelectShow: (ShowRecord) -> Void
 
-    @State private var allShows: [ShowRecord] = []
+    @ObservedObject private var storage = QFXStorage.shared
     @State private var selectedDate: String = "ALL"
     @State private var selectedCity: String = "ALL"
     @State private var selectedMovie: String = "ALL"
     @State private var statusFilter: String = "ALL"
     @State private var searchQuery: String = ""
     @State private var tabIndex: Int = 0
-    @State private var showFolderImporter = false
+    @State private var showImportOptions = false
+    @State private var activeImportMode: ImportMode?
     @State private var importAlertMsg: String?
 
     private let statusModes = ["ALL", "STARTED", "UPCOMING"]
 
     var body: some View {
         VStack(spacing: 8) {
-            // KPI Card
             let filtered = filteredShows()
             let totalGross = filtered.reduce(0.0) { $0 + $1.gross_npr }
             let totalNet = filtered.reduce(0.0) { $0 + $1.net_npr }
@@ -1737,7 +1850,6 @@ struct DashboardView: View {
             .background(Color(hex: "#131926"))
             .cornerRadius(12)
 
-            // 4 Filter Chips
             HStack(spacing: 6) {
                 Menu {
                     Button("ALL") { selectedDate = "ALL" }
@@ -1772,7 +1884,6 @@ struct DashboardView: View {
                 }
             }
 
-            // Search Box
             TextField("Filter cinema, movie, hall, channel, ss_id, or time...", text: $searchQuery)
                 .font(.system(size: 13))
                 .padding(9)
@@ -1781,7 +1892,6 @@ struct DashboardView: View {
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
 
-            // Segmented Tabs
             Picker("Tab", selection: $tabIndex) {
                 Text("Movies").tag(0)
                 Text("Cities").tag(1)
@@ -1790,7 +1900,6 @@ struct DashboardView: View {
             }
             .pickerStyle(.segmented)
 
-            // List Content
             List {
                 if tabIndex == 0 {
                     ForEach(Array(aggregateMovies(filtered).enumerated()), id: \.element.key) { idx, item in
@@ -1858,13 +1967,28 @@ struct DashboardView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button("Copy") { copySummary(filteredShows()) }
                 Button("Reset") { resetFilters() }
-                Button("Import") { showFolderImporter = true }
+                Button("Reload") {
+                    Task { await storage.refreshCache(force: true) }
+                }
+                Button("Import") { showImportOptions = true }
             }
         }
-        .sheet(isPresented: $showFolderImporter) {
-            FolderDocumentPicker { url in
-                importAlertMsg = QFXStorage.shared.importFromExternalFolder(url)
-                reload()
+        .confirmationDialog("Import Pythonista Data", isPresented: $showImportOptions, titleVisibility: .visible) {
+            Button("Pick Folder (state / seat layout / shows)") {
+                activeImportMode = .folder
+            }
+            Button("Pick Multiple JSON / CSV Files") {
+                activeImportMode = .files
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .sheet(item: $activeImportMode) { mode in
+            QFXImportSheet(allowFolders: mode == .folder) { urls in
+                activeImportMode = nil
+                guard !urls.isEmpty else { return }
+                Task {
+                    importAlertMsg = await storage.importPickedURLs(urls)
+                }
             }
         }
         .alert("Import Complete", isPresented: Binding(
@@ -1875,16 +1999,14 @@ struct DashboardView: View {
         } message: {
             Text(importAlertMsg ?? "")
         }
-        .onAppear { reload() }
-    }
-
-    private func reload() {
-        allShows = QFXStorage.shared.loadAllCachedShows()
-        let dates = validDates()
-        if dates.contains(initialDate) {
-            selectedDate = initialDate
-        } else if let first = dates.first {
-            selectedDate = first
+        .task {
+            await storage.refreshCache()
+            let dates = validDates()
+            if dates.contains(initialDate) {
+                selectedDate = initialDate
+            } else if let first = dates.first {
+                selectedDate = first
+            }
         }
     }
 
@@ -1897,18 +2019,18 @@ struct DashboardView: View {
         tabIndex = 0
     }
 
-    private func validDates() -> [String] { Array(Set(allShows.map(\.date))).sorted(by: >) }
+    private func validDates() -> [String] { Array(Set(storage.cachedShowsList.map(\.date))).sorted(by: >) }
     private func validCities() -> [String] {
-        Array(Set(allShows.filter { (selectedDate == "ALL" || $0.date == selectedDate) && (selectedMovie == "ALL" || $0.movie == selectedMovie) }.map(\.city))).sorted()
+        Array(Set(storage.cachedShowsList.filter { (selectedDate == "ALL" || $0.date == selectedDate) && (selectedMovie == "ALL" || $0.movie == selectedMovie) }.map(\.city))).sorted()
     }
     private func validMovies() -> [String] {
-        Array(Set(allShows.filter { (selectedDate == "ALL" || $0.date == selectedDate) && (selectedCity == "ALL" || $0.city == selectedCity) }.map(\.movie))).sorted()
+        Array(Set(storage.cachedShowsList.filter { (selectedDate == "ALL" || $0.date == selectedDate) && (selectedCity == "ALL" || $0.city == selectedCity) }.map(\.movie))).sorted()
     }
 
     private func filteredShows() -> [ShowRecord] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let now = Date()
-        return allShows.filter { s in
+        return storage.cachedShowsList.filter { s in
             if selectedDate != "ALL" && s.date != selectedDate { return false }
             if selectedCity != "ALL" && s.city != selectedCity { return false }
             if selectedMovie != "ALL" && s.movie != selectedMovie { return false }
@@ -2204,6 +2326,14 @@ struct SeatMapView: View {
 
     private func loadSeats() async {
         isLoading = true
+        // Instant cached render first if show already passed, then refresh live if available
+        if let cached = QFXStorage.shared.loadSeatSnapshot(for: show) {
+            seats = cached.seat_snapshot
+            isLive = false
+            sourceLabel = "CACHED SNAPSHOT"
+            isLoading = false
+        }
+
         await webSession.ensureSessionReady()
         let token = await webSession.extractToken()
 
@@ -2240,15 +2370,7 @@ struct SeatMapView: View {
                 isLive = true
                 let df = DateFormatter(); df.dateFormat = "h:mm:ss a"
                 sourceLabel = "LIVE (\(df.string(from: Date())))"
-                isLoading = false
-                return
             }
-        }
-
-        if let cached = QFXStorage.shared.loadSeatSnapshot(for: show) {
-            seats = cached.seat_snapshot
-            isLive = false
-            sourceLabel = "CACHED SNAPSHOT"
         }
         isLoading = false
     }
