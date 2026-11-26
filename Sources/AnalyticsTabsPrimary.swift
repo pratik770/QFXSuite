@@ -7,8 +7,17 @@ struct AnalyticsMoviesTab: View {
 
     var body: some View {
         let ranked = AnalyticsAggregator.aggregate(shows: shows, by: \.movie, sortBy: sortMetric)
+        let dailyTrend = AnalyticsAggregator.sortedDailyList(shows: shows)
 
         List {
+            if dailyTrend.count > 1 {
+                Section {
+                    TrendChartView(days: dailyTrend, stackedChannels: false)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                }
+            }
+
             if ranked.isEmpty {
                 Text("No cached movie records match the current filters.")
                     .font(.system(size: 13))
@@ -60,7 +69,7 @@ struct AnalyticsMoviesTab: View {
     }
 }
 
-struct AnalyticsCalendarTab: View {
+struct CalendarPanelView: View {
     let shows: [ShowRecord]
     let availableDates: Set<String>
     @Binding var pickedCalDate: String?
