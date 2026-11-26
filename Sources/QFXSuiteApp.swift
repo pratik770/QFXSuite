@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 enum AppRoute: Hashable {
     case dashboard(initialDate: String)
+    case analytics
     case seatMap(show: ShowRecord)
 }
 
@@ -23,6 +24,8 @@ struct RootContainerView: View {
     @State private var path: [AppRoute] = []
     @State private var showCalendar = false
     @State private var showCopyPicker = false
+    @State private var showURLPrompt = false
+    @State private var importURLText = "http://127.0.0.1:8765/QFX_export.zip"
     @State private var isImporting = false
     @State private var importAlertMsg: String?
 
@@ -37,6 +40,7 @@ struct RootContainerView: View {
                     LauncherView(
                         targetDate: $targetDate,
                         cachedShowCount: storage.cachedShowsList.count,
+                        cachedDateCount: storage.availableDates.count,
                         onOpenCalendar: {
                             Task {
                                 await storage.refreshCache()
@@ -56,14 +60,17 @@ struct RootContainerView: View {
                         onOpenDashboard: {
                             path.append(.dashboard(initialDate: targetDate))
                         },
+                        onOpenAnalytics: {
+                            path.append(.analytics)
+                        },
                         onImportFiles: {
                             showCopyPicker = true
                         },
                         onImportFolder: {
-                            showCopyPicker = true
+                            showURLPrompt = true
                         },
                         onOpenInFilesApp: {
-                            importAlertMsg = "Compress your 'QFX' folder in Pythonista 3 into 'QFX.zip', then tap 'Pick JSON/CSV' and select 'QFX.zip'."
+                            importAlertMsg = "Open Apple's 'Files' app → Browse → On My iPhone → QFXSuite, and paste your state/, seat layout/, and shows/ folders there. Then tap Reload in Dashboard/Analytics."
                         }
                     )
                 }
@@ -80,6 +87,10 @@ struct RootContainerView: View {
                 switch route {
                 case .dashboard(let initialDate):
                     DashboardView(initialDate: initialDate) { selectedShow in
+                        path.append(.seatMap(show: selectedShow))
+                    }
+                case .analytics:
+                    AnalyticsView { selectedShow in
                         path.append(.seatMap(show: selectedShow))
                     }
                 case .seatMap(let show):
@@ -102,6 +113,22 @@ struct RootContainerView: View {
                     }
                 }
             }
+            .alert("Import ZIP via Local URL", isPresented: $showURLPrompt) {
+                TextField("http://192.168.x.x:8765/QFX_export.zip", text: $importURLText)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("Download & Import") {
+                    isImporting = true
+                    Task {
+                        let msg = await storage.importFromURL(importURLText)
+                        isImporting = false
+                        importAlertMsg = msg
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Run the local server script in Pythonista 3 and paste the printed URL below.")
+            }
             .alert("QFXSuite Import", isPresented: Binding(
                 get: { importAlertMsg != nil },
                 set: { if !$0 { importAlertMsg = nil } }
@@ -118,7 +145,6 @@ struct RootContainerView: View {
     }
 }
 
-/// Uses asCopy: true so iOS immediately copies QFX.zip / JSON / CSV files into the app's sandbox
 struct CopyDocumentPicker: UIViewControllerRepresentable {
     let onPick: ([URL]) -> Void
 
