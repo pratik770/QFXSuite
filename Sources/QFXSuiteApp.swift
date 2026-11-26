@@ -1,14 +1,9 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum AppRoute: Hashable {
     case dashboard(initialDate: String)
     case seatMap(show: ShowRecord)
-}
-
-enum ImportMode: Identifiable {
-    case folder
-    case files
-    var id: Int { hashValue }
 }
 
 @main
@@ -28,7 +23,9 @@ struct RootContainerView: View {
     @State private var path: [AppRoute] = []
     @State private var showCalendar = false
     @State private var showImportOptions = false
-    @State private var activeImportMode: ImportMode?
+    @State private var isImporterPresented = false
+    @State private var importAllowedTypes: [UTType] = [.folder]
+    @State private var allowMultipleFiles = false
     @State private var isImporting = false
     @State private var importAlertMsg: String?
 
@@ -92,18 +89,26 @@ struct RootContainerView: View {
             }
             .confirmationDialog("Import Pythonista Data", isPresented: $showImportOptions, titleVisibility: .visible) {
                 Button("Pick Folder (state / seat layout / shows)") {
-                    activeImportMode = .folder
+                    importAllowedTypes = [.folder]
+                    allowMultipleFiles = false
+                    isImporterPresented = true
                 }
                 Button("Pick Multiple JSON / CSV Files") {
-                    activeImportMode = .files
+                    importAllowedTypes = [.json, .commaSeparatedText, .plainText]
+                    allowMultipleFiles = true
+                    isImporterPresented = true
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Tip: You can also paste folders directly into 'On My iPhone → QFXSuite' inside the iOS Files app.")
+                Text("Select a folder (like 'state' or 'seat layout') or multi-select JSON/CSV files.")
             }
-            .sheet(item: $activeImportMode) { mode in
-                QFXImportSheet(allowFolders: mode == .folder) { urls in
-                    activeImportMode = nil
+            .fileImporter(
+                isPresented: $isImporterPresented,
+                allowedContentTypes: importAllowedTypes,
+                allowsMultipleSelection: allowMultipleFiles
+            ) { result in
+                switch result {
+                case .success(let urls):
                     guard !urls.isEmpty else { return }
                     isImporting = true
                     Task {
@@ -111,6 +116,8 @@ struct RootContainerView: View {
                         isImporting = false
                         importAlertMsg = msg
                     }
+                case .failure(let error):
+                    importAlertMsg = "Import failed: \(error.localizedDescription)"
                 }
             }
             .alert("Pythonista Import", isPresented: Binding(
