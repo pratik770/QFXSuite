@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 @MainActor
 final class QFXStorage: ObservableObject {
@@ -398,35 +397,5 @@ final class QFXStorage: ObservableObject {
             }
         }
         return count
-    }
-}
-
-struct QFXImportSheet: UIViewControllerRepresentable {
-    let allowFolders: Bool
-    let onComplete: ([URL]) -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(onComplete: onComplete) }
-
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let types: [UTType] = allowFolders ? [.folder] : [.json, .commaSeparatedText, .plainText]
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: !allowFolders)
-        picker.allowsMultipleSelection = !allowFolders
-        picker.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onComplete: ([URL]) -> Void
-        init(onComplete: @escaping ([URL]) -> Void) { self.onComplete = onComplete }
-
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            onComplete(urls)
-        }
-
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            onComplete([])
-        }
     }
 }
