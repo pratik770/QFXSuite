@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct DashboardView: View {
     let initialDate: String
@@ -12,7 +13,9 @@ struct DashboardView: View {
     @State private var searchQuery: String = ""
     @State private var tabIndex: Int = 0
     @State private var showImportOptions = false
-    @State private var activeImportMode: ImportMode?
+    @State private var isImporterPresented = false
+    @State private var importAllowedTypes: [UTType] = [.folder]
+    @State private var allowMultipleFiles = false
     @State private var importAlertMsg: String?
 
     private let statusModes = ["ALL", "STARTED", "UPCOMING"]
@@ -182,20 +185,30 @@ struct DashboardView: View {
         }
         .confirmationDialog("Import Pythonista Data", isPresented: $showImportOptions, titleVisibility: .visible) {
             Button("Pick Folder (state / seat layout / shows)") {
-                activeImportMode = .folder
+                importAllowedTypes = [.folder]
+                allowMultipleFiles = false
+                isImporterPresented = true
             }
             Button("Pick Multiple JSON / CSV Files") {
-                activeImportMode = .files
+                importAllowedTypes = [.json, .commaSeparatedText, .plainText]
+                allowMultipleFiles = true
+                isImporterPresented = true
             }
             Button("Cancel", role: .cancel) {}
         }
-        .sheet(item: $activeImportMode) { mode in
-            QFXImportSheet(allowFolders: mode == .folder) { urls in
-                activeImportMode = nil
+        .fileImporter(
+            isPresented: $isImporterPresented,
+            allowedContentTypes: importAllowedTypes,
+            allowsMultipleSelection: allowMultipleFiles
+        ) { result in
+            switch result {
+            case .success(let urls):
                 guard !urls.isEmpty else { return }
                 Task {
                     importAlertMsg = await storage.importPickedURLs(urls)
                 }
+            case .failure(let error):
+                importAlertMsg = "Import failed: \(error.localizedDescription)"
             }
         }
         .alert("Import Complete", isPresented: Binding(
