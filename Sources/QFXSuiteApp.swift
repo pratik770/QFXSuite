@@ -22,10 +22,8 @@ struct RootContainerView: View {
     @State private var targetDate: String = QFXHelpers.todayString()
     @State private var path: [AppRoute] = []
     @State private var showCalendar = false
-    @State private var showImportOptions = false
-    @State private var isImporterPresented = false
-    @State private var importAllowedTypes: [UTType] = [.folder]
-    @State private var allowMultipleFiles = false
+    @State private var isFileImporterPresented = false
+    @State private var isFolderImporterPresented = false
     @State private var isImporting = false
     @State private var importAlertMsg: String?
 
@@ -59,8 +57,14 @@ struct RootContainerView: View {
                         onOpenDashboard: {
                             path.append(.dashboard(initialDate: targetDate))
                         },
-                        onImportPythonista: {
-                            showImportOptions = true
+                        onImportFiles: {
+                            isFileImporterPresented = true
+                        },
+                        onImportFolder: {
+                            isFolderImporterPresented = true
+                        },
+                        onOpenInFilesApp: {
+                            openAppDocumentsInFiles()
                         }
                     )
                 }
@@ -87,38 +91,21 @@ struct RootContainerView: View {
                 CalendarModalView(selectedDate: $targetDate, cachedDates: storage.availableDates)
                     .presentationDetents([.medium])
             }
-            .confirmationDialog("Import Pythonista Data", isPresented: $showImportOptions, titleVisibility: .visible) {
-                Button("Pick Folder (state / seat layout / shows)") {
-                    importAllowedTypes = [.folder]
-                    allowMultipleFiles = false
-                    isImporterPresented = true
-                }
-                Button("Pick Multiple JSON / CSV Files") {
-                    importAllowedTypes = [.json, .commaSeparatedText, .plainText]
-                    allowMultipleFiles = true
-                    isImporterPresented = true
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Select a folder (like 'state' or 'seat layout') or multi-select JSON/CSV files.")
-            }
+            // Direct File Importer (JSON / CSV / TXT) - No confirmationDialog collision
             .fileImporter(
-                isPresented: $isImporterPresented,
-                allowedContentTypes: importAllowedTypes,
-                allowsMultipleSelection: allowMultipleFiles
+                isPresented: $isFileImporterPresented,
+                allowedContentTypes: [.json, .commaSeparatedText, .plainText],
+                allowsMultipleSelection: true
             ) { result in
-                switch result {
-                case .success(let urls):
-                    guard !urls.isEmpty else { return }
-                    isImporting = true
-                    Task {
-                        let msg = await storage.importPickedURLs(urls)
-                        isImporting = false
-                        importAlertMsg = msg
-                    }
-                case .failure(let error):
-                    importAlertMsg = "Import failed: \(error.localizedDescription)"
-                }
+                handleImportResult(result)
+            }
+            // Direct Folder Importer (Works on iCloud Drive / Local Non-Sandboxed Folders)
+            .fileImporter(
+                isPresented: $isFolderImporterPresented,
+                allowedContentTypes: [.folder],
+                allowsMultipleSelection: false
+            ) { result in
+                handleImportResult(result)
             }
             .alert("Pythonista Import", isPresented: Binding(
                 get: { importAlertMsg != nil },
@@ -132,6 +119,33 @@ struct RootContainerView: View {
                 storage.ensureBaseFoldersExist()
                 await storage.refreshCache()
             }
+        }
+    }
+
+    private func handleImportResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard !urls.isEmpty else { return }
+            isImporting = true
+            Task {
+                let msg = await storage.importPickedURLs(urls)
+                isImporting = false
+                importAlertMsg = msg
+            }
+        case .failure(let error):
+            importAlertMsg = "Import error: \(error.localizedDescription)\n\nTip: Tap 'Open QFXSuite Folder in Files' and paste your Pythonista folders directly."
+        }
+    }
+
+    private func openAppDocumentsInFiles() {
+        storage.ensureBaseFoldersExist()
+        let pathStr = storage.rootDir.path
+        if let encoded = pathStr.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+           let filesURL = URL(string: "shareddocuments://\(encoded)"),
+           UIApplication.shared.canOpenURL(filesURL) {
+            UIApplication.shared.open(filesURL)
+        } else if let fallbackURL = URL(string: "shareddocuments://") {
+            UIApplication.shared.open(fallbackURL)
         }
     }
 }
