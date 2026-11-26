@@ -22,8 +22,7 @@ struct RootContainerView: View {
     @State private var targetDate: String = QFXHelpers.todayString()
     @State private var path: [AppRoute] = []
     @State private var showCalendar = false
-    @State private var isFileImporterPresented = false
-    @State private var isFolderImporterPresented = false
+    @State private var isImporterPresented = false
     @State private var isImporting = false
     @State private var importAlertMsg: String?
 
@@ -58,13 +57,13 @@ struct RootContainerView: View {
                             path.append(.dashboard(initialDate: targetDate))
                         },
                         onImportFiles: {
-                            isFileImporterPresented = true
+                            isImporterPresented = true
                         },
                         onImportFolder: {
-                            isFolderImporterPresented = true
+                            isImporterPresented = true
                         },
                         onOpenInFilesApp: {
-                            openAppDocumentsInFiles()
+                            importAlertMsg = "Open Apple's 'Files' app → Browse → On My iPhone → QFXSuite, and paste your state/, seat layout/, and shows/ folders there. Then tap Reload in the Dashboard."
                         }
                     )
                 }
@@ -92,20 +91,24 @@ struct RootContainerView: View {
                     .presentationDetents([.medium])
             }
             .fileImporter(
-                isPresented: $isFileImporterPresented,
-                allowedContentTypes: [.zip, .json, .commaSeparatedText, .plainText],
+                isPresented: $isImporterPresented,
+                allowedContentTypes: [.item],
                 allowsMultipleSelection: true
             ) { result in
-                handleImportResult(result)
+                switch result {
+                case .success(let urls):
+                    guard !urls.isEmpty else { return }
+                    isImporting = true
+                    Task {
+                        let msg = await storage.importPickedURLs(urls)
+                        isImporting = false
+                        importAlertMsg = msg
+                    }
+                case .failure(let error):
+                    importAlertMsg = "Import error: \(error.localizedDescription)"
+                }
             }
-            .fileImporter(
-                isPresented: $isFolderImporterPresented,
-                allowedContentTypes: [.folder],
-                allowsMultipleSelection: false
-            ) { result in
-                handleImportResult(result)
-            }
-            .alert("Pythonista Import", isPresented: Binding(
+            .alert("QFXSuite Import", isPresented: Binding(
                 get: { importAlertMsg != nil },
                 set: { if !$0 { importAlertMsg = nil } }
             )) {
@@ -117,33 +120,6 @@ struct RootContainerView: View {
                 storage.ensureBaseFoldersExist()
                 await storage.refreshCache()
             }
-        }
-    }
-
-    private func handleImportResult(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            guard !urls.isEmpty else { return }
-            isImporting = true
-            Task {
-                let msg = await storage.importPickedURLs(urls)
-                isImporting = false
-                importAlertMsg = msg
-            }
-        case .failure(let error):
-            importAlertMsg = "Import error: \(error.localizedDescription)\n\nTip: Tap 'Open QFXSuite Folder in Files' and paste your Pythonista folders directly."
-        }
-    }
-
-    private func openAppDocumentsInFiles() {
-        storage.ensureBaseFoldersExist()
-        let pathStr = storage.rootDir.path
-        if let encoded = pathStr.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-           let filesURL = URL(string: "shareddocuments://\(encoded)"),
-           UIApplication.shared.canOpenURL(filesURL) {
-            UIApplication.shared.open(filesURL)
-        } else if let fallbackURL = URL(string: "shareddocuments://") {
-            UIApplication.shared.open(fallbackURL)
         }
     }
 }
