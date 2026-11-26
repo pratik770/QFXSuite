@@ -1,0 +1,214 @@
+import SwiftUI
+
+struct AnalyticsChannelTab: View {
+    let shows: [ShowRecord]
+
+    var body: some View {
+        let totalBO = shows.reduce(0) { $0 + $1.boxoffice_sold }
+        let totalONL = shows.reduce(0) { $0 + $1.online_sold }
+        let totalBoth = totalBO + totalONL
+        let boPct = totalBoth > 0 ? (Double(totalBO) / Double(totalBoth)) * 100.0 : 0.0
+        let onlPct = totalBoth > 0 ? (Double(totalONL) / Double(totalBoth)) * 100.0 : 0.0
+
+        let sortedChannels = computeChannelTotals()
+
+        List {
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text("Box Office (Walk-in)")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(hex: "#9CA3AF"))
+                            Text("\(QFXHelpers.fmtNp(totalBO)) (\(String(format: "%.1f", boPct))%)")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundColor(Color(hex: "#FBBF24"))
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing) {
+                            Text("Online / Digital")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(hex: "#9CA3AF"))
+                            Text("\(QFXHelpers.fmtNp(totalONL)) (\(String(format: "%.1f", onlPct))%)")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundColor(Color(hex: "#34D399"))
+                        }
+                    }
+
+                    GeometryReader { geo in
+                        HStack(spacing: 2) {
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Color(hex: "#F59E0B"))
+                                .frame(width: max(0, geo.size.width * CGFloat(min(1.0, max(0.0, boPct / 100.0)))))
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Color(hex: "#10B981"))
+                        }
+                    }
+                    .frame(height: 10)
+                }
+                .padding(.vertical, 4)
+            }
+            .listRowBackground(Color(hex: "#131926"))
+
+            Section(header: Text("Channel Breakdown").foregroundColor(Color(hex: "#93C5FD"))) {
+                if sortedChannels.isEmpty {
+                    Text("No detailed channel tags recorded for these shows.")
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                        .listRowBackground(Color(hex: "#161B26"))
+                } else {
+                    ForEach(sortedChannels, id: \.key) { ch, count in
+                        let pct = totalBoth > 0 ? (Double(count) / Double(totalBoth)) * 100.0 : 0.0
+                        HStack {
+                            Text(ch)
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white)
+                            Spacer()
+                            Text("\(QFXHelpers.fmtNp(count)) tix (\(String(format: "%.1f", pct))%)")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Color(hex: "#60A5FA"))
+                        }
+                        .listRowBackground(Color(hex: "#161B26"))
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+    }
+
+    private func computeChannelTotals() -> [(key: String, value: Int)] {
+        var totals: [String: Int] = [:]
+        for s in shows {
+            let map = s.channel_counts.isEmpty
+                ? QFXHelpers.parseChannelBreakdownString(s.channel_breakdown)
+                : s.channel_counts
+            for (k, v) in map {
+                totals[k, default: 0] += v
+            }
+        }
+        return totals.sorted { $0.value > $1.value }
+    }
+}
+
+struct AnalyticsCinemasTab: View {
+    let shows: [ShowRecord]
+    let sortMetric: AnalyticsSortMetric
+
+    var body: some View {
+        let ranked = AnalyticsAggregator.aggregateCinemas(shows: shows, sortBy: sortMetric)
+
+        List {
+            if ranked.isEmpty {
+                Text("No cinema records match the current filters.")
+                    .font(.system(size: 13))
+                    .foregroundColor(Color(hex: "#9CA3AF"))
+                    .listRowBackground(Color(hex: "#161B26"))
+            } else {
+                ForEach(Array(ranked.enumerated()), id: \.element.id) { idx, item in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("#\(idx + 1) \(item.key)")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white)
+                        Text("NPR \(QFXHelpers.fmtNp(item.gross)) • \(QFXHelpers.fmtNp(item.sold))/\(QFXHelpers.fmtNp(item.cap)) (\(String(format: "%.1f", item.occ))%) • \(item.shows) shows")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
+                    }
+                    .padding(.vertical, 3)
+                    .listRowBackground(Color(hex: "#161B26"))
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+    }
+}
+
+struct AnalyticsCitiesTab: View {
+    let shows: [ShowRecord]
+    let sortMetric: AnalyticsSortMetric
+
+    @AppStorage("qfx_watched_city") private var watchedCity: String = "Narayanghat"
+    @State private var cityWatchInput: String = ""
+
+    var body: some View {
+        let ranked = AnalyticsAggregator.aggregate(shows: shows, by: \.city, sortBy: sortMetric)
+        let watchTarget = watchedCity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let watchedShows = shows.filter { !watchTarget.isEmpty && $0.city.localizedCaseInsensitiveContains(watchTarget) }
+        let watchedCinemas = AnalyticsAggregator.aggregate(shows: watchedShows, by: \.cinema, sortBy: sortMetric)
+
+        List {
+            Section(header: Text("City Watchlist (All Cinemas in Target City)").foregroundColor(Color(hex: "#A78BFA"))) {
+                HStack(spacing: 8) {
+                    TextField("Enter city (e.g. Narayanghat)", text: $cityWatchInput)
+                        .font(.system(size: 13))
+                        .padding(7)
+                        .background(Color(hex: "#1F2937"))
+                        .cornerRadius(7)
+                        .autocorrectionDisabled()
+
+                    Button("Track") {
+                        let cleaned = cityWatchInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !cleaned.isEmpty {
+                            watchedCity = cleaned
+                        }
+                    }
+                    .font(.system(size: 12, weight: .bold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color(hex: "#7C3AED"))
+                    .foregroundColor(.white)
+                    .cornerRadius(7)
+                }
+                .listRowBackground(Color(hex: "#131926"))
+
+                if watchedCinemas.isEmpty {
+                    Text("No cached shows found for '\(watchTarget)'.")
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                        .listRowBackground(Color(hex: "#161B26"))
+                } else {
+                    ForEach(watchedCinemas) { item in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("📍 \(item.key)")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(Color(hex: "#34D399"))
+                            Text("NPR \(QFXHelpers.fmtNp(item.gross)) • \(QFXHelpers.fmtNp(item.sold))/\(QFXHelpers.fmtNp(item.cap)) (\(String(format: "%.1f", item.occ))%) • \(item.shows) shows")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(hex: "#D1D5DB"))
+                        }
+                        .listRowBackground(Color(hex: "#161B26"))
+                    }
+                }
+            }
+
+            Section(header: Text("All Cities Ranking").foregroundColor(Color(hex: "#93C5FD"))) {
+                if ranked.isEmpty {
+                    Text("No city records match the current filters.")
+                        .font(.system(size: 13))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                        .listRowBackground(Color(hex: "#161B26"))
+                } else {
+                    ForEach(Array(ranked.enumerated()), id: \.element.id) { idx, item in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("#\(idx + 1) \(item.key)")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+                            Text("NPR \(QFXHelpers.fmtNp(item.gross)) • \(QFXHelpers.fmtNp(item.sold))/\(QFXHelpers.fmtNp(item.cap)) (\(String(format: "%.1f", item.occ))%) • \(item.shows) shows")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(hex: "#9CA3AF"))
+                        }
+                        .listRowBackground(Color(hex: "#161B26"))
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .onAppear {
+            if cityWatchInput.isEmpty {
+                cityWatchInput = watchedCity
+            }
+        }
+    }
+}
