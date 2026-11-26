@@ -1,5 +1,64 @@
 import SwiftUI
 
+struct AnalyticsSlotsTab: View {
+    let shows: [ShowRecord]
+    let totalGross: Double
+    let sortMetric: AnalyticsSortMetric
+
+    var body: some View {
+        let slotGroups = Dictionary(grouping: shows) { AnalyticsSlotFilter.classify(timeStr: $0.show_time).rawValue }
+        let entries = slotGroups.map { key, list -> AnalyticsStatEntry in
+            let g = list.reduce(0.0) { $0 + $1.gross_npr }
+            let n = list.reduce(0.0) { $0 + $1.net_npr }
+            let s = list.reduce(0) { $0 + $1.sold }
+            let c = list.reduce(0) { $0 + $1.capacity }
+            let bo = list.reduce(0) { $0 + $1.boxoffice_sold }
+            let onl = list.reduce(0) { $0 + $1.online_sold }
+            let d = Set(list.map(\.date)).count
+            let occ = c > 0 ? (Double(s) / Double(c)) * 100.0 : 0.0
+            return AnalyticsStatEntry(key: key, gross: g, net: n, sold: s, cap: c, bo: bo, onl: onl, shows: list.count, activeDays: d, occ: occ)
+        }.sorted { a, b in
+            switch sortMetric {
+            case .gross: return a.gross > b.gross
+            case .sold: return a.sold > b.sold
+            case .occupancy: return a.occ > b.occ
+            case .perShow: return a.grossPerShow > b.grossPerShow
+            }
+        }
+
+        List {
+            if entries.isEmpty {
+                Text("No showtime slot records match the current filters.")
+                    .font(.system(size: 13))
+                    .foregroundColor(Color(hex: "#9CA3AF"))
+                    .listRowBackground(Color(hex: "#161B26"))
+            } else {
+                ForEach(Array(entries.enumerated()), id: \.element.id) { idx, item in
+                    let share = totalGross > 0 ? (item.gross / totalGross) * 100.0 : 0.0
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Text("#\(idx + 1) \(item.key)")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+                            Spacer()
+                            Text("\(String(format: "%.1f", share))% share")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(Color(hex: "#34D399"))
+                        }
+                        Text("NPR \(QFXHelpers.fmtNp(item.gross)) (\(QFXHelpers.fmtNp(item.grossPerShow))/show) • \(QFXHelpers.fmtNp(item.sold))/\(QFXHelpers.fmtNp(item.cap)) (\(String(format: "%.1f", item.occ))%) • ONL \(item.onlPct)%")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
+                    }
+                    .padding(.vertical, 4)
+                    .listRowBackground(Color(hex: "#161B26"))
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+    }
+}
+
 struct AnalyticsChannelTab: View {
     let shows: [ShowRecord]
 
@@ -118,8 +177,8 @@ struct AnalyticsCinemasTab: View {
                         Text("#\(idx + 1) \(item.key)")
                             .font(.system(size: 14, weight: .bold))
                             .foregroundColor(.white)
-                        Text("NPR \(QFXHelpers.fmtNp(item.gross)) • \(QFXHelpers.fmtNp(item.sold))/\(QFXHelpers.fmtNp(item.cap)) (\(String(format: "%.1f", item.occ))%) • \(item.shows) shows")
-                            .font(.system(size: 11))
+                        Text("NPR \(QFXHelpers.fmtNp(item.gross)) (\(QFXHelpers.fmtNp(item.grossPerShow))/show) • \(QFXHelpers.fmtNp(item.sold))/\(QFXHelpers.fmtNp(item.cap)) (\(String(format: "%.1f", item.occ))%) • ONL \(item.onlPct)%")
+                            .font(.system(size: 11.5))
                             .foregroundColor(Color(hex: "#9CA3AF"))
                     }
                     .padding(.vertical, 3)
@@ -193,7 +252,7 @@ struct AnalyticsCitiesTab: View {
                                         .font(.system(size: 11))
                                         .foregroundColor(Color(hex: "#9CA3AF"))
                                 }
-                                Text("NPR \(QFXHelpers.fmtNp(item.gross)) • \(QFXHelpers.fmtNp(item.sold))/\(QFXHelpers.fmtNp(item.cap)) (\(String(format: "%.1f", item.occ))%) • \(item.shows) shows")
+                                Text("NPR \(QFXHelpers.fmtNp(item.gross)) • \(QFXHelpers.fmtNp(item.sold))/\(QFXHelpers.fmtNp(item.cap)) (\(String(format: "%.1f", item.occ))%) • \(item.shows) shows • ONL \(item.onlPct)%")
                                     .font(.system(size: 11))
                                     .foregroundColor(Color(hex: "#D1D5DB"))
                             }
@@ -240,8 +299,8 @@ struct AnalyticsCitiesTab: View {
                             Text("#\(idx + 1) \(item.key)")
                                 .font(.system(size: 14, weight: .bold))
                                 .foregroundColor(.white)
-                            Text("NPR \(QFXHelpers.fmtNp(item.gross)) • \(QFXHelpers.fmtNp(item.sold))/\(QFXHelpers.fmtNp(item.cap)) (\(String(format: "%.1f", item.occ))%) • \(item.shows) shows")
-                                .font(.system(size: 11))
+                            Text("NPR \(QFXHelpers.fmtNp(item.gross)) (\(QFXHelpers.fmtNp(item.grossPerShow))/show) • \(QFXHelpers.fmtNp(item.sold))/\(QFXHelpers.fmtNp(item.cap)) (\(String(format: "%.1f", item.occ))%) • ONL \(item.onlPct)%")
+                                .font(.system(size: 11.5))
                                 .foregroundColor(Color(hex: "#9CA3AF"))
                         }
                         .listRowBackground(Color(hex: "#161B26"))
