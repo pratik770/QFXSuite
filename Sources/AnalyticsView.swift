@@ -9,15 +9,13 @@ struct AnalyticsView: View {
     @State private var selectedCity: String = "ALL"
     @State private var selectedMovie: String = "ALL"
     @State private var selectedSlot: AnalyticsSlotFilter = .all
-    @State private var selectedDayNum: Int = 0 // 0 = ALL, 1 = Day 1, 2 = Day 2...
+    @State private var selectedDayNum: Int = 0
     @State private var sortMetric: AnalyticsSortMetric = .gross
     @State private var selectedTab: Int = 0
     @State private var pickedCalDate: String? = nil
 
-    // City Benchmark Banner (persisted, tap right icon to switch city)
     @AppStorage("qfx_benchmark_city") private var benchmarkCity: String = "Birgunj"
 
-    // Action Bar Modals
     @State private var showCopyPicker = false
     @State private var showDateCalendar = false
     @State private var shareItems: [Any] = []
@@ -46,7 +44,7 @@ struct AnalyticsView: View {
                     ? "No dates"
                     : "[\(sortedDates.first!) → \(sortedDates.last!)]"
 
-                // 1. Top Action Buttons Bar: Folder | Reload | Reset | Copy | Card 4:5 | CSV
+                // Top Action Buttons Bar
                 HStack(spacing: 5) {
                     AnalyticsTopBtn(title: "Folder", bg: "#2563EB") {
                         showCopyPicker = true
@@ -68,7 +66,7 @@ struct AnalyticsView: View {
                     }
                 }
 
-                // 2. Cumulative Gross KPI Card
+                // Cumulative Gross KPI Card
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Cumulative Gross: NPR \(QFXHelpers.fmtNp(totalGross)) (Net: \(QFXHelpers.fmtNp(totalNet)))")
                         .font(.system(size: 14, weight: .bold))
@@ -94,10 +92,10 @@ struct AnalyticsView: View {
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(hex: "#1E3A8A"), lineWidth: 1))
                 .cornerRadius(10)
 
-                // 3. Amber CITY BENCHMARK Banner
+                // Amber CITY BENCHMARK Banner
                 cityBenchmarkBanner(allShows: shows)
 
-                // 4. Filter Chips Row: Date: ALL | City: ALL | Movie: ALL | Slot: ALL | Days: ALL | Sort
+                // Filter Chips Row
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         Button {
@@ -169,7 +167,7 @@ struct AnalyticsView: View {
                     }
                 }
 
-                // 5. Range Pills Row: All | Today | Weekly | Monthly | Last 7D | Last 15D | Last 30D
+                // Range Pills Row
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(AnalyticsRangePreset.allCases) { preset in
@@ -190,7 +188,7 @@ struct AnalyticsView: View {
                     }
                 }
 
-                // 6. 6 Tabs: Movies | Calendar | Slots | BO vs ONL | Cinemas | Cities
+                // 6 Tabs
                 HStack(spacing: 4) {
                     let tabTitles = ["Movies", "Calendar", "Slots", "BO vs ONL", "Cinemas", "Cities"]
                     ForEach(0..<tabTitles.count, id: \.self) { idx in
@@ -210,7 +208,7 @@ struct AnalyticsView: View {
                     }
                 }
 
-                // 7. Tab Content
+                // Tab Content with SeatMapView routing across all show-bearing tabs
                 Group {
                     switch selectedTab {
                     case 0:
@@ -218,7 +216,8 @@ struct AnalyticsView: View {
                             shows: shows,
                             allShowsForTrajectory: storage.cachedShowsList,
                             totalGross: totalGross,
-                            sortMetric: sortMetric
+                            sortMetric: sortMetric,
+                            onSelectShow: onSelectShow
                         )
                     case 1:
                         CalendarPanelView(
@@ -231,14 +230,16 @@ struct AnalyticsView: View {
                         AnalyticsSlotsTab(
                             shows: shows,
                             totalGross: totalGross,
-                            sortMetric: sortMetric
+                            sortMetric: sortMetric,
+                            onSelectShow: onSelectShow
                         )
                     case 3:
                         AnalyticsChannelTab(shows: shows)
                     case 4:
                         AnalyticsCinemasTab(
                             shows: shows,
-                            sortMetric: sortMetric
+                            sortMetric: sortMetric,
+                            onSelectShow: onSelectShow
                         )
                     default:
                         AnalyticsCitiesTab(
@@ -298,7 +299,6 @@ struct AnalyticsView: View {
         }
     }
 
-    // MARK: - Amber City Benchmark Banner
     @ViewBuilder
     private func cityBenchmarkBanner(allShows: [ShowRecord]) -> some View {
         let cities = allCities()
@@ -360,7 +360,6 @@ struct AnalyticsView: View {
         .cornerRadius(10)
     }
 
-    // MARK: - Filtering & Exports
     private func resetAllFilters() {
         rangePreset = .all
         selectedDate = "ALL"
