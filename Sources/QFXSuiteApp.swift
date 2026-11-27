@@ -22,6 +22,7 @@ struct RootContainerView: View {
     @StateObject private var storage = QFXStorage.shared
     @StateObject private var driveSync = GoogleDriveSyncEngine.shared
     @AppStorage("qfx_gdrive_auto_sync_full") private var autoSyncAfterFullScan: Bool = false
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var targetDate: String = QFXHelpers.todayString()
     @State private var path: [AppRoute] = []
@@ -175,6 +176,19 @@ struct RootContainerView: View {
                 Button("OK", role: .cancel) {}
             } message: {
                 Text(importAlertMsg ?? "")
+            }
+            .onChange(of: driveSync.isSyncing) { _, syncing in
+                UIApplication.shared.isIdleTimerDisabled = syncing
+            }
+            .onChange(of: showDriveSyncSheet) { _, _ in
+                if driveSync.isSyncing {
+                    UIApplication.shared.isIdleTimerDisabled = true
+                }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active && driveSync.isSyncing {
+                    UIApplication.shared.isIdleTimerDisabled = true
+                }
             }
             .task {
                 storage.ensureBaseFoldersExist()
