@@ -19,6 +19,7 @@ struct DashboardView: View {
     @State private var collapsedShowGroups: Set<String> = []
 
     @State private var showCalendar = false
+    @State private var showMoviePicker = false
     @State private var showCopyPicker = false
     @State private var shareItems: [Any] = []
     @State private var showShareSheet = false
@@ -49,7 +50,7 @@ struct DashboardView: View {
                 let leftCount = max(0, shows.count - startedCount)
                 let channelsLine = aggregatedChannelsText(for: shows)
 
-                // 1. 3-Line KPI Summary Card (Exact Match to Video)
+                // 1. 3-Line KPI Summary Card
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Gross: NPR \(QFXHelpers.fmtNp(totalGross)) (Net: \(QFXHelpers.fmtNp(totalNet)))")
                         .font(.system(size: 16, weight: .bold))
@@ -109,11 +110,9 @@ struct DashboardView: View {
                         )
                     }
 
-                    Menu {
-                        Button("Movie: ALL") { selectedMovie = "ALL" }
-                        ForEach(distinctValues(for: \.movie), id: \.self) { m in
-                            Button(m) { selectedMovie = m }
-                        }
+                    Button {
+                        isSearchFocused = false
+                        showMoviePicker = true
                     } label: {
                         DashboardChip(
                             title: selectedMovie == "ALL" ? "Movie: ALL" : selectedMovie,
@@ -278,6 +277,24 @@ struct DashboardView: View {
             )
             .presentationDetents([.medium])
         }
+        .sheet(isPresented: $showMoviePicker) {
+            MoviePickerModalView(
+                selectedMovie: $selectedMovie,
+                scopedShows: moviePickerScopedShows(),
+                allShows: storage.cachedShowsList
+            ) { pickedMovie, usedAllScope in
+                if usedAllScope && pickedMovie != "ALL" {
+                    let inScope = moviePickerScopedShows().contains {
+                        $0.movie.trimmingCharacters(in: .whitespacesAndNewlines) == pickedMovie
+                    }
+                    if !inScope {
+                        selectedDate = "ALL"
+                        selectedCity = "ALL"
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+        }
         .sheet(isPresented: $showCopyPicker) {
             CopyDocumentPicker { urls in
                 showCopyPicker = false
@@ -311,7 +328,7 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: - Tab 0, 1, 2: Ranked Group Lists (Matches Video Layout)
+    // MARK: - Tab 0, 1, 2: Ranked Group Lists
     @ViewBuilder
     private func groupedMoviesList(shows: [ShowRecord]) -> some View {
         let grouped = Dictionary(grouping: shows) { $0.movie.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -433,7 +450,7 @@ struct DashboardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - Tab 3: Shows Grouped by Cinema (Matches Video 00:25 & 00:30)
+    // MARK: - Tab 3: Shows Grouped by Cinema
     @ViewBuilder
     private func groupedShowsByCinemaList(shows: [ShowRecord]) -> some View {
         let grouped = Dictionary(grouping: shows) {
@@ -612,6 +629,13 @@ struct DashboardView: View {
             return storage.cachedShowsList
         }
         return storage.cachedShowsList.filter { $0.date == selectedDate }
+    }
+
+    private func moviePickerScopedShows() -> [ShowRecord] {
+        baseDateShows().filter { s in
+            if selectedCity != "ALL" && s.city != selectedCity { return false }
+            return true
+        }
     }
 
     private func distinctValues(for kp: KeyPath<ShowRecord, String>) -> [String] {
