@@ -237,7 +237,6 @@ struct GoogleDriveSyncSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                // Status Card with Live ETA Badge (Expanded to 3 lines so full filename is visible)
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .top) {
                         Text(syncEngine.statusText)
@@ -264,7 +263,6 @@ struct GoogleDriveSyncSheet: View {
                 .background(Color(hex: "#131926"))
                 .cornerRadius(10)
 
-                // Auto-Sync After Full Scan Toggle
                 Toggle(isOn: $autoSyncAfterFullScan) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Auto-sync when Full Scan completes")
@@ -280,7 +278,6 @@ struct GoogleDriveSyncSheet: View {
                 .background(Color(hex: "#131926"))
                 .cornerRadius(10)
 
-                // Sync / Cancel & Credentials Toggle
                 HStack(spacing: 8) {
                     if syncEngine.isSyncing {
                         Button("Stop Sync") {
@@ -400,7 +397,6 @@ struct GoogleDriveSyncSheet: View {
                     .cornerRadius(10)
                 }
 
-                // Live Sync Log Console
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 4) {
@@ -437,6 +433,179 @@ struct GoogleDriveSyncSheet: View {
                     showCredentialsForm = true
                 }
             }
+        }
+    }
+}
+
+struct MoviePickerModalView: View {
+    @Binding var selectedMovie: String
+    let scopedShows: [ShowRecord]
+    let allShows: [ShowRecord]
+    let onSelectMovie: (_ movie: String, _ usedAllScope: Bool) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var query: String = ""
+    @State private var showAllCached: Bool = false
+    @FocusState private var isSearchFocused: Bool
+
+    private struct MovieOption: Identifiable {
+        var id: String { title }
+        let title: String
+        let latestDate: String
+        let firstDate: String
+        let showCount: Int
+        let gross: Double
+    }
+
+    var body: some View {
+        let scopedOptions = buildOptions(from: scopedShows)
+        let allOptions = buildOptions(from: allShows)
+        let hasDifferentScopes = scopedOptions.count != allOptions.count
+        let activePool = (showAllCached || !hasDifferentScopes) ? allOptions : scopedOptions
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filteredOptions = trimmed.isEmpty
+            ? activePool
+            : activePool.filter { $0.title.lowercased().contains(trimmed) }
+
+        NavigationStack {
+            VStack(spacing: 10) {
+                // Live Search Box with Inline Clear (✕) Button
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+
+                    TextField("Search movie name...", text: $query)
+                        .font(.system(size: 14))
+                        .foregroundColor(.white)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .focused($isSearchFocused)
+
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundColor(Color(hex: "#9CA3AF"))
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 38)
+                .background(Color(hex: "#1F2937"))
+                .cornerRadius(10)
+
+                // Scope Toggle: Matching Filters vs. All Cached
+                if hasDifferentScopes {
+                    Picker("Movie Scope", selection: $showAllCached) {
+                        Text("Matching Filters (\(scopedOptions.count))").tag(false)
+                        Text("All Cached (\(allOptions.count))").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                // Movie List (Sorted by Most Recent Show Date, then Gross)
+                List {
+                    Button {
+                        isSearchFocused = false
+                        selectedMovie = "ALL"
+                        onSelectMovie("ALL", false)
+                        dismiss()
+                    } label: {
+                        HStack {
+                            Text("All Movies")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+                            Spacer()
+                            if selectedMovie == "ALL" {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundColor(Color(hex: "#34D399"))
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .listRowBackground(Color(hex: "#161B26"))
+
+                    ForEach(filteredOptions) { item in
+                        Button {
+                            isSearchFocused = false
+                            let pickedFromAll = showAllCached && hasDifferentScopes
+                            selectedMovie = item.title
+                            onSelectMovie(item.title, pickedFromAll)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.title)
+                                        .font(.system(size: 14, weight: .bold))
+                                        .foregroundColor(.white)
+                                        .multilineTextAlignment(.leading)
+
+                                    let dateSpan = item.firstDate == item.latestDate
+                                        ? item.latestDate
+                                        : "\(item.firstDate) → \(item.latestDate)"
+                                    Text("\(dateSpan) • \(QFXHelpers.fmtNp(item.showCount)) shows • NPR \(QFXHelpers.fmtNp(item.gross))")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Color(hex: "#9CA3AF"))
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if selectedMovie == item.title {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundColor(Color(hex: "#34D399"))
+                                }
+                            }
+                            .padding(.vertical, 3)
+                        }
+                        .listRowBackground(Color(hex: "#161B26"))
+                    }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .scrollDismissesKeyboard(.interactively)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            .background(Color(hex: "#0B0F17").ignoresSafeArea())
+            .navigationTitle("Select Movie")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Close") {
+                        isSearchFocused = false
+                        dismiss()
+                    }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        isSearchFocused = false
+                    }
+                    .font(.system(size: 15, weight: .bold))
+                }
+            }
+        }
+    }
+
+    private func buildOptions(from source: [ShowRecord]) -> [MovieOption] {
+        let grouped = Dictionary(grouping: source) { $0.movie.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return grouped.compactMap { title, list -> MovieOption? in
+            guard !title.isEmpty else { return nil }
+            let dates = list.map(\.date).sorted()
+            let gross = list.reduce(0.0) { $0 + $1.gross_npr }
+            return MovieOption(
+                title: title,
+                latestDate: dates.last ?? "",
+                firstDate: dates.first ?? "",
+                showCount: list.count,
+                gross: gross
+            )
+        }.sorted { a, b in
+            if a.latestDate != b.latestDate { return a.latestDate > b.latestDate }
+            if a.gross != b.gross { return a.gross > b.gross }
+            return a.title < b.title
         }
     }
 }
