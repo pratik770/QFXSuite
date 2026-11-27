@@ -237,13 +237,13 @@ struct GoogleDriveSyncSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                // Status Card with Live ETA Badge
+                // Status Card with Live ETA Badge (Expanded to 3 lines so full filename is visible)
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
+                    HStack(alignment: .top) {
                         Text(syncEngine.statusText)
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(Color(hex: "#34D399"))
-                            .lineLimit(2)
+                            .lineLimit(3)
                         Spacer()
                         if syncEngine.isSyncing && !syncEngine.etaText.isEmpty {
                             Text(syncEngine.etaText)
