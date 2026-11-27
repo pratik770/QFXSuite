@@ -11,14 +11,11 @@ struct LauncherView: View {
     let onOpenDashboard: () -> Void
     let onOpenAnalytics: () -> Void
     let onOpenDriveSync: () -> Void
-    let onImportFiles: () -> Void
-    let onImportFolder: () -> Void
-    let onOpenInFilesApp: () -> Void
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 14) {
-                Spacer(minLength: 14)
+            VStack(spacing: 15) {
+                Spacer(minLength: 16)
                 Text("🎬 QFX Box Office Suite")
                     .font(.system(size: 24, weight: .bold))
                     .foregroundColor(Color(hex: "#F9FAFB"))
@@ -34,13 +31,33 @@ struct LauncherView: View {
                         .font(.system(size: 14, weight: .bold))
                         .foregroundColor(Color(hex: "#D1D5DB"))
 
-                    TextField("YYYY-MM-DD", text: $targetDate)
-                        .font(.system(size: 15, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(.vertical, 8)
-                        .background(Color(hex: "#1F2937"))
-                        .cornerRadius(8)
+                    HStack(spacing: 4) {
+                        TextField("YYYY-MM-DD", text: $targetDate)
+                            .font(.system(size: 15, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.center)
+                            .onChange(of: targetDate) { _, newValue in
+                                let formatted = Self.formatDateInput(newValue)
+                                if formatted != newValue {
+                                    targetDate = formatted
+                                }
+                            }
+
+                        if !targetDate.isEmpty {
+                            Button {
+                                targetDate = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 15))
+                                    .foregroundColor(Color(hex: "#9CA3AF"))
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 8)
+                    .background(Color(hex: "#1F2937"))
+                    .cornerRadius(8)
 
                     Button(action: onOpenCalendar) {
                         Text("📅")
@@ -89,45 +106,23 @@ struct LauncherView: View {
                     action: onOpenDriveSync
                 )
 
-                VStack(spacing: 8) {
-                    HStack(spacing: 8) {
-                        Button(action: onImportFiles) {
-                            Text("📄 Pick JSON/CSV")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 44)
-                                .background(Color(hex: "#374151"))
-                                .cornerRadius(10)
-                        }
-
-                        Button(action: onImportFolder) {
-                            Text("🌐 Import URL")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 44)
-                                .background(Color(hex: "#374151"))
-                                .cornerRadius(10)
-                        }
-                    }
-
-                    Button(action: onOpenInFilesApp) {
-                        Text("📂 Copy Folders via Files App (On My iPhone → QFXSuite)")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundColor(Color(hex: "#93C5FD"))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 42)
-                            .background(Color(hex: "#1E293B"))
-                            .cornerRadius(10)
-                    }
-                }
-
-                Spacer(minLength: 14)
+                Spacer(minLength: 16)
             }
             .padding(.horizontal, 20)
             .frame(maxWidth: 480)
         }
+    }
+
+    static func formatDateInput(_ raw: String) -> String {
+        let digits = String(raw.filter(\.isNumber).prefix(8))
+        var result = ""
+        for (idx, ch) in digits.enumerated() {
+            if idx == 4 || idx == 6 {
+                result.append("-")
+            }
+            result.append(ch)
+        }
+        return result
     }
 }
 
@@ -294,25 +289,49 @@ struct GoogleDriveSyncSheet: View {
                             .font(.system(size: 12, weight: .bold))
                             .foregroundColor(Color(hex: "#93C5FD"))
 
-                        TextField("OAuth Client ID", text: $clientId)
-                            .font(.system(size: 12, design: .monospaced))
-                            .padding(8)
-                            .background(Color(hex: "#1F2937"))
-                            .cornerRadius(7)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
+                        HStack(spacing: 6) {
+                            TextField("OAuth Client ID", text: $clientId)
+                                .font(.system(size: 12, design: .monospaced))
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                            if !clientId.isEmpty {
+                                Button { clientId = "" } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundColor(Color(hex: "#9CA3AF"))
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .background(Color(hex: "#1F2937"))
+                        .cornerRadius(7)
 
-                        SecureField("OAuth Client Secret", text: $clientSecret)
-                            .font(.system(size: 12, design: .monospaced))
-                            .padding(8)
-                            .background(Color(hex: "#1F2937"))
-                            .cornerRadius(7)
+                        HStack(spacing: 6) {
+                            SecureField("OAuth Client Secret", text: $clientSecret)
+                                .font(.system(size: 12, design: .monospaced))
+                            if !clientSecret.isEmpty {
+                                Button { clientSecret = "" } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundColor(Color(hex: "#9CA3AF"))
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .background(Color(hex: "#1F2937"))
+                        .cornerRadius(7)
 
-                        SecureField("OAuth Refresh Token", text: $refreshToken)
-                            .font(.system(size: 12, design: .monospaced))
-                            .padding(8)
-                            .background(Color(hex: "#1F2937"))
-                            .cornerRadius(7)
+                        HStack(spacing: 6) {
+                            SecureField("OAuth Refresh Token", text: $refreshToken)
+                                .font(.system(size: 12, design: .monospaced))
+                            if !refreshToken.isEmpty {
+                                Button { refreshToken = "" } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundColor(Color(hex: "#9CA3AF"))
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .background(Color(hex: "#1F2937"))
+                        .cornerRadius(7)
 
                         HStack(spacing: 8) {
                             Button("Save Keys") {
