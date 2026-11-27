@@ -196,6 +196,7 @@ struct ScanningProgressView: View {
 
 struct GoogleDriveSyncSheet: View {
     @ObservedObject private var syncEngine = GoogleDriveSyncEngine.shared
+    @AppStorage("qfx_gdrive_auto_sync_full") private var autoSyncAfterFullScan: Bool = false
     @Environment(\.dismiss) private var dismiss
 
     @State private var clientId: String = ""
@@ -206,16 +207,45 @@ struct GoogleDriveSyncSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                // Status Card
+                // Status Card with Live ETA Badge
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(syncEngine.statusText)
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(Color(hex: "#34D399"))
+                    HStack {
+                        Text(syncEngine.statusText)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(Color(hex: "#34D399"))
+                            .lineLimit(2)
+                        Spacer()
+                        if syncEngine.isSyncing && !syncEngine.etaText.isEmpty {
+                            Text(syncEngine.etaText)
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundColor(Color(hex: "#FBBF24"))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color(hex: "#292014"))
+                                .cornerRadius(6)
+                        }
+                    }
                     Text("Only new files or files whose SHA-256 content changed are uploaded to 'QFXSuite_Backup' on Google Drive.")
                         .font(.system(size: 11))
                         .foregroundColor(Color(hex: "#9CA3AF"))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(Color(hex: "#131926"))
+                .cornerRadius(10)
+
+                // Auto-Sync After Full Scan Toggle
+                Toggle(isOn: $autoSyncAfterFullScan) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Auto-sync when Full Scan completes")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.white)
+                        Text("Automatically uploads new/updated files after a Full Scan finishes")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
+                    }
+                }
+                .tint(Color(hex: "#0284C7"))
                 .padding(12)
                 .background(Color(hex: "#131926"))
                 .cornerRadius(10)
