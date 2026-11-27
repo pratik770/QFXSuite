@@ -19,6 +19,7 @@ struct AnalyticsView: View {
 
     @State private var showCopyPicker = false
     @State private var showDateCalendar = false
+    @State private var showMoviePicker = false
     @State private var shareItems: [Any] = []
     @State private var showShareSheet = false
     @State private var copiedBanner = false
@@ -107,7 +108,7 @@ struct AnalyticsView: View {
 
                 // 4. Two-Row Filter Chips
                 VStack(spacing: 5) {
-                    // Row 1: Date | City | Cinema | Movie
+                    // Row 1: Date | City | Cinema | Movie (Searchable Picker Sheet)
                     HStack(spacing: 5) {
                         Button {
                             showDateCalendar = true
@@ -150,11 +151,8 @@ struct AnalyticsView: View {
                             )
                         }
 
-                        Menu {
-                            Button("Movie: ALL") { selectedMovie = "ALL" }
-                            ForEach(allMovies(), id: \.self) { m in
-                                Button(m) { selectedMovie = m }
-                            }
+                        Button {
+                            showMoviePicker = true
                         } label: {
                             AnalyticsFilterChip(
                                 title: selectedMovie == "ALL" ? "Movie: ALL" : selectedMovie,
@@ -306,6 +304,26 @@ struct AnalyticsView: View {
             )
             .presentationDetents([.medium])
         }
+        .sheet(isPresented: $showMoviePicker) {
+            MoviePickerModalView(
+                selectedMovie: $selectedMovie,
+                scopedShows: moviePickerScopedShows(),
+                allShows: storage.cachedShowsList
+            ) { pickedMovie, usedAllScope in
+                if usedAllScope && pickedMovie != "ALL" {
+                    let inScope = moviePickerScopedShows().contains {
+                        $0.movie.trimmingCharacters(in: .whitespacesAndNewlines) == pickedMovie
+                    }
+                    if !inScope {
+                        rangePreset = .all
+                        selectedDate = "ALL"
+                        selectedCity = "ALL"
+                        selectedCinema = "ALL"
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+        }
         .sheet(isPresented: $showCopyPicker) {
             CopyDocumentPicker { urls in
                 showCopyPicker = false
@@ -450,8 +468,14 @@ struct AnalyticsView: View {
         return Array(Set(base.map(\.cinema).filter { !$0.isEmpty })).sorted()
     }
 
-    private func allMovies() -> [String] {
-        Array(Set(storage.cachedShowsList.map(\.movie).filter { !$0.isEmpty })).sorted()
+    private func moviePickerScopedShows() -> [ShowRecord] {
+        let allowedDates = allowedDateSet()
+        return storage.cachedShowsList.filter { s in
+            if let allowed = allowedDates, !allowed.contains(s.date) { return false }
+            if selectedCity != "ALL" && s.city != selectedCity { return false }
+            if selectedCinema != "ALL" && s.cinema != selectedCinema { return false }
+            return true
+        }
     }
 
     private func allowedDateSet() -> Set<String>? {
