@@ -21,9 +21,11 @@ workflows:
       - name: Build Unsigned Release .app
         script: |
           set -o pipefail
-          PROJECT_FILE=$(ls -d *.xcodeproj 2>/dev/null | head -n 1)
+          mkdir -p build
+
+          PROJECT_FILE=$(find . -maxdepth 2 -name "*.xcodeproj" | head -n 1)
           if [ -z "$PROJECT_FILE" ]; then
-            echo "❌ ERROR: No .xcodeproj file found in repository root."
+            echo "❌ ERROR: No .xcodeproj file found."
             ls -la
             exit 1
           fi
@@ -41,7 +43,7 @@ workflows:
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            AD_HOC_CODE_SIGNING_ALLOWED=NO | tee build/xcodebuild.log || {
+            AD_HOC_CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/xcodebuild.log || {
               echo "================ COMPILER ERRORS ================"
               grep -E "error:|fatal error:|BUILD FAILED" build/xcodebuild.log | tail -n 30
               exit 1
@@ -63,3 +65,4 @@ workflows:
 
     artifacts:
       - build/*.zip
+      - build/xcodebuild.log
