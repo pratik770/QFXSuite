@@ -5,202 +5,249 @@ struct DashboardView: View {
     let onSelectShow: (ShowRecord) -> Void
 
     @ObservedObject private var storage = QFXStorage.shared
-    @State private var selectedDate: String = "ALL"
+    @State private var selectedDate: String
     @State private var selectedCity: String = "ALL"
+    @State private var selectedCinema: String = "ALL"
     @State private var selectedMovie: String = "ALL"
-    @State private var statusFilter: String = "ALL"
-    @State private var searchQuery: String = ""
-    @State private var tabIndex: Int = 0
-    @State private var showDateCalendar = false
+    @State private var selectedStatus: String = "ALL"
+    @State private var searchText: String = ""
+    @State private var sortMode: Int = 0 // 0=Time, 1=Gross, 2=Occ%, 3=Sold
+    @State private var showCalendar = false
     @State private var showCopyPicker = false
+    @State private var shareItems: [Any] = []
+    @State private var showShareSheet = false
+    @State private var copiedBanner = false
     @State private var isImporting = false
     @State private var importAlertMsg: String?
 
-    private let statusModes = ["ALL", "STARTED", "UPCOMING"]
+    init(initialDate: String, onSelectShow: @escaping (ShowRecord) -> Void) {
+        self.initialDate = initialDate
+        self.onSelectShow = onSelectShow
+        _selectedDate = State(initialValue: initialDate)
+    }
 
     var body: some View {
         ZStack {
             VStack(spacing: 8) {
-                let filtered = filteredShows()
-                let totalGross = filtered.reduce(0.0) { $0 + $1.gross_npr }
-                let totalNet = filtered.reduce(0.0) { $0 + $1.net_npr }
-                let totalSold = filtered.reduce(0) { $0 + $1.sold }
-                let totalBO = filtered.reduce(0) { $0 + $1.boxoffice_sold }
-                let totalONL = filtered.reduce(0) { $0 + $1.online_sold }
-                let totalCap = filtered.reduce(0) { $0 + $1.capacity }
-                let occ = totalCap > 0 ? Double(totalSold) / Double(totalCap) * 100 : 0
-                let startedCnt = filtered.filter { QFXHelpers.isShowStarted(dateStr: $0.date, timeStr: $0.show_time) }.count
+                let shows = filteredShows()
+                let totalGross = shows.reduce(0.0) { $0 + $1.gross_npr }
+                let totalNet = shows.reduce(0.0) { $0 + $1.net_npr }
+                let totalSold = shows.reduce(0) { $0 + $1.sold }
+                let totalCap = shows.reduce(0) { $0 + $1.capacity }
+                let totalBO = shows.reduce(0) { $0 + $1.boxoffice_sold }
+                let totalONL = shows.reduce(0) { $0 + $1.online_sold }
+                let occ = totalCap > 0 ? (Double(totalSold) / Double(totalCap)) * 100.0 : 0.0
 
+                // Top KPI Summary Card
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Gross: NPR \(QFXHelpers.fmtNp(totalGross))  (Net: \(QFXHelpers.fmtNp(totalNet)))")
-                        .font(.system(size: 16, weight: .bold))
+                    HStack {
+                        Text("📅 \(selectedDate)")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(Color(hex: "#93C5FD"))
+                        Spacer()
+                        Button("📅 Cal") {
+                            Task {
+                                await storage.refreshCache()
+                                showCalendar = true
+                            }
+                        }
+                        .font(.system(size: 11, weight: .bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(hex: "#2563EB"))
+                        .cornerRadius(6)
+
+                        Button("Reload") {
+                            Task { await storage.refreshCache(force: true) }
+                        }
+                        .font(.system(size: 11, weight: .bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(hex: "#1F2937"))
+                        .cornerRadius(6)
+
+                        Button(copiedBanner ? "Copied!" : "Copy") {
+                            copySummary(shows: shows)
+                        }
+                        .font(.system(size: 11, weight: .bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(hex: "#1F2937"))
+                        .cornerRadius(6)
+
+                        Button("CSV") {
+                            exportCSV(shows: shows)
+                        }
+                        .font(.system(size: 11, weight: .bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(hex: "#059669"))
+                        .cornerRadius(6)
+                    }
+
+                    Text("Gross: NPR \(QFXHelpers.fmtNp(totalGross))  |  Net: NPR \(QFXHelpers.fmtNp(totalNet))")
+                        .font(.system(size: 14, weight: .bold))
                         .foregroundColor(Color(hex: "#34D399"))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.7)
+                        .minimumScaleFactor(0.75)
 
-                    let chKpi = (totalBO > 0 || totalONL > 0) ? " • BO:\(QFXHelpers.fmtNp(totalBO)) / ONL:\(QFXHelpers.fmtNp(totalONL))" : ""
-                    Text("\(QFXHelpers.fmtNp(totalSold))/\(QFXHelpers.fmtNp(totalCap)) (\(String(format: "%.1f", occ))%)\(chKpi) • \(filtered.count) shows (\(startedCnt) started, \(filtered.count - startedCnt) left)")
+                    Text("Shows: \(shows.count)  •  Tickets: \(QFXHelpers.fmtNp(totalSold))/\(QFXHelpers.fmtNp(totalCap)) (\(String(format: "%.1f", occ))%)  •  BO: \(QFXHelpers.fmtNp(totalBO)) | ONL: \(QFXHelpers.fmtNp(totalONL))")
                         .font(.system(size: 11))
-                        .foregroundColor(Color(hex: "#9CA3AF"))
+                        .foregroundColor(Color(hex: "#D1D5DB"))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-
-                    let aggChannels = aggregateChannels(filtered)
-                    if !aggChannels.isEmpty {
-                        Text("Channels: \(aggChannels)")
-                            .font(.system(size: 11))
-                            .foregroundColor(Color(hex: "#60A5FA"))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
-                    }
+                        .minimumScaleFactor(0.75)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
+                .padding(10)
                 .background(Color(hex: "#131926"))
-                .cornerRadius(12)
+                .cornerRadius(10)
 
+                // Search & Sort Row with Clear (X) Button
                 HStack(spacing: 6) {
-                    // Interactive Calendar Button for Date Filter
-                    Button {
-                        showDateCalendar = true
-                    } label: {
-                        FilterChipLabel(
-                            title: selectedDate == "ALL" ? "📅 All" : "📅 \(selectedDate.suffix(5))",
-                            active: selectedDate != "ALL"
-                        )
-                    }
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 12))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
 
-                    Menu {
-                        Button("ALL") { selectedCity = "ALL" }
-                        ForEach(validCities(), id: \.self) { c in Button(c) { selectedCity = c } }
-                    } label: {
-                        FilterChipLabel(title: selectedCity == "ALL" ? "City: ALL" : String(selectedCity.prefix(9)), active: selectedCity != "ALL")
-                    }
+                        TextField("Search movie, cinema, hall, ID...", text: $searchText)
+                            .font(.system(size: 12))
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
 
-                    Menu {
-                        Button("ALL") { selectedMovie = "ALL" }
-                        ForEach(validMovies(), id: \.self) { m in Button(m) { selectedMovie = m } }
-                    } label: {
-                        FilterChipLabel(title: selectedMovie == "ALL" ? "Movie: ALL" : String(selectedMovie.prefix(9)), active: selectedMovie != "ALL")
+                        if !searchText.isEmpty {
+                            Button {
+                                searchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(Color(hex: "#9CA3AF"))
+                            }
+                        }
                     }
-
-                    Button {
-                        let next = (statusModes.firstIndex(of: statusFilter)! + 1) % statusModes.count
-                        statusFilter = statusModes[next]
-                    } label: {
-                        FilterChipLabel(
-                            title: statusFilter == "ALL" ? "All Shows" : (statusFilter == "STARTED" ? "Started" : "Upcoming"),
-                            active: statusFilter != "ALL",
-                            customColor: statusFilter == "STARTED" ? Color(hex: "#047857") : (statusFilter == "UPCOMING" ? Color(hex: "#B45309") : nil)
-                        )
-                    }
-                }
-
-                TextField("Filter cinema, movie, hall, channel, ss_id, or time...", text: $searchQuery)
-                    .font(.system(size: 13))
-                    .padding(9)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 7)
                     .background(Color(hex: "#161B26"))
                     .cornerRadius(8)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
 
-                Picker("Tab", selection: $tabIndex) {
-                    Text("Movies").tag(0)
-                    Text("Cities").tag(1)
-                    Text("Cinemas").tag(2)
-                    Text("Shows").tag(3)
+                    Picker("Sort", selection: $sortMode) {
+                        Text("Time").tag(0)
+                        Text("Gross").tag(1)
+                        Text("Occ%").tag(2)
+                        Text("Sold").tag(3)
+                    }
+                    .pickerStyle(.menu)
+                    .frame(height: 32)
+                    .background(Color(hex: "#1F2937"))
+                    .cornerRadius(8)
                 }
-                .pickerStyle(.segmented)
 
-                List {
-                    if tabIndex == 0 {
-                        ForEach(Array(aggregateMovies(filtered).enumerated()), id: \.element.key) { idx, item in
-                            Button {
-                                selectedMovie = item.key
-                                tabIndex = 3
-                            } label: {
-                                AggRowView(title: "#\(idx + 1) \(item.key)", stats: item.value)
+                // Filter Pills Row
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Menu {
+                            Button("City: ALL") { selectedCity = "ALL"; selectedCinema = "ALL" }
+                            ForEach(distinctValues(for: \.city), id: \.self) { c in
+                                Button(c) { selectedCity = c; selectedCinema = "ALL" }
                             }
-                            .listRowBackground(Color(hex: "#161B26"))
+                        } label: {
+                            FilterChip(title: selectedCity == "ALL" ? "City: ALL" : selectedCity, active: selectedCity != "ALL")
                         }
-                    } else if tabIndex == 1 {
-                        ForEach(Array(aggregateCities(filtered).enumerated()), id: \.element.key) { idx, item in
-                            Button {
-                                selectedCity = item.key
-                                searchQuery = ""
-                                tabIndex = 2
-                            } label: {
-                                AggRowView(title: "#\(idx + 1) \(item.key)", stats: item.value)
+
+                        Menu {
+                            Button("Cinema: ALL") { selectedCinema = "ALL" }
+                            ForEach(distinctCinemas(), id: \.self) { cin in
+                                Button(cin) { selectedCinema = cin }
                             }
-                            .listRowBackground(Color(hex: "#161B26"))
+                        } label: {
+                            FilterChip(title: selectedCinema == "ALL" ? "Cinema: ALL" : selectedCinema, active: selectedCinema != "ALL")
                         }
-                    } else if tabIndex == 2 {
-                        ForEach(Array(aggregateCinemas(filtered).enumerated()), id: \.element.key) { idx, item in
-                            Button {
-                                searchQuery = item.cinema
-                                tabIndex = 3
-                            } label: {
-                                AggRowView(title: "#\(idx + 1) \(item.cinema) (\(item.city))", stats: item.stats)
+
+                        Menu {
+                            Button("Movie: ALL") { selectedMovie = "ALL" }
+                            ForEach(distinctValues(for: \.movie), id: \.self) { m in
+                                Button(m) { selectedMovie = m }
                             }
-                            .listRowBackground(Color(hex: "#161B26"))
+                        } label: {
+                            FilterChip(title: selectedMovie == "ALL" ? "Movie: ALL" : selectedMovie, active: selectedMovie != "ALL")
                         }
-                    } else {
-                        ForEach(groupedShowsByCinema(filtered), id: \.header) { group in
-                            Section(header: Text(group.header).font(.system(size: 11, weight: .bold)).foregroundColor(Color(hex: "#93C5FD"))) {
-                                ForEach(group.shows) { s in
-                                    let started = QFXHelpers.isShowStarted(dateStr: s.date, timeStr: s.show_time)
-                                    Button {
-                                        onSelectShow(s)
-                                    } label: {
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text("\(s.date) • \(s.hall) • \(s.show_time) — \(s.movie) (\(s.format))\(s.is_new ? " [NEW]" : "")\(s.has_seat_snapshot ? " [SNAP]" : "")")
-                                                .font(.system(size: 13, weight: .bold))
-                                                .foregroundColor(started ? Color(hex: "#9CA3AF") : Color(hex: "#F3F4F6"))
-                                            let ch = (s.boxoffice_sold > 0 || s.online_sold > 0) ? " | BO:\(s.boxoffice_sold) ONL:\(s.online_sold)" : ""
-                                            Text("[\(started ? "● STARTED" : "○ UPCOMING")] ID:\(s.ss_id) • \(QFXHelpers.fmtNp(s.sold))/\(QFXHelpers.fmtNp(s.capacity)) (\(String(format: "%.1f", s.occupancy_pct))%)\(ch) | NPR \(QFXHelpers.fmtNp(s.gross_npr))")
-                                                .font(.system(size: 11))
-                                                .foregroundColor(Color(hex: "#9CA3AF"))
-                                        }
-                                    }
-                                    .listRowBackground(Color(hex: "#161B26"))
-                                }
+
+                        Menu {
+                            ForEach(["ALL", "Running/Done", "Upcoming"], id: \.self) { st in
+                                Button("Status: \(st)") { selectedStatus = st }
+                            }
+                        } label: {
+                            FilterChip(title: selectedStatus == "ALL" ? "Status: ALL" : selectedStatus, active: selectedStatus != "ALL")
+                        }
+
+                        if selectedCity != "ALL" || selectedCinema != "ALL" || selectedMovie != "ALL" || selectedStatus != "ALL" || !searchText.isEmpty {
+                            Button {
+                                selectedCity = "ALL"
+                                selectedCinema = "ALL"
+                                selectedMovie = "ALL"
+                                selectedStatus = "ALL"
+                                searchText = ""
+                            } label: {
+                                Text("✕ Clear")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(Color(hex: "#FCA5A5"))
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 28)
+                                    .background(Color(hex: "#3F1D24"))
+                                    .cornerRadius(7)
                             }
                         }
                     }
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
+
+                // Shows List
+                if shows.isEmpty {
+                    Spacer()
+                    VStack(spacing: 12) {
+                        Text("No cached shows found for \(selectedDate).")
+                            .font(.system(size: 13))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
+
+                        Button("📄 Pick JSON/ZIP Files to Import") {
+                            showCopyPicker = true
+                        }
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .frame(height: 40)
+                        .background(Color(hex: "#2563EB"))
+                        .cornerRadius(9)
+                    }
+                    Spacer()
+                } else {
+                    List(shows) { show in
+                        Button {
+                            onSelectShow(show)
+                        } label: {
+                            ShowRowCard(show: show)
+                        }
+                        .listRowBackground(Color(hex: "#161B26"))
+                        .listRowInsets(EdgeInsets(top: 5, leading: 8, bottom: 5, trailing: 8))
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
 
             if isImporting {
                 Color.black.opacity(0.65).ignoresSafeArea()
-                ProgressView("Extracting & importing QFX data...")
+                ProgressView("Importing QFX data...")
                     .padding(22)
                     .background(Color(hex: "#131926"))
                     .cornerRadius(12)
             }
         }
         .background(Color(hex: "#0B0F17").ignoresSafeArea())
-        .navigationTitle("QFX Box Office")
+        .navigationTitle("QFX Dashboard")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button("Copy") { copySummary(filteredShows()) }
-                Button("Reset") { resetFilters() }
-                Button("Reload") {
-                    Task { await storage.refreshCache(force: true) }
-                }
-                Button("Import") { showCopyPicker = true }
-            }
-        }
-        .sheet(isPresented: $showDateCalendar) {
-            CalendarModalView(
-                selectedDate: $selectedDate,
-                cachedDates: storage.availableDates,
-                allowAllOption: true
-            )
-            .presentationDetents([.medium])
+        .sheet(isPresented: $showCalendar) {
+            CalendarModalView(selectedDate: $selectedDate, cachedDates: storage.availableDates)
+                .presentationDetents([.medium])
         }
         .sheet(isPresented: $showCopyPicker) {
             CopyDocumentPicker { urls in
@@ -211,14 +258,13 @@ struct DashboardView: View {
                     let msg = await storage.importPickedURLs(urls)
                     isImporting = false
                     importAlertMsg = msg
-                    let dates = validDates()
-                    if let first = dates.first, !dates.contains(selectedDate) {
-                        selectedDate = first
-                    }
                 }
             }
         }
-        .alert("Import Complete", isPresented: Binding(
+        .sheet(isPresented: $showShareSheet) {
+            ShareActivitySheet(items: shareItems)
+        }
+        .alert("QFX Dashboard", isPresented: Binding(
             get: { importAlertMsg != nil },
             set: { if !$0 { importAlertMsg = nil } }
         )) {
@@ -228,169 +274,138 @@ struct DashboardView: View {
         }
         .task {
             await storage.refreshCache()
-            let dates = validDates()
-            if dates.contains(initialDate) {
-                selectedDate = initialDate
-            } else if let first = dates.first {
-                selectedDate = first
+            if !storage.availableDates.contains(selectedDate), let latest = storage.availableDates.sorted(by: >).first {
+                selectedDate = latest
             }
         }
     }
 
-    private func resetFilters() {
-        selectedDate = validDates().first ?? "ALL"
-        selectedCity = "ALL"
-        selectedMovie = "ALL"
-        statusFilter = "ALL"
-        searchQuery = ""
-        tabIndex = 0
+    private func dateShows() -> [ShowRecord] {
+        storage.cachedShowsList.filter { $0.date == selectedDate }
     }
 
-    private func validDates() -> [String] { Array(Set(storage.cachedShowsList.map(\.date))).sorted(by: >) }
-    private func validCities() -> [String] {
-        Array(Set(storage.cachedShowsList.filter { (selectedDate == "ALL" || $0.date == selectedDate) && (selectedMovie == "ALL" || $0.movie == selectedMovie) }.map(\.city))).sorted()
+    private func distinctValues(for kp: KeyPath<ShowRecord, String>) -> [String] {
+        Array(Set(dateShows().map { $0[keyPath: kp] }.filter { !$0.isEmpty })).sorted()
     }
-    private func validMovies() -> [String] {
-        Array(Set(storage.cachedShowsList.filter { (selectedDate == "ALL" || $0.date == selectedDate) && (selectedCity == "ALL" || $0.city == selectedCity) }.map(\.movie))).sorted()
+
+    private func distinctCinemas() -> [String] {
+        let base = selectedCity == "ALL" ? dateShows() : dateShows().filter { $0.city == selectedCity }
+        return Array(Set(base.map(\.cinema).filter { !$0.isEmpty })).sorted()
     }
 
     private func filteredShows() -> [ShowRecord] {
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let now = Date()
-        return storage.cachedShowsList.filter { s in
-            if selectedDate != "ALL" && s.date != selectedDate { return false }
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = dateShows().filter { s in
             if selectedCity != "ALL" && s.city != selectedCity { return false }
+            if selectedCinema != "ALL" && s.cinema != selectedCinema { return false }
             if selectedMovie != "ALL" && s.movie != selectedMovie { return false }
-            let started = QFXHelpers.isShowStarted(dateStr: s.date, timeStr: s.show_time, now: now)
-            if statusFilter == "STARTED" && !started { return false }
-            if statusFilter == "UPCOMING" && started { return false }
+            if selectedStatus == "Running/Done" && !QFXHelpers.isShowStartedOrDone(dateStr: s.date, timeStr: s.show_time) { return false }
+            if selectedStatus == "Upcoming" && QFXHelpers.isShowStartedOrDone(dateStr: s.date, timeStr: s.show_time) { return false }
             if !q.isEmpty {
-                let hay = "\(s.ss_id) \(s.date) \(s.city) \(s.cinema) \(s.hall) \(s.movie) \(s.show_time) \(s.format) \(s.channel_breakdown)".lowercased()
+                let hay = "\(s.movie) \(s.cinema) \(s.hall) \(s.city) \(s.ss_id)".lowercased()
                 if !hay.contains(q) { return false }
             }
             return true
         }
-    }
 
-    private func aggregateChannels(_ shows: [ShowRecord]) -> String {
-        var counts: [String: Int] = [:]
-        for s in shows {
-            let map = s.channel_counts.isEmpty ? QFXHelpers.parseChannelBreakdownString(s.channel_breakdown) : s.channel_counts
-            for (k, v) in map { counts[k, default: 0] += v }
-        }
-        return QFXHelpers.formatChannelBreakdown(counts)
-    }
-
-    struct AggStats {
-        var shows = 0, sold = 0, bo = 0, onl = 0, cap = 0
-        var gross = 0.0
-    }
-
-    private func aggregateMovies(_ shows: [ShowRecord]) -> [(key: String, value: AggStats)] {
-        var map: [String: AggStats] = [:]
-        for s in shows {
-            var st = map[s.movie, default: AggStats()]
-            st.shows += 1; st.sold += s.sold; st.bo += s.boxoffice_sold; st.onl += s.online_sold; st.cap += s.capacity; st.gross += s.gross_npr
-            map[s.movie] = st
-        }
-        return map.sorted { $0.value.gross != $1.value.gross ? $0.value.gross > $1.value.gross : $0.value.sold > $1.value.sold }
-    }
-
-    private func aggregateCities(_ shows: [ShowRecord]) -> [(key: String, value: AggStats)] {
-        var map: [String: AggStats] = [:]
-        for s in shows {
-            var st = map[s.city, default: AggStats()]
-            st.shows += 1; st.sold += s.sold; st.bo += s.boxoffice_sold; st.onl += s.online_sold; st.cap += s.capacity; st.gross += s.gross_npr
-            map[s.city] = st
-        }
-        return map.sorted { $0.value.gross != $1.value.gross ? $0.value.gross > $1.value.gross : $0.key < $1.key }
-    }
-
-    private func aggregateCinemas(_ shows: [ShowRecord]) -> [(key: String, cinema: String, city: String, stats: AggStats)] {
-        var map: [String: (cinema: String, city: String, stats: AggStats)] = [:]
-        for s in shows {
-            let k = "\(s.city)|\(s.cinema)"
-            var entry = map[k, default: (s.cinema, s.city, AggStats())]
-            entry.stats.shows += 1; entry.stats.sold += s.sold; entry.stats.bo += s.boxoffice_sold; entry.stats.onl += s.online_sold; entry.stats.cap += s.capacity; entry.stats.gross += s.gross_npr
-            map[k] = entry
-        }
-        return map.map { ($0.key, $0.value.cinema, $0.value.city, $0.value.stats) }
-            .sorted { $0.stats.gross > $1.stats.gross }
-    }
-
-    private func groupedShowsByCinema(_ shows: [ShowRecord]) -> [(header: String, shows: [ShowRecord])] {
-        let grouped = Dictionary(grouping: shows) { "\($0.cinema) (\($0.city))" }
-        return grouped.keys.sorted().map { key in
-            let list = grouped[key]!.sorted { a, b in
-                if a.date != b.date { return a.date < b.date }
+        return filtered.sorted { a, b in
+            switch sortMode {
+            case 1: return a.gross_npr > b.gross_npr
+            case 2: return a.occupancy_pct > b.occupancy_pct
+            case 3: return a.sold > b.sold
+            default:
+                if a.cinema != b.cinema { return a.cinema < b.cinema }
                 let ha = QFXHelpers.hallSortKey(a.hall), hb = QFXHelpers.hallSortKey(b.hall)
                 if ha != hb { return ha < hb }
                 return QFXHelpers.parseTimeMinutes(a.show_time) < QFXHelpers.parseTimeMinutes(b.show_time)
             }
-            let sold = list.reduce(0) { $0 + $1.sold }
-            let cap = list.reduce(0) { $0 + $1.capacity }
-            let gross = list.reduce(0.0) { $0 + $1.gross_npr }
-            let occ = cap > 0 ? Int((Double(sold) / Double(cap) * 100).rounded()) : 0
-            return ("\(key) • \(QFXHelpers.fmtNp(sold))/\(QFXHelpers.fmtNp(cap)) (\(occ)%) • NPR \(QFXHelpers.fmtNp(gross))", list)
         }
     }
 
-    private func copySummary(_ shows: [ShowRecord]) {
+    private func copySummary(shows: [ShowRecord]) {
         let totalGross = shows.reduce(0.0) { $0 + $1.gross_npr }
         let totalSold = shows.reduce(0) { $0 + $1.sold }
-        let totalBO = shows.reduce(0) { $0 + $1.boxoffice_sold }
-        let totalONL = shows.reduce(0) { $0 + $1.online_sold }
         let totalCap = shows.reduce(0) { $0 + $1.capacity }
-        let occ = totalCap > 0 ? Double(totalSold) / Double(totalCap) * 100 : 0
-        let onlPct = totalSold > 0 ? Double(totalONL) / Double(totalSold) * 100 : 0
-
+        let occ = totalCap > 0 ? Double(totalSold) / Double(totalCap) * 100.0 : 0.0
         var lines = [
-            "🎬 QFX Box Office (\(selectedDate) | City: \(selectedCity) | \(statusFilter))",
-            "Total: \(QFXHelpers.fmtNp(totalSold))/\(QFXHelpers.fmtNp(totalCap)) (\(String(format: "%.1f", occ))%) | BO: \(QFXHelpers.fmtNp(totalBO)) vs Online: \(QFXHelpers.fmtNp(totalONL)) (\(String(format: "%.1f", onlPct))%) | Gross: NPR \(QFXHelpers.fmtNp(totalGross))",
+            "🎬 QFX Box Office (\(selectedDate))",
+            "Shows: \(shows.count) | Sold: \(QFXHelpers.fmtNp(totalSold))/\(QFXHelpers.fmtNp(totalCap)) (\(String(format: "%.1f", occ))%)",
+            "Gross: NPR \(QFXHelpers.fmtNp(totalGross))",
             ""
         ]
-        for (idx, item) in aggregateMovies(shows).enumerated() {
-            let m = item.value
-            let ch = (m.bo > 0 || m.onl > 0) ? " [BO:\(QFXHelpers.fmtNp(m.bo)) / ONL:\(QFXHelpers.fmtNp(m.onl))]" : ""
-            lines.append("\(idx + 1). \(item.key): \(QFXHelpers.fmtNp(m.sold)) tix\(ch) | NPR \(QFXHelpers.fmtNp(m.gross)) (\(m.shows) shows)")
+        for s in shows {
+            lines.append("• \(s.cinema) | \(s.hall) | \(s.show_time) | \(s.movie): \(s.sold)/\(s.capacity) (NPR \(QFXHelpers.fmtNp(s.gross_npr)))")
         }
         UIPasteboard.general.string = lines.joined(separator: "\n")
+        copiedBanner = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            copiedBanner = false
+        }
+    }
+
+    private func exportCSV(shows: [ShowRecord]) {
+        var rows = ["date,city,cinema,hall,movie,show_time,ss_id,sold,capacity,occupancy_pct,gross_npr,net_npr,bo_sold,onl_sold"]
+        for s in shows {
+            let safeMovie = "\"\(s.movie.replacingOccurrences(of: "\"", with: "\"\""))\""
+            rows.append("\(s.date),\(s.city),\(s.cinema),\(s.hall),\(safeMovie),\(s.show_time),\(s.ss_id),\(s.sold),\(s.capacity),\(String(format: "%.1f", s.occupancy_pct)),\(Int(s.gross_npr)),\(Int(s.net_npr)),\(s.boxoffice_sold),\(s.online_sold)")
+        }
+        let csvURL = FileManager.default.temporaryDirectory.appendingPathComponent("qfx_dashboard_\(selectedDate).csv")
+        try? rows.joined(separator: "\n").data(using: .utf8)?.write(to: csvURL)
+        shareItems = [csvURL]
+        showShareSheet = true
     }
 }
 
-struct FilterChipLabel: View {
+struct FilterChip: View {
     let title: String
     let active: Bool
-    var customColor: Color? = nil
 
     var body: some View {
         Text(title)
-            .font(.system(size: 11, weight: .bold))
+            .font(.system(size: 11.5, weight: .bold))
             .foregroundColor(.white)
-            .lineLimit(1)
-            .frame(maxWidth: .infinity)
-            .frame(height: 32)
-            .background(customColor ?? (active ? Color(hex: "#1D4ED8") : Color(hex: "#1F2937")))
-            .cornerRadius(8)
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(active ? Color(hex: "#1D4ED8") : Color(hex: "#161B26"))
+            .cornerRadius(7)
     }
 }
 
-struct AggRowView: View {
-    let title: String
-    let stats: DashboardView.AggStats
+struct ShowRowCard: View {
+    let show: ShowRecord
 
     var body: some View {
-        let occ = stats.cap > 0 ? Double(stats.sold) / Double(stats.cap) * 100 : 0
-        let tot = stats.bo + stats.onl
-        let ch = tot > 0 ? " | BO:\(QFXHelpers.fmtNp(stats.bo)) ONL:\(QFXHelpers.fmtNp(stats.onl)) (\(Int((Double(stats.onl) / Double(tot) * 100).rounded()))%)" : ""
+        let started = QFXHelpers.isShowStartedOrDone(dateStr: show.date, timeStr: show.show_time)
         VStack(alignment: .leading, spacing: 4) {
-            Text(title)
+            HStack {
+                Text("\(started ? "✅" : "⏳") \(show.cinema) • \(show.hall) • \(show.show_time)")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundColor(Color(hex: "#93C5FD"))
+                Spacer()
+                if show.has_seat_snapshot {
+                    Text("SNAP")
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color(hex: "#065F46"))
+                        .cornerRadius(4)
+                }
+            }
+
+            Text(show.movie)
                 .font(.system(size: 14, weight: .bold))
-                .foregroundColor(Color(hex: "#F3F4F6"))
-            Text("NPR \(QFXHelpers.fmtNp(stats.gross))  |  \(QFXHelpers.fmtNp(stats.sold))/\(QFXHelpers.fmtNp(stats.cap)) (\(String(format: "%.1f", occ))%)\(ch)  |  \(stats.shows) shows")
-                .font(.system(size: 12))
-                .foregroundColor(Color(hex: "#9CA3AF"))
+                .foregroundColor(.white)
+
+            HStack {
+                Text("\(QFXHelpers.fmtNp(show.sold))/\(QFXHelpers.fmtNp(show.capacity)) (\(String(format: "%.1f", show.occupancy_pct))%) • BO:\(show.boxoffice_sold) ONL:\(show.online_sold)")
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(hex: "#9CA3AF"))
+                Spacer()
+                Text("NPR \(QFXHelpers.fmtNp(show.gross_npr))")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundColor(Color(hex: "#34D399"))
+            }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
     }
 }
