@@ -5,6 +5,7 @@ struct AnalyticsMoviesTab: View {
     let allShowsForTrajectory: [ShowRecord]
     let totalGross: Double
     let sortMetric: AnalyticsSortMetric
+    let onSelectShow: (ShowRecord) -> Void
 
     @State private var trajectoryMovie: String? = nil
 
@@ -14,12 +15,11 @@ struct AnalyticsMoviesTab: View {
 
         ScrollView {
             VStack(spacing: 10) {
-                // Top Movies by Cumulative Gross (NPR) Bar Chart Card
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Top Movies by Cumulative Gross (NPR)")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundColor(.white)
-                    Text("Tap any movie below for Day 1 / Day 2 / Day N trajectory")
+                    Text("Tap any movie below for Day 1 / Day 2 / Day N trajectory & seat maps")
                         .font(.system(size: 11))
                         .foregroundColor(Color(hex: "#9CA3AF"))
 
@@ -65,7 +65,6 @@ struct AnalyticsMoviesTab: View {
                 .background(Color(hex: "#131926"))
                 .cornerRadius(12)
 
-                // Detailed Ranked Movie Cards
                 ForEach(Array(ranked.enumerated()), id: \.element.id) { idx, item in
                     let share = totalGross > 0 ? (item.gross / totalGross) * 100.0 : 0.0
                     Button {
@@ -101,8 +100,17 @@ struct AnalyticsMoviesTab: View {
             set: { if !$0 { trajectoryMovie = nil } }
         )) {
             if let movie = trajectoryMovie {
-                MovieTrajectorySheet(movieName: movie, allShows: allShowsForTrajectory)
-                    .presentationDetents([.medium, .large])
+                MovieTrajectorySheet(
+                    movieName: movie,
+                    allShows: allShowsForTrajectory,
+                    onSelectShow: { show in
+                        trajectoryMovie = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            onSelectShow(show)
+                        }
+                    }
+                )
+                .presentationDetents([.medium, .large])
             }
         }
     }
@@ -111,7 +119,9 @@ struct AnalyticsMoviesTab: View {
 struct MovieTrajectorySheet: View {
     let movieName: String
     let allShows: [ShowRecord]
+    let onSelectShow: (ShowRecord) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var expandedDate: String? = nil
 
     var body: some View {
         let movieShows = allShows.filter { $0.movie.trimmingCharacters(in: .whitespacesAndNewlines) == movieName }
@@ -141,25 +151,54 @@ struct MovieTrajectorySheet: View {
                     }
                 }
 
-                Section(header: Text("Day-by-Day Trajectory").foregroundColor(Color(hex: "#93C5FD"))) {
+                Section(header: Text("Day-by-Day Trajectory (Tap Day for Shows & Seat Maps)").foregroundColor(Color(hex: "#93C5FD"))) {
                     ForEach(Array(dailyList.enumerated()), id: \.element.id) { idx, day in
                         let totCh = day.bo + day.onl
                         let onlPct = totCh > 0 ? Int((Double(day.onl) / Double(totCh) * 100.0).rounded()) : 0
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text("Day \(idx + 1) • \(day.date)")
-                                    .font(.system(size: 13, weight: .bold))
-                                    .foregroundColor(.white)
-                                Spacer()
-                                Text("NPR \(QFXHelpers.fmtNp(day.gross))")
-                                    .font(.system(size: 13, weight: .bold))
-                                    .foregroundColor(Color(hex: "#34D399"))
+
+                        Button {
+                            expandedDate = (expandedDate == day.date) ? nil : day.date
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text("Day \(idx + 1) • \(day.date) \(expandedDate == day.date ? "▲" : "▼")")
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundColor(.white)
+                                    Spacer()
+                                    Text("NPR \(QFXHelpers.fmtNp(day.gross))")
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundColor(Color(hex: "#34D399"))
+                                }
+                                Text("\(QFXHelpers.fmtNp(day.sold))/\(QFXHelpers.fmtNp(day.cap)) tix (\(String(format: "%.1f", day.occupancy))%) • \(day.shows) shows • ONL \(onlPct)%")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(Color(hex: "#9CA3AF"))
                             }
-                            Text("\(QFXHelpers.fmtNp(day.sold))/\(QFXHelpers.fmtNp(day.cap)) tix (\(String(format: "%.1f", day.occupancy))%) • \(day.shows) shows • ONL \(onlPct)%")
-                                .font(.system(size: 11))
-                                .foregroundColor(Color(hex: "#9CA3AF"))
                         }
                         .listRowBackground(Color(hex: "#161B26"))
+
+                        if expandedDate == day.date {
+                            let dayShows = movieShows
+                                .filter { $0.date == day.date }
+                                .sorted { a, b in
+                                    if a.cinema != b.cinema { return a.cinema < b.cinema }
+                                    return QFXHelpers.parseTimeMinutes(a.show_time) < QFXHelpers.parseTimeMinutes(b.show_time)
+                                }
+                            ForEach(dayShows) { s in
+                                Button {
+                                    onSelectShow(s)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("  🎬 \(s.cinema) • \(s.hall) • \(s.show_time)\(s.has_seat_snapshot ? " [SNAP]" : "")")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundColor(Color(hex: "#93C5FD"))
+                                        Text("     \(QFXHelpers.fmtNp(s.sold))/\(QFXHelpers.fmtNp(s.capacity)) (\(String(format: "%.1f", s.occupancy_pct))%) • NPR \(QFXHelpers.fmtNp(s.gross_npr))")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(Color(hex: "#9CA3AF"))
+                                    }
+                                }
+                                .listRowBackground(Color(hex: "#111827"))
+                            }
+                        }
                     }
                 }
             }
