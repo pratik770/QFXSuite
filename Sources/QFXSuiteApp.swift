@@ -20,9 +20,11 @@ struct QFXSuiteApp: App {
 struct RootContainerView: View {
     @StateObject private var scraper = QFXScraperEngine()
     @StateObject private var storage = QFXStorage.shared
+    @StateObject private var driveSync = GoogleDriveSyncEngine.shared
     @State private var targetDate: String = QFXHelpers.todayString()
     @State private var path: [AppRoute] = []
     @State private var showCalendar = false
+    @State private var showDriveSyncSheet = false
     @State private var showCopyPicker = false
     @State private var showURLPrompt = false
     @State private var importURLText = "http://127.0.0.1:8765/QFX_export.zip"
@@ -41,6 +43,7 @@ struct RootContainerView: View {
                         targetDate: $targetDate,
                         cachedShowCount: storage.cachedShowsList.count,
                         cachedDateCount: storage.availableDates.count,
+                        driveLastSync: driveSync.lastSyncSummary,
                         onOpenCalendar: {
                             Task {
                                 await storage.refreshCache()
@@ -62,6 +65,9 @@ struct RootContainerView: View {
                         },
                         onOpenAnalytics: {
                             path.append(.analytics)
+                        },
+                        onOpenDriveSync: {
+                            showDriveSyncSheet = true
                         },
                         onImportFiles: {
                             showCopyPicker = true
@@ -100,6 +106,10 @@ struct RootContainerView: View {
             .sheet(isPresented: $showCalendar) {
                 CalendarModalView(selectedDate: $targetDate, cachedDates: storage.availableDates)
                     .presentationDetents([.medium])
+            }
+            .sheet(isPresented: $showDriveSyncSheet) {
+                GoogleDriveSyncSheet()
+                    .presentationDetents([.medium, .large])
             }
             .sheet(isPresented: $showCopyPicker) {
                 CopyDocumentPicker { urls in
