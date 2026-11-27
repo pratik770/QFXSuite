@@ -11,12 +11,12 @@ struct AnalyticsMoviesTab: View {
 
     var body: some View {
         let ranked = AnalyticsAggregator.aggregate(shows: shows, by: \.movie, sortBy: sortMetric)
-        let maxMovieGross = max(1.0, ranked.first?.gross ?? 1.0)
+        let maxMetricVal = max(0.001, ranked.first?.metricNumericValue(for: sortMetric) ?? 1.0)
 
         ScrollView {
             VStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Top Movies by Cumulative Gross (NPR)")
+                    Text(sortMetric.chartHeading)
                         .font(.system(size: 14, weight: .bold))
                         .foregroundColor(.white)
                     Text("Tap any movie below for Day 1 / Day 2 / Day N trajectory & seat maps")
@@ -30,6 +30,7 @@ struct AnalyticsMoviesTab: View {
                             .padding(.vertical, 8)
                     } else {
                         ForEach(ranked.prefix(7)) { item in
+                            let val = item.metricNumericValue(for: sortMetric)
                             Button {
                                 trajectoryMovie = item.key
                             } label: {
@@ -46,15 +47,16 @@ struct AnalyticsMoviesTab: View {
                                                 .fill(Color(hex: "#1F2937"))
                                             RoundedRectangle(cornerRadius: 4)
                                                 .fill(Color(hex: "#10B981"))
-                                                .frame(width: max(5, geo.size.width * CGFloat(min(1.0, max(0.0, item.gross / maxMovieGross)))))
+                                                .frame(width: max(5, geo.size.width * CGFloat(min(1.0, max(0.0, val / maxMetricVal)))))
                                         }
                                     }
                                     .frame(height: 12)
 
-                                    Text("NPR \(QFXHelpers.fmtNp(item.gross))")
+                                    Text(item.formattedMetricValue(for: sortMetric))
                                         .font(.system(size: 11.5, weight: .semibold))
                                         .foregroundColor(Color(hex: "#D1D5DB"))
                                         .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
                                         .frame(width: 104, alignment: .trailing)
                                 }
                             }
@@ -77,7 +79,7 @@ struct AnalyticsMoviesTab: View {
                                     .foregroundColor(.white)
                                     .multilineTextAlignment(.leading)
 
-                                Text("NPR \(QFXHelpers.fmtNp(item.gross)) (\(QFXHelpers.fmtNp(item.grossPerShow))/show) • \(QFXHelpers.fmtNp(item.sold)) tix (\(String(format: "%.1f", item.occ))% occ) • ONL \(item.onlPct)%")
+                                Text("NPR \(QFXHelpers.fmtNp(item.gross)) (\(QFXHelpers.fmtNp(item.grossPerShow))/show) • \(QFXHelpers.fmtNp(item.sold)) tix (\(String(format: "%.1f", item.occ))% occ) • ATP \(item.atp) • ONL \(item.onlPct)%")
                                     .font(.system(size: 11.5))
                                     .foregroundColor(Color(hex: "#9CA3AF"))
                                     .multilineTextAlignment(.leading)
@@ -219,6 +221,7 @@ struct MovieTrajectorySheet: View {
 struct CalendarPanelView: View {
     let shows: [ShowRecord]
     let availableDates: Set<String>
+    let sortMetric: AnalyticsSortMetric
     @Binding var pickedCalDate: String?
     let onSelectShow: (ShowRecord) -> Void
 
@@ -230,7 +233,7 @@ struct CalendarPanelView: View {
 
     var body: some View {
         let dailyMap = AnalyticsAggregator.dailySummaries(shows: shows)
-        let maxDayGross = max(1.0, dailyMap.values.map(\.gross).max() ?? 1.0)
+        let maxMetricVal = max(0.001, dailyMap.values.map { $0.metricNumericValue(for: sortMetric) }.max() ?? 1.0)
         let monthName = (1...12).contains(calMonth) ? Calendar.current.monthSymbols[calMonth - 1] : "Month"
 
         ScrollView {
@@ -241,8 +244,13 @@ struct CalendarPanelView: View {
                         .background(Color(hex: "#1F2937"))
                         .cornerRadius(8)
                     Spacer()
-                    Text("\(monthName) \(String(calYear))")
-                        .font(.system(size: 15, weight: .bold))
+                    VStack(spacing: 1) {
+                        Text("\(monthName) \(String(calYear))")
+                            .font(.system(size: 15, weight: .bold))
+                        Text("All Cached Days • Metric: \(sortMetric.rawValue)")
+                            .font(.system(size: 10))
+                            .foregroundColor(Color(hex: "#34D399"))
+                    }
                     Spacer()
                     Button("▶") { shiftMonth(1) }
                         .frame(width: 36, height: 30)
@@ -263,7 +271,8 @@ struct CalendarPanelView: View {
                         } else {
                             let dStr = String(format: "%04d-%02d-%02d", calYear, calMonth, day)
                             let stat = dailyMap[dStr]
-                            let intensity = stat != nil ? min(1.0, max(0.28, stat!.gross / maxDayGross)) : 0.0
+                            let ratio = stat != nil ? (stat!.metricNumericValue(for: sortMetric) / maxMetricVal) : 0.0
+                            let intensity = stat != nil ? min(1.0, max(0.28, ratio)) : 0.0
                             let isPicked = pickedCalDate == dStr
 
                             Button {
@@ -274,10 +283,11 @@ struct CalendarPanelView: View {
                                         .font(.system(size: 12, weight: .bold))
                                         .foregroundColor(.white)
                                     if let st = stat {
-                                        Text("\(QFXHelpers.fmtNp(st.sold))")
+                                        Text(st.compactCellLabel(for: sortMetric))
                                             .font(.system(size: 9, weight: .semibold))
                                             .foregroundColor(Color(hex: "#D1FAE5"))
                                             .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
                                     } else {
                                         Text("-")
                                             .font(.system(size: 9))
@@ -311,10 +321,10 @@ struct CalendarPanelView: View {
                         Text("📅 \(d) Summary (Tap a show for Seat Map)")
                             .font(.system(size: 14, weight: .bold))
                             .foregroundColor(Color(hex: "#93C5FD"))
-                        Text("Gross: NPR \(QFXHelpers.fmtNp(st.gross)) • Net: NPR \(QFXHelpers.fmtNp(st.net))")
+                        Text("Gross: NPR \(QFXHelpers.fmtNp(st.gross)) • Net: NPR \(QFXHelpers.fmtNp(st.net)) • ATP NPR \(st.atp)")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(Color(hex: "#34D399"))
-                        Text("Tickets: \(QFXHelpers.fmtNp(st.sold))/\(QFXHelpers.fmtNp(st.cap)) (\(String(format: "%.1f", st.occupancy))%) • BO: \(QFXHelpers.fmtNp(st.bo)) vs ONL: \(QFXHelpers.fmtNp(st.onl)) • \(st.shows) shows")
+                        Text("Tickets: \(QFXHelpers.fmtNp(st.sold))/\(QFXHelpers.fmtNp(st.cap)) (\(String(format: "%.1f", st.occupancy))%) • BO: \(QFXHelpers.fmtNp(st.bo)) (\(st.boPct)%) vs ONL: \(QFXHelpers.fmtNp(st.onl)) (\(st.onlPct)%) • \(st.shows) shows")
                             .font(.system(size: 11))
                             .foregroundColor(.white)
                     }
