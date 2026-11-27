@@ -92,6 +92,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
         let clientSecret = getClientSecret()
         let refreshToken = getRefreshToken()
         let rootDir = QFXStorage.shared.rootDir
+        let engine = self
 
         Task {
             defer {
@@ -108,7 +109,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
                 appendLog("✅ OAuth access token refreshed (screen auto-lock disabled during sync).")
                 statusText = "Scanning local files for changes..."
 
-                let resultMsg = try await Task.detached(priority: .userInitiated) { [weak self] () -> String in
+                let resultMsg = try await Task.detached(priority: .userInitiated) { () -> String in
                     let fm = FileManager.default
                     let manifestURL = rootDir.appendingPathComponent("gdrive_sync_manifest.json")
                     var manifest = Self.loadManifest(from: manifestURL)
@@ -176,13 +177,15 @@ final class GoogleDriveSyncEngine: ObservableObject {
                     }
 
                     let totalPending = pendingQueue.count
+                    let scannedSnapshot = totalScanned
+                    let skippedSnapshot = skippedUnchanged
                     await MainActor.run {
-                        self?.appendLog("📂 Scanned \(totalScanned) files: \(totalPending) to upload, \(skippedUnchanged) unchanged.")
+                        engine.appendLog("📂 Scanned \(scannedSnapshot) files: \(totalPending) to upload, \(skippedSnapshot) unchanged.")
                         if totalPending == 0 {
-                            self?.etaText = "0s"
+                            engine.etaText = "0s"
                         } else {
                             let estSec = Double(totalPending) * 0.45
-                            self?.etaText = "ETA ~\(Self.formatDuration(estSec))"
+                            engine.etaText = "ETA ~\(Self.formatDuration(estSec))"
                         }
                     }
 
@@ -192,7 +195,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
                     let uploadStart = Date()
 
                     for (idx, item) in pendingQueue.enumerated() {
-                        if await MainActor.run(body: { self?.cancelRequested == true }) {
+                        if await MainActor.run(body: { engine.cancelRequested }) {
                             break
                         }
 
@@ -209,8 +212,8 @@ final class GoogleDriveSyncEngine: ObservableObject {
                         }
 
                         await MainActor.run {
-                            self?.etaText = etaString
-                            self?.statusText = "Syncing (\(idx + 1)/\(totalPending)) • \(etaString): \(item.url.lastPathComponent)"
+                            engine.etaText = etaString
+                            engine.statusText = "Syncing (\(idx + 1)/\(totalPending)) • \(etaString): \(item.url.lastPathComponent)"
                         }
 
                         do {
@@ -234,7 +237,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
                                 )
                                 updatedExisting += 1
                                 await MainActor.run {
-                                    self?.appendLog("🔄 Updated: \(item.relPath)")
+                                    engine.appendLog("🔄 Updated: \(item.relPath)")
                                 }
                             } else {
                                 let folderComponents = item.relPath.split(separator: "/").dropLast().map(String.init)
@@ -260,7 +263,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
                                 )
                                 uploadedNew += 1
                                 await MainActor.run {
-                                    self?.appendLog("⬆️ Uploaded: \(item.relPath)")
+                                    engine.appendLog("⬆️ Uploaded: \(item.relPath)")
                                 }
                             }
 
@@ -270,14 +273,14 @@ final class GoogleDriveSyncEngine: ObservableObject {
                         } catch {
                             failedCount += 1
                             await MainActor.run {
-                                self?.appendLog("⚠️ Failed \(item.url.lastPathComponent): \(error.localizedDescription)")
+                                engine.appendLog("⚠️ Failed \(item.url.lastPathComponent): \(error.localizedDescription)")
                             }
                         }
                     }
 
                     Self.saveManifest(manifest, to: manifestURL)
                     let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .short, timeStyle: .short)
-                    return "Synced (\(stamp)): +\(uploadedNew) new, \(updatedExisting) updated, \(skippedUnchanged) skipped" + (failedCount > 0 ? ", \(failedCount) failed" : "")
+                    return "Synced (\(stamp)): +\(uploadedNew) new, \(updatedExisting) updated, \(skippedSnapshot) skipped" + (failedCount > 0 ? ", \(failedCount) failed" : "")
                 }.value
 
                 lastSyncSummary = resultMsg
