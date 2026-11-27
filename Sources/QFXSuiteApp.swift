@@ -54,12 +54,16 @@ struct RootContainerView: View {
                             }
                         },
                         onOptimizedScan: {
-                            scraper.runScan(targetDate: targetDate, optimized: true) { doneDate in
+                            let resolvedDate = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
+                            if targetDate != resolvedDate { targetDate = resolvedDate }
+                            scraper.runScan(targetDate: resolvedDate, optimized: true) { doneDate in
                                 path.append(.dashboard(initialDate: doneDate))
                             }
                         },
                         onFullScan: {
-                            scraper.runScan(targetDate: targetDate, optimized: false) { doneDate in
+                            let resolvedDate = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
+                            if targetDate != resolvedDate { targetDate = resolvedDate }
+                            scraper.runScan(targetDate: resolvedDate, optimized: false) { doneDate in
                                 if autoSyncAfterFullScan && driveSync.hasCredentials {
                                     driveSync.startIncrementalSync()
                                 }
@@ -67,22 +71,14 @@ struct RootContainerView: View {
                             }
                         },
                         onOpenDashboard: {
-                            path.append(.dashboard(initialDate: targetDate))
+                            let resolvedDate = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
+                            path.append(.dashboard(initialDate: resolvedDate))
                         },
                         onOpenAnalytics: {
                             path.append(.analytics)
                         },
                         onOpenDriveSync: {
                             showDriveSyncSheet = true
-                        },
-                        onImportFiles: {
-                            showCopyPicker = true
-                        },
-                        onImportFolder: {
-                            showURLPrompt = true
-                        },
-                        onOpenInFilesApp: {
-                            importAlertMsg = "Open Apple's 'Files' app → Browse → On My iPhone → QFXSuite, and paste your state/, seat layout/, and shows/ folders there. Then tap Reload in Dashboard/Analytics."
                         }
                     )
                 }
@@ -93,6 +89,33 @@ struct RootContainerView: View {
                         .padding(22)
                         .background(Color(hex: "#131926"))
                         .cornerRadius(12)
+                }
+            }
+            .toolbar {
+                if !scraper.isScanning {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            Button {
+                                showCopyPicker = true
+                            } label: {
+                                Label("Pick JSON / CSV / ZIP", systemImage: "doc.badge.plus")
+                            }
+                            Button {
+                                showURLPrompt = true
+                            } label: {
+                                Label("Import via Local URL", systemImage: "globe")
+                            }
+                            Button {
+                                importAlertMsg = "Open Apple's 'Files' app → Browse → On My iPhone → QFXSuite, and paste your state/, seat layout/, and shows/ folders there. Then tap Reload in Dashboard/Analytics."
+                            } label: {
+                                Label("Copy Folders via Files App", systemImage: "folder")
+                            }
+                        } label: {
+                            Image(systemName: "square.and.arrow.down")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(Color(hex: "#93C5FD"))
+                        }
+                    }
                 }
             }
             .safeAreaInset(edge: .bottom) {
