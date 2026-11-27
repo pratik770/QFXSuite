@@ -15,7 +15,7 @@ struct AnalyticsView: View {
     @State private var selectedTab: Int = 0
     @State private var pickedCalDate: String? = nil
 
-    @AppStorage("qfx_benchmark_city") private var benchmarkCity: String = "Birgunj"
+    @AppStorage("qfx_watchlist_cities") private var watchlistRaw: String = "Narayangarh"
 
     @State private var showCopyPicker = false
     @State private var showDateCalendar = false
@@ -25,10 +25,18 @@ struct AnalyticsView: View {
     @State private var isImporting = false
     @State private var importAlertMsg: String?
 
+    private var watchlist: [String] {
+        watchlistRaw
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
     var body: some View {
         ZStack {
             VStack(spacing: 7) {
                 let shows = filteredShows(applyDateRange: true)
+                let dateFilteredOnly = dateOnlyShows()
                 let allDatesFilteredShows = filteredShows(applyDateRange: false)
                 let totalGross = shows.reduce(0.0) { $0 + $1.gross_npr }
                 let totalNet = shows.reduce(0.0) { $0 + $1.net_npr }
@@ -94,10 +102,10 @@ struct AnalyticsView: View {
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(hex: "#1E3A8A"), lineWidth: 1))
                 .cornerRadius(10)
 
-                // 3. Amber CITY BENCHMARK Banner
-                cityBenchmarkBanner(allShows: shows)
+                // 3. City Watchlist Card (Independent of all filters except Date / Timeframe)
+                cityWatchlistBanner(dateShows: dateFilteredOnly)
 
-                // 4. Two-Row Filter Chips (Fits cleanly on screen without clipping)
+                // 4. Two-Row Filter Chips
                 VStack(spacing: 5) {
                     // Row 1: Date | City | Cinema | Movie
                     HStack(spacing: 5) {
@@ -193,7 +201,7 @@ struct AnalyticsView: View {
                     }
                 }
 
-                // 5. Range Pills Row (Unchanged)
+                // 5. Range Pills Row
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(AnalyticsRangePreset.allCases) { preset in
@@ -327,64 +335,96 @@ struct AnalyticsView: View {
     }
 
     @ViewBuilder
-    private func cityBenchmarkBanner(allShows: [ShowRecord]) -> some View {
+    private func cityWatchlistBanner(dateShows: [ShowRecord]) -> some View {
         let cities = allCities()
-        let activeCity = cities.contains(benchmarkCity) ? benchmarkCity : (cities.first ?? benchmarkCity)
-        let cityShows = allShows.filter { $0.city.caseInsensitiveCompare(activeCity) == .orderedSame }
-        let cGross = cityShows.reduce(0.0) { $0 + $1.gross_npr }
-        let cSold = cityShows.reduce(0) { $0 + $1.sold }
-        let cCap = cityShows.reduce(0) { $0 + $1.capacity }
-        let cBO = cityShows.reduce(0) { $0 + $1.boxoffice_sold }
-        let cONL = cityShows.reduce(0) { $0 + $1.online_sold }
-        let cOcc = cCap > 0 ? (Double(cSold) / Double(cCap)) * 100.0 : 0.0
-        let cAtp = cSold > 0 ? Int((cGross / Double(cSold)).rounded()) : 0
-        let cOnlPct = (cBO + cONL) > 0 ? Int((Double(cONL) / Double(cBO + cONL) * 100.0).rounded()) : 0
-        let topMovie = AnalyticsAggregator.aggregate(shows: cityShows, by: \.movie, sortBy: .gross).first?.key ?? "-"
-        let cinemasList = Array(Set(cityShows.map(\.cinema))).sorted().joined(separator: ", ")
+        let activeWatchlist = watchlist.isEmpty ? (cities.first.map { [$0] } ?? []) : watchlist
 
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("CITY BENCHMARK: \(activeCity) • Top: \(topMovie)")
-                    .font(.system(size: 11, weight: .bold))
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("📌 CITY WATCHLIST (Date-Only • Ignores Other Filters)")
+                    .font(.system(size: 10.5, weight: .bold))
                     .foregroundColor(Color(hex: "#FBBF24"))
                     .lineLimit(1)
-
-                Text("NPR \(QFXHelpers.fmtNp(cGross)) • \(QFXHelpers.fmtNp(cSold))/\(QFXHelpers.fmtNp(cCap)) (\(String(format: "%.1f", cOcc))%) • ATP NPR \(cAtp) • ONL \(cOnlPct)%")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
                     .minimumScaleFactor(0.75)
-
-                Text("Cinemas: \(cinemasList.isEmpty ? "None in range" : cinemasList)")
-                    .font(.system(size: 10))
-                    .foregroundColor(Color(hex: "#D1D5DB"))
-                    .lineLimit(1)
+                Spacer()
+                Menu {
+                    ForEach(cities, id: \.self) { city in
+                        Button(watchlist.contains(city) ? "✓ \(city)" : "+ \(city)") {
+                            toggleWatchlist(city)
+                        }
+                    }
+                } label: {
+                    Text("+/- City")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(Color(hex: "#FBBF24"))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color(hex: "#292014"))
+                        .cornerRadius(6)
+                }
             }
 
-            Spacer(minLength: 4)
+            if activeWatchlist.isEmpty {
+                Text("Tap '+/- City' to add cities to your watchlist.")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Color(hex: "#9CA3AF"))
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(activeWatchlist, id: \.self) { wCity in
+                            let cShows = dateShows.filter { $0.city.caseInsensitiveCompare(wCity) == .orderedSame }
+                            let cGross = cShows.reduce(0.0) { $0 + $1.gross_npr }
+                            let cSold = cShows.reduce(0) { $0 + $1.sold }
+                            let cCap = cShows.reduce(0) { $0 + $1.capacity }
+                            let cBO = cShows.reduce(0) { $0 + $1.boxoffice_sold }
+                            let cONL = cShows.reduce(0) { $0 + $1.online_sold }
+                            let cOcc = cCap > 0 ? (Double(cSold) / Double(cCap)) * 100.0 : 0.0
+                            let cAtp = cSold > 0 ? Int((cGross / Double(cSold)).rounded()) : 0
+                            let cOnlPct = (cBO + cONL) > 0 ? Int((Double(cONL) / Double(cBO + cONL) * 100.0).rounded()) : 0
+                            let cinemaBreakdown = AnalyticsAggregator.aggregate(shows: cShows, by: \.cinema, sortBy: sortMetric)
 
-            Menu {
-                ForEach(cities, id: \.self) { city in
-                    Button(city) { benchmarkCity = city }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("🏢 \(wCity): NPR \(QFXHelpers.fmtNp(cGross)) • \(QFXHelpers.fmtNp(cSold))/\(QFXHelpers.fmtNp(cCap)) (\(String(format: "%.1f", cOcc))%) • ATP \(cAtp) • ONL \(cOnlPct)%")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.72)
+
+                                if cinemaBreakdown.isEmpty {
+                                    Text("   No shows in selected date range")
+                                        .font(.system(size: 10))
+                                        .foregroundColor(Color(hex: "#9CA3AF"))
+                                } else {
+                                    let cinLine = cinemaBreakdown.map { cin in
+                                        "\(cin.key): NPR \(QFXHelpers.fmtNp(cin.gross)) (\(QFXHelpers.fmtNp(cin.sold))/\(QFXHelpers.fmtNp(cin.cap)), \(String(format: "%.0f", cin.occ))%)"
+                                    }.joined(separator: "  •  ")
+
+                                    Text("   \(cinLine)")
+                                        .font(.system(size: 10))
+                                        .foregroundColor(Color(hex: "#D1D5DB"))
+                                        .lineLimit(2)
+                                }
+                            }
+                        }
+                    }
                 }
-            } label: {
-                HStack(spacing: 2) {
-                    Text("🏢")
-                        .font(.system(size: 13))
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundColor(Color(hex: "#FBBF24"))
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 8)
-                .background(Color(hex: "#292014"))
-                .cornerRadius(8)
+                .frame(maxHeight: activeWatchlist.count > 1 ? 82 : 46)
             }
         }
         .padding(9)
         .background(Color(hex: "#191512"))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(hex: "#78350F"), lineWidth: 1))
         .cornerRadius(10)
+    }
+
+    private func toggleWatchlist(_ city: String) {
+        var current = watchlist
+        if let idx = current.firstIndex(where: { $0.caseInsensitiveCompare(city) == .orderedSame }) {
+            current.remove(at: idx)
+        } else {
+            current.append(city)
+        }
+        watchlistRaw = current.joined(separator: ", ")
     }
 
     private func resetAllFilters() {
@@ -433,6 +473,13 @@ struct AnalyticsView: View {
         case .monthly, .last30:
             return Set(sortedDates.prefix(30))
         }
+    }
+
+    private func dateOnlyShows() -> [ShowRecord] {
+        guard let allowed = allowedDateSet() else {
+            return storage.cachedShowsList
+        }
+        return storage.cachedShowsList.filter { allowed.contains($0.date) }
     }
 
     private func filteredShows(applyDateRange: Bool) -> [ShowRecord] {
