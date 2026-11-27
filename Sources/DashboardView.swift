@@ -280,6 +280,16 @@ struct DashboardView: View {
         }
     }
 
+    static func checkShowStarted(dateStr: String, timeStr: String) -> Bool {
+        let today = QFXHelpers.todayString()
+        if dateStr < today { return true }
+        if dateStr > today { return false }
+        let cal = Calendar.current
+        let now = Date()
+        let nowMins = cal.component(.hour, from: now) * 60 + cal.component(.minute, from: now)
+        return nowMins >= QFXHelpers.parseTimeMinutes(timeStr)
+    }
+
     private func dateShows() -> [ShowRecord] {
         storage.cachedShowsList.filter { $0.date == selectedDate }
     }
@@ -299,8 +309,8 @@ struct DashboardView: View {
             if selectedCity != "ALL" && s.city != selectedCity { return false }
             if selectedCinema != "ALL" && s.cinema != selectedCinema { return false }
             if selectedMovie != "ALL" && s.movie != selectedMovie { return false }
-            if selectedStatus == "Running/Done" && !QFXHelpers.isShowStartedOrDone(dateStr: s.date, timeStr: s.show_time) { return false }
-            if selectedStatus == "Upcoming" && QFXHelpers.isShowStartedOrDone(dateStr: s.date, timeStr: s.show_time) { return false }
+            if selectedStatus == "Running/Done" && !Self.checkShowStarted(dateStr: s.date, timeStr: s.show_time) { return false }
+            if selectedStatus == "Upcoming" && Self.checkShowStarted(dateStr: s.date, timeStr: s.show_time) { return false }
             if !q.isEmpty {
                 let hay = "\(s.movie) \(s.cinema) \(s.hall) \(s.city) \(s.ss_id)".lowercased()
                 if !hay.contains(q) { return false }
@@ -375,7 +385,7 @@ struct ShowRowCard: View {
     let show: ShowRecord
 
     var body: some View {
-        let started = QFXHelpers.isShowStartedOrDone(dateStr: show.date, timeStr: show.show_time)
+        let started = DashboardView.checkShowStarted(dateStr: show.date, timeStr: show.show_time)
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("\(started ? "✅" : "⏳") \(show.cinema) • \(show.hall) • \(show.show_time)")
