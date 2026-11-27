@@ -12,8 +12,17 @@ struct DriveSyncEntry: Codable {
 
 struct DriveSyncManifest: Codable {
     var rootFolderId: String = ""
-    var folderCache: [String: String] = [:] // "seat layout/2026-11-27" -> Drive Folder ID
-    var files: [String: DriveSyncEntry] = [:] // relativePath -> DriveSyncEntry
+    var folderCache: [String: String] = [:]
+    var files: [String: DriveSyncEntry] = [:]
+}
+
+private struct PendingUploadItem {
+    let relPath: String
+    let url: URL
+    let size: Int64
+    let sha256: String
+    let data: Data
+    let existingFileId: String?
 }
 
 @MainActor
@@ -22,12 +31,12 @@ final class GoogleDriveSyncEngine: ObservableObject {
 
     @Published var isSyncing = false
     @Published var statusText = "Idle"
+    @Published var etaText = ""
     @Published var logs: [String] = []
     @Published var lastSyncSummary: String = UserDefaults.standard.string(forKey: "qfx_gdrive_last_sync") ?? "Never synced"
 
     private var cancelRequested = false
 
-    // Keychain Keys
     private let kcClientId = "qfx_gdrive_client_id"
     private let kcClientSecret = "qfx_gdrive_client_secret"
     private let kcRefreshToken = "qfx_gdrive_refresh_token"
@@ -55,6 +64,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
     func cancelSync() {
         cancelRequested = true
         statusText = "Cancelling sync..."
+        etaText = ""
     }
 
     func resetManifest() {
@@ -73,6 +83,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
         isSyncing = true
         cancelRequested = false
         logs = []
+        etaText = "Calculating..."
         statusText = "Authenticating with Google Drive..."
 
         let clientId = getClientId()
@@ -88,13 +99,13 @@ final class GoogleDriveSyncEngine: ObservableObject {
                     refreshToken: refreshToken
                 )
                 appendLog("✅ OAuth access token refreshed.")
+                statusText = "Scanning local files for changes..."
 
                 let resultMsg = try await Task.detached(priority: .userInitiated) { [weak self] () -> String in
                     let fm = FileManager.default
                     let manifestURL = rootDir.appendingPathComponent("gdrive_sync_manifest.json")
                     var manifest = Self.loadManifest(from: manifestURL)
 
-                    // 1. Ensure top-level "QFXSuite_Backup" folder exists
                     if manifest.rootFolderId.isEmpty {
                         let rootId = try await Self.findOrCreateFolder(
                             name: "QFXSuite_Backup",
@@ -105,10 +116,14 @@ final class GoogleDriveSyncEngine: ObservableObject {
                         Self.saveManifest(manifest, to: manifestURL)
                     }
 
-                    // 2. Collect all candidate files across the 7 QFXSuite data folders
+                    // 1. Pre-scan & diff all local files to build an exact upload queue for accurate ETA
                     let validFolders = Array(QFXConfig.exportSubdirs.values).sorted()
-                    var localFiles: [(relPath: String, url: URL, size: Int64)] = []
+                    var pendingQueue: [PendingUploadItem] = []
+                    var skippedUnchanged = 0
+                    var failedCount = 0
+                    var totalScanned = 0
 
+                    let basePath = rootDir.standardizedFileURL.path
                     for sub in validFolders {
                         let subURL = rootDir.appendingPathComponent(sub, isDirectory: true)
                         guard let enumerator = fm.enumerator(
@@ -116,7 +131,6 @@ final class GoogleDriveSyncEngine: ObservableObject {
                             includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey]
                         )?.allObjects as? [URL] else { continue }
 
-                        let basePath = rootDir.standardizedFileURL.path
                         for itemURL in enumerator {
                             let vals = try? itemURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
                             if vals?.isDirectory == true { continue }
@@ -128,61 +142,86 @@ final class GoogleDriveSyncEngine: ObservableObject {
                             let rel = String(itemPath.dropFirst(basePath.count))
                                 .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                             let fSize = Int64(vals?.fileSize ?? 0)
-                            localFiles.append((relPath: rel, url: itemURL, size: fSize))
+                            totalScanned += 1
+
+                            guard let data = try? Data(contentsOf: itemURL) else {
+                                failedCount += 1
+                                continue
+                            }
+                            let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+
+                            if let existing = manifest.files[rel],
+                               existing.sha256 == hash,
+                               !existing.fileId.isEmpty {
+                                skippedUnchanged += 1
+                                continue
+                            }
+
+                            pendingQueue.append(PendingUploadItem(
+                                relPath: rel,
+                                url: itemURL,
+                                size: fSize,
+                                sha256: hash,
+                                data: data,
+                                existingFileId: manifest.files[rel]?.fileId
+                            ))
                         }
                     }
 
+                    let totalPending = pendingQueue.count
                     await MainActor.run {
-                        self?.appendLog("📂 Scanned \(localFiles.count) local files across \(validFolders.count) folders.")
+                        self?.appendLog("📂 Scanned \(totalScanned) files: \(totalPending) to upload, \(skippedUnchanged) unchanged.")
+                        if totalPending == 0 {
+                            self?.etaText = "0s"
+                        } else {
+                            let estSec = Double(totalPending) * 0.45
+                            self?.etaText = "ETA ~\(Self.formatDuration(estSec))"
+                        }
                     }
 
+                    // 2. Upload queued files with rolling ETA calculation
                     var uploadedNew = 0
                     var updatedExisting = 0
-                    var skippedUnchanged = 0
-                    var failedCount = 0
+                    let uploadStart = Date()
 
-                    for (idx, item) in localFiles.enumerated() {
+                    for (idx, item) in pendingQueue.enumerated() {
                         if await MainActor.run(body: { self?.cancelRequested == true }) {
                             break
                         }
 
-                        // Compute SHA-256 hash
-                        guard let data = try? Data(contentsOf: item.url) else {
-                            failedCount += 1
-                            continue
-                        }
-                        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-
-                        // Skip if identical hash already synced
-                        if let existing = manifest.files[item.relPath],
-                           existing.sha256 == hash,
-                           !existing.fileId.isEmpty {
-                            skippedUnchanged += 1
-                            continue
+                        let completedCount = idx
+                        let remainingCount = totalPending - completedCount
+                        let etaString: String
+                        if completedCount == 0 {
+                            etaString = "ETA ~\(Self.formatDuration(Double(remainingCount) * 0.45))"
+                        } else {
+                            let elapsed = Date().timeIntervalSince(uploadStart)
+                            let avgPerItem = elapsed / Double(completedCount)
+                            let remSec = avgPerItem * Double(remainingCount)
+                            etaString = "ETA ~\(Self.formatDuration(remSec))"
                         }
 
                         await MainActor.run {
-                            self?.statusText = "Syncing (\(idx + 1)/\(localFiles.count)): \(item.url.lastPathComponent)"
+                            self?.etaText = etaString
+                            self?.statusText = "Syncing (\(idx + 1)/\(totalPending)) • \(etaString): \(item.url.lastPathComponent)"
                         }
 
                         do {
                             let mimeType = item.url.pathExtension.lowercased() == "json"
                                 ? "application/json"
                                 : (item.url.pathExtension.lowercased() == "csv" ? "text/csv" : "text/plain")
-
                             let nowIso = ISO8601DateFormatter().string(from: Date())
 
-                            if let existing = manifest.files[item.relPath], !existing.fileId.isEmpty {
-                                // Update modified file in place (PATCH)
+                            if let fileId = item.existingFileId, !fileId.isEmpty {
                                 try await Self.updateDriveFile(
-                                    fileId: existing.fileId,
-                                    data: data,
+                                    fileId: fileId,
+                                    data: item.data,
                                     mimeType: mimeType,
                                     token: accessToken
                                 )
                                 manifest.files[item.relPath] = DriveSyncEntry(
-                                    fileId: existing.fileId,
-                                    sha256: hash,
+                                    fileId: fileId,
+                                    sha256: item.sha256,
                                     size: item.size,
                                     syncedAt: nowIso
                                 )
@@ -191,7 +230,6 @@ final class GoogleDriveSyncEngine: ObservableObject {
                                     self?.appendLog("🔄 Updated: \(item.relPath)")
                                 }
                             } else {
-                                // Ensure parent folder hierarchy exists on Drive
                                 let folderComponents = item.relPath.split(separator: "/").dropLast().map(String.init)
                                 let parentId = try await Self.ensureFolderHierarchy(
                                     components: folderComponents,
@@ -203,13 +241,13 @@ final class GoogleDriveSyncEngine: ObservableObject {
                                 let newFileId = try await Self.uploadNewDriveFile(
                                     name: item.url.lastPathComponent,
                                     parentId: parentId,
-                                    data: data,
+                                    data: item.data,
                                     mimeType: mimeType,
                                     token: accessToken
                                 )
                                 manifest.files[item.relPath] = DriveSyncEntry(
                                     fileId: newFileId,
-                                    sha256: hash,
+                                    sha256: item.sha256,
                                     size: item.size,
                                     syncedAt: nowIso
                                 )
@@ -219,7 +257,6 @@ final class GoogleDriveSyncEngine: ObservableObject {
                                 }
                             }
 
-                            // Persist manifest incrementally every 10 changes so progress is never lost
                             if (uploadedNew + updatedExisting) % 10 == 0 {
                                 Self.saveManifest(manifest, to: manifestURL)
                             }
@@ -239,12 +276,28 @@ final class GoogleDriveSyncEngine: ObservableObject {
                 lastSyncSummary = resultMsg
                 UserDefaults.standard.set(resultMsg, forKey: "qfx_gdrive_last_sync")
                 statusText = resultMsg
+                etaText = ""
                 appendLog("✅ \(resultMsg)")
             } catch {
                 statusText = "Sync Error: \(error.localizedDescription)"
+                etaText = ""
                 appendLog("❌ \(error.localizedDescription)")
             }
             isSyncing = false
+        }
+    }
+
+    nonisolated private static func formatDuration(_ seconds: TimeInterval) -> String {
+        let total = max(1, Int(seconds.rounded()))
+        let hrs = total / 3600
+        let mins = (total % 3600) / 60
+        let secs = total % 60
+        if hrs > 0 {
+            return "\(hrs)h \(mins)m"
+        } else if mins > 0 {
+            return "\(mins)m \(secs)s"
+        } else {
+            return "\(secs)s"
         }
     }
 
@@ -332,7 +385,6 @@ final class GoogleDriveSyncEngine: ObservableObject {
             return existingId
         }
 
-        // Create folder
         var createReq = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files")!)
         createReq.httpMethod = "POST"
         createReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
