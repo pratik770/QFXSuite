@@ -33,11 +33,30 @@ enum AnalyticsSlotFilter: String, CaseIterable, Identifiable {
 
 enum AnalyticsSortMetric: String, CaseIterable, Identifiable {
     case gross = "Gross"
+    case net = "Net"
     case sold = "Tickets"
     case occupancy = "Occ %"
     case perShow = "Per Show"
+    case atp = "ATP"
+    case onlPct = "ONL %"
+    case boPct = "BO %"
+    case shows = "Shows"
 
     var id: String { rawValue }
+
+    var chartHeading: String {
+        switch self {
+        case .gross: return "Top Movies by Cumulative Gross (NPR)"
+        case .net: return "Top Movies by Net Revenue (NPR)"
+        case .sold: return "Top Movies by Tickets Sold"
+        case .occupancy: return "Top Movies by Seat Occupancy (%)"
+        case .perShow: return "Top Movies by Gross Per Show (NPR)"
+        case .atp: return "Top Movies by Average Ticket Price (NPR)"
+        case .onlPct: return "Top Movies by Online Ticket Share (%)"
+        case .boPct: return "Top Movies by Box Office Share (%)"
+        case .shows: return "Top Movies by Total Shows Scheduled"
+        }
+    }
 }
 
 struct AnalyticsStatEntry: Identifiable {
@@ -59,6 +78,38 @@ struct AnalyticsStatEntry: Identifiable {
         let tot = bo + onl
         return tot > 0 ? Int((Double(onl) / Double(tot) * 100.0).rounded()) : 0
     }
+    var boPct: Int {
+        let tot = bo + onl
+        return tot > 0 ? (100 - onlPct) : 0
+    }
+
+    func metricNumericValue(for metric: AnalyticsSortMetric) -> Double {
+        switch metric {
+        case .gross: return gross
+        case .net: return net
+        case .sold: return Double(sold)
+        case .occupancy: return occ
+        case .perShow: return grossPerShow
+        case .atp: return Double(atp)
+        case .onlPct: return Double(onlPct)
+        case .boPct: return Double(boPct)
+        case .shows: return Double(shows)
+        }
+    }
+
+    func formattedMetricValue(for metric: AnalyticsSortMetric) -> String {
+        switch metric {
+        case .gross: return "NPR \(QFXHelpers.fmtNp(gross))"
+        case .net: return "NPR \(QFXHelpers.fmtNp(net))"
+        case .sold: return "\(QFXHelpers.fmtNp(sold)) tix"
+        case .occupancy: return "\(String(format: "%.1f", occ))%"
+        case .perShow: return "NPR \(QFXHelpers.fmtNp(grossPerShow))"
+        case .atp: return "NPR \(atp)"
+        case .onlPct: return "\(onlPct)% ONL"
+        case .boPct: return "\(boPct)% BO"
+        case .shows: return "\(QFXHelpers.fmtNp(shows)) shows"
+        }
+    }
 }
 
 struct AnalyticsDaySummary: Identifiable {
@@ -75,10 +126,60 @@ struct AnalyticsDaySummary: Identifiable {
     var occupancy: Double {
         cap > 0 ? (Double(sold) / Double(cap)) * 100.0 : 0.0
     }
+    var grossPerShow: Double {
+        shows > 0 ? gross / Double(shows) : 0.0
+    }
+    var atp: Int {
+        sold > 0 ? Int((gross / Double(sold)).rounded()) : 0
+    }
+    var onlPct: Int {
+        let tot = bo + onl
+        return tot > 0 ? Int((Double(onl) / Double(tot) * 100.0).rounded()) : 0
+    }
+    var boPct: Int {
+        let tot = bo + onl
+        return tot > 0 ? (100 - onlPct) : 0
+    }
+
+    func metricNumericValue(for metric: AnalyticsSortMetric) -> Double {
+        switch metric {
+        case .gross: return gross
+        case .net: return net
+        case .sold: return Double(sold)
+        case .occupancy: return occupancy
+        case .perShow: return grossPerShow
+        case .atp: return Double(atp)
+        case .onlPct: return Double(onlPct)
+        case .boPct: return Double(boPct)
+        case .shows: return Double(shows)
+        }
+    }
+
+    func compactCellLabel(for metric: AnalyticsSortMetric) -> String {
+        switch metric {
+        case .gross: return compactMoney(gross)
+        case .net: return compactMoney(net)
+        case .sold: return QFXHelpers.fmtNp(sold)
+        case .occupancy: return "\(Int(occupancy.rounded()))%"
+        case .perShow: return compactMoney(grossPerShow)
+        case .atp: return "\(atp)"
+        case .onlPct: return "\(onlPct)%"
+        case .boPct: return "\(boPct)%"
+        case .shows: return "\(shows)sh"
+        }
+    }
+
+    private func compactMoney(_ val: Double) -> String {
+        if val >= 100_000 {
+            return String(format: "%.1fL", val / 100_000.0)
+        } else if val >= 1_000 {
+            return String(format: "%.0fk", val / 1_000.0)
+        }
+        return "\(Int(val.rounded()))"
+    }
 }
 
 enum AnalyticsAggregator {
-    /// Computes Day 1, Day 2, ... Day N index per movie across all cached dates
     static func movieDayIndexMap(allShows: [ShowRecord]) -> [String: [String: Int]] {
         let byMovie = Dictionary(grouping: allShows) { $0.movie.trimmingCharacters(in: .whitespacesAndNewlines) }
         var map: [String: [String: Int]] = [:]
@@ -165,20 +266,13 @@ enum AnalyticsAggregator {
                 occ: occ
             )
         }.sorted { a, b in
-            switch metric {
-            case .gross:
-                return a.gross != b.gross ? a.gross > b.gross : a.sold > b.sold
-            case .sold:
-                return a.sold != b.sold ? a.sold > b.sold : a.gross > b.gross
-            case .occupancy:
-                return a.occ != b.occ ? a.occ > b.occ : a.gross > b.gross
-            case .perShow:
-                return a.grossPerShow != b.grossPerShow ? a.grossPerShow > b.grossPerShow : a.gross > b.gross
-            }
+            let va = a.metricNumericValue(for: metric)
+            let vb = b.metricNumericValue(for: metric)
+            if va != vb { return va > vb }
+            return a.gross > b.gross
         }
     }
 
-    /// Renders a clean 4:5 (1080x1350) PNG executive summary card matching Card 4:5
     @MainActor
     static func renderExecutiveCard4x5(
         titleRange: String,
@@ -199,7 +293,6 @@ enum AnalyticsAggregator {
             UIColor(red: 0.043, green: 0.059, blue: 0.090, alpha: 1.0).setFill()
             cg.fill(CGRect(origin: .zero, size: size))
 
-            // Header Card
             let headerRect = CGRect(x: 48, y: 54, width: 984, height: 290)
             let headerPath = UIBezierPath(roundedRect: headerRect, cornerRadius: 24)
             UIColor(red: 0.075, green: 0.098, blue: 0.149, alpha: 1.0).setFill()
@@ -246,7 +339,6 @@ enum AnalyticsAggregator {
                 withAttributes: chAttrs
             )
 
-            // Top Movies List
             let secAttrs: [NSAttributedString.Key: Any] = [
                 .font: UIFont.systemFont(ofSize: 28, weight: .bold),
                 .foregroundColor: UIColor.white
@@ -274,7 +366,6 @@ enum AnalyticsAggregator {
                     .foregroundColor: UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 1.0)
                 ])
 
-                // Bar track
                 let trackRect = CGRect(x: 74, y: yPos + 54, width: 932, height: 14)
                 UIColor(red: 0.12, green: 0.16, blue: 0.22, alpha: 1.0).setFill()
                 UIBezierPath(roundedRect: trackRect, cornerRadius: 7).fill()
@@ -300,7 +391,6 @@ enum AnalyticsAggregator {
     }
 }
 
-/// Share sheet wrapper for Card 4:5 and CSV export
 struct ShareActivitySheet: UIViewControllerRepresentable {
     let items: [Any]
 
@@ -311,7 +401,6 @@ struct ShareActivitySheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
-/// Native multi-day visual bar / stacked BO vs ONL chart
 struct TrendChartView: View {
     let days: [AnalyticsDaySummary]
     var stackedChannels: Bool = false
