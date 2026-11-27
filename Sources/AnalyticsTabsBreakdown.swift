@@ -8,7 +8,7 @@ struct AnalyticsSlotsTab: View {
 
     @State private var expandedSlot: String? = nil
 
-    var body: some View {
+    private func buildSlotData() -> (grouped: [String: [ShowRecord]], entries: [AnalyticsStatEntry]) {
         let grouped = Dictionary(grouping: shows) { AnalyticsSlotFilter.classify(timeStr: $0.show_time).rawValue }
         let entries = grouped.map { key, list -> AnalyticsStatEntry in
             let gross = list.reduce(0.0) { $0 + $1.gross_npr }
@@ -37,10 +37,15 @@ struct AnalyticsSlotsTab: View {
             if va != vb { return va > vb }
             return a.gross > b.gross
         }
+        return (grouped, entries)
+    }
+
+    var body: some View {
+        let data = buildSlotData()
 
         ScrollView {
             LazyVStack(spacing: 8) {
-                ForEach(Array(entries.enumerated()), id: \.element.id) { idx, item in
+                ForEach(Array(data.entries.enumerated()), id: \.element.id) { idx, item in
                     let share = totalGross > 0 ? (item.gross / totalGross) * 100.0 : 0.0
                     let isExp = expandedSlot == item.key
 
@@ -61,7 +66,7 @@ struct AnalyticsSlotsTab: View {
                         }
 
                         if isExp {
-                            let subShows = (grouped[item.key] ?? []).sorted { a, b in
+                            let subShows = (data.grouped[item.key] ?? []).sorted { a, b in
                                 if a.date != b.date { return a.date > b.date }
                                 if a.cinema != b.cinema { return a.cinema < b.cinema }
                                 return QFXHelpers.parseTimeMinutes(a.show_time) < QFXHelpers.parseTimeMinutes(b.show_time)
@@ -93,6 +98,16 @@ struct AnalyticsSlotsTab: View {
 struct AnalyticsChannelTab: View {
     let shows: [ShowRecord]
 
+    private func computeChannelBreakdown() -> [(key: String, value: Int)] {
+        var chCounter: [String: Int] = [:]
+        for s in shows {
+            for (ch, cnt) in s.channel_counts {
+                chCounter[ch, default: 0] += cnt
+            }
+        }
+        return chCounter.sorted { $0.value > $1.value }
+    }
+
     var body: some View {
         let dailyList = AnalyticsAggregator.sortedDailyList(shows: shows)
         let totalBO = shows.reduce(0) { $0 + $1.boxoffice_sold }
@@ -100,14 +115,7 @@ struct AnalyticsChannelTab: View {
         let totalCh = totalBO + totalONL
         let boPct = totalCh > 0 ? (Double(totalBO) / Double(totalCh)) * 100.0 : 0.0
         let onlPct = totalCh > 0 ? (Double(totalONL) / Double(totalCh)) * 100.0 : 0.0
-
-        var chCounter: [String: Int] = [:]
-        for s in shows {
-            for (ch, cnt) in s.channel_counts {
-                chCounter[ch, default: 0] += cnt
-            }
-        }
-        let sortedChannels = chCounter.sorted { $0.value > $1.value }
+        let sortedChannels = computeChannelBreakdown()
 
         ScrollView {
             VStack(spacing: 10) {
@@ -167,14 +175,14 @@ struct AnalyticsChannelTab: View {
                             .font(.system(size: 12))
                             .foregroundColor(Color(hex: "#9CA3AF"))
                     } else {
-                        ForEach(sortedChannels, id: \.key) { ch, cnt in
-                            let share = totalCh > 0 ? (Double(cnt) / Double(totalCh)) * 100.0 : 0.0
+                        ForEach(sortedChannels, id: \.key) { item in
+                            let share = totalCh > 0 ? (Double(item.value) / Double(totalCh)) * 100.0 : 0.0
                             HStack {
-                                Text(ch)
+                                Text(item.key)
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundColor(.white)
                                 Spacer()
-                                Text("\(QFXHelpers.fmtNp(cnt)) tix (\(String(format: "%.1f", share))%)")
+                                Text("\(QFXHelpers.fmtNp(item.value)) tix (\(String(format: "%.1f", share))%)")
                                     .font(.system(size: 12, weight: .bold))
                                     .foregroundColor(Color(hex: "#93C5FD"))
                             }
