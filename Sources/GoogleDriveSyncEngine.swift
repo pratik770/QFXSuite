@@ -51,6 +51,11 @@ final class GoogleDriveSyncEngine: ObservableObject {
         }
     }
 
+    private func localSuiteRootURL() -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        return docs.appendingPathComponent("QFXSuite", isDirectory: true)
+    }
+
     var hasCredentials: Bool {
         !getClientId().isEmpty && !getClientSecret().isEmpty && !getRefreshToken().isEmpty
     }
@@ -113,7 +118,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
         }
 
         do {
-            let rootURL = QFXStorage.shared.baseDirectoryURL()
+            let rootURL = localSuiteRootURL()
             guard FileManager.default.fileExists(atPath: rootURL.path) else {
                 statusText = "No QFXSuite folder found"
                 appendLog("⚠️ Local QFXSuite folder does not exist yet.")
@@ -273,7 +278,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
         relPath.split(separator: "/").last.map(String.init) ?? relPath
     }
 
-    // MARK: - Single File Upload / Patch Worker (nonisolated for background parallelism)
+    // MARK: - Single File Upload / Patch Worker
     nonisolated private func processSingleFile(item: LocalScanItem, parentId: String, token: String) async -> UploadOutcome {
         do {
             let fileData = try Data(contentsOf: item.fileURL)
@@ -324,7 +329,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
         }
     }
 
-    // MARK: - Local File Enumeration & Manifest (Supports Legacy String & New Struct Formats)
+    // MARK: - Local File Enumeration & Manifest
     private func enumerateLocalFiles(rootURL: URL) -> [(String, URL)] {
         let allowedRoots = ["shows", "state", "summary", "seat layout"]
         var results: [(String, URL)] = []
@@ -355,19 +360,17 @@ final class GoogleDriveSyncEngine: ObservableObject {
     }
 
     private func manifestFileURL() -> URL {
-        QFXStorage.shared.baseDirectoryURL().appendingPathComponent(".gdrive_sync_manifest.json")
+        localSuiteRootURL().appendingPathComponent(".gdrive_sync_manifest.json")
     }
 
     private func loadManifest() -> [String: ManifestRecord] {
         let url = manifestFileURL()
         guard let data = try? Data(contentsOf: url) else { return [:] }
 
-        // 1. Try new format: [String: ManifestRecord]
         if let decoded = try? JSONDecoder().decode([String: ManifestRecord].self, from: data) {
             return decoded
         }
 
-        // 2. Seamless migration from legacy format: [String: String] (relPath -> sha256)
         if let legacy = try? JSONDecoder().decode([String: String].self, from: data) {
             var migrated: [String: ManifestRecord] = [:]
             migrated.reserveCapacity(legacy.count)
