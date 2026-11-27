@@ -20,7 +20,14 @@ workflows:
 
       - name: Build Unsigned Release .app
         script: |
+          set -o pipefail
           PROJECT_FILE=$(ls -d *.xcodeproj 2>/dev/null | head -n 1)
+          if [ -z "$PROJECT_FILE" ]; then
+            echo "❌ ERROR: No .xcodeproj file found in repository root."
+            ls -la
+            exit 1
+          fi
+
           SCHEME_NAME=$(xcodebuild -list -project "$PROJECT_FILE" | awk '/Schemes:/{getline; gsub(/^[ \t]+|[ \t]+$/, ""); print; exit}')
           echo "Building project: $PROJECT_FILE | scheme: $SCHEME_NAME"
 
@@ -29,20 +36,30 @@ workflows:
             -scheme "$SCHEME_NAME" \
             -configuration Release \
             -sdk iphoneos \
+            -destination "generic/platform=iOS" \
             -derivedDataPath build/DerivedData \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES
+            AD_HOC_CODE_SIGNING_ALLOWED=NO | tee build/xcodebuild.log || {
+              echo "================ COMPILER ERRORS ================"
+              grep -E "error:|fatal error:|BUILD FAILED" build/xcodebuild.log | tail -n 30
+              exit 1
+            }
 
-      - name: Package Unsigned .ipa
+      - name: Package Unsigned .ipa as .zip
         script: |
           mkdir -p build/Payload
           APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "❌ ERROR: .app bundle not found in Release-iphoneos."
+            exit 1
+          fi
           cp -r "$APP_PATH" build/Payload/
           cd build
           zip -qry "${APP_NAME}-unsigned.ipa" Payload
-          ls -lh "${APP_NAME}-unsigned.ipa"
+          zip -q "${APP_NAME}-unsigned-ipa.zip" "${APP_NAME}-unsigned.ipa"
+          ls -lh "${APP_NAME}-unsigned-ipa.zip"
 
     artifacts:
-      - build/*.ipa
+      - build/*.zip
