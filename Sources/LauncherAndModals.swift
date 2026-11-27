@@ -12,6 +12,8 @@ struct LauncherView: View {
     let onOpenAnalytics: () -> Void
     let onOpenDriveSync: () -> Void
 
+    @FocusState private var isDateFieldFocused: Bool
+
     var body: some View {
         ScrollView {
             VStack(spacing: 15) {
@@ -37,6 +39,7 @@ struct LauncherView: View {
                             .foregroundColor(.white)
                             .keyboardType(.numberPad)
                             .multilineTextAlignment(.center)
+                            .focused($isDateFieldFocused)
                             .onChange(of: targetDate) { _, newValue in
                                 let formatted = Self.formatDateInput(newValue)
                                 if formatted != newValue {
@@ -59,7 +62,10 @@ struct LauncherView: View {
                     .background(Color(hex: "#1F2937"))
                     .cornerRadius(8)
 
-                    Button(action: onOpenCalendar) {
+                    Button {
+                        isDateFieldFocused = false
+                        onOpenCalendar()
+                    } label: {
                         Text("📅")
                             .font(.system(size: 18))
                             .frame(width: 44, height: 38)
@@ -75,41 +81,70 @@ struct LauncherView: View {
                     title: "⚡ Run Optimized Scan",
                     subtitle: "Skips cached finished shows (30m+ old) & fetches active/upcoming shows fast",
                     color: Color(hex: "#059669"),
-                    action: onOptimizedScan
+                    action: {
+                        isDateFieldFocused = false
+                        onOptimizedScan()
+                    }
                 )
 
                 ActionCardButton(
                     title: "🔍 Run Full Scan",
                     subtitle: "Re-fetches all QFX shows, channels & seat plans from scratch for Target Date",
                     color: Color(hex: "#0F766E"),
-                    action: onFullScan
+                    action: {
+                        isDateFieldFocused = false
+                        onFullScan()
+                    }
                 )
 
                 ActionCardButton(
                     title: "📊 QFX Dashboard (\(QFXHelpers.fmtNp(cachedShowCount)) cached)",
                     subtitle: "Browse cached box office reports, channels & tap shows for live/cached seat map",
                     color: Color(hex: "#2563EB"),
-                    action: onOpenDashboard
+                    action: {
+                        isDateFieldFocused = false
+                        onOpenDashboard()
+                    }
                 )
 
                 ActionCardButton(
                     title: "📈 QFX Analytics (\(cachedDateCount) days)",
                     subtitle: "Multi-day trends, calendar heatmap, BO vs Online split, Cinema & City rankings",
                     color: Color(hex: "#7C3AED"),
-                    action: onOpenAnalytics
+                    action: {
+                        isDateFieldFocused = false
+                        onOpenAnalytics()
+                    }
                 )
 
                 ActionCardButton(
                     title: "☁️ Google Drive Incremental Sync",
                     subtitle: "Uploads only new/changed files (SHA-256 diff) • \(driveLastSync)",
                     color: Color(hex: "#0284C7"),
-                    action: onOpenDriveSync
+                    action: {
+                        isDateFieldFocused = false
+                        onOpenDriveSync()
+                    }
                 )
 
                 Spacer(minLength: 16)
             }
             .padding(.horizontal, 20)
             .frame(maxWidth: 480)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            isDateFieldFocused = false
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") {
+                    isDateFieldFocused = false
+                }
+                .font(.system(size: 15, weight: .bold))
+            }
         }
     }
 
