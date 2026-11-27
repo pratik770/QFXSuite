@@ -21,6 +21,8 @@ struct RootContainerView: View {
     @StateObject private var scraper = QFXScraperEngine()
     @StateObject private var storage = QFXStorage.shared
     @StateObject private var driveSync = GoogleDriveSyncEngine.shared
+    @AppStorage("qfx_gdrive_auto_sync_full") private var autoSyncAfterFullScan: Bool = false
+
     @State private var targetDate: String = QFXHelpers.todayString()
     @State private var path: [AppRoute] = []
     @State private var showCalendar = false
@@ -57,6 +59,9 @@ struct RootContainerView: View {
                         },
                         onFullScan: {
                             scraper.runScan(targetDate: targetDate, optimized: false) { doneDate in
+                                if autoSyncAfterFullScan && driveSync.hasCredentials {
+                                    driveSync.startIncrementalSync()
+                                }
                                 path.append(.dashboard(initialDate: doneDate))
                             }
                         },
@@ -87,6 +92,30 @@ struct RootContainerView: View {
                         .padding(22)
                         .background(Color(hex: "#131926"))
                         .cornerRadius(12)
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if driveSync.isSyncing {
+                    Button {
+                        showDriveSyncSheet = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(0.8)
+                            Text("☁️ \(driveSync.statusText)")
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("View")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(Color(hex: "#BAE6FD"))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(Color(hex: "#0369A1"))
+                    }
                 }
             }
             .navigationDestination(for: AppRoute.self) { route in
