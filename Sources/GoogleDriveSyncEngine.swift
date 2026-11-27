@@ -74,6 +74,10 @@ final class GoogleDriveSyncEngine: ObservableObject {
         appendLog("🗑 Cleared local Drive sync manifest. Next sync will verify/upload all files.")
     }
 
+    func keepScreenAwake(_ awake: Bool) {
+        UIApplication.shared.isIdleTimerDisabled = awake
+    }
+
     func startIncrementalSync() {
         guard !isSyncing else { return }
         guard hasCredentials else {
@@ -86,7 +90,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
         logs = []
         etaText = "Calculating..."
         statusText = "Authenticating with Google Drive..."
-        UIApplication.shared.isIdleTimerDisabled = true
+        keepScreenAwake(true)
 
         let clientId = getClientId()
         let clientSecret = getClientSecret()
@@ -96,8 +100,8 @@ final class GoogleDriveSyncEngine: ObservableObject {
 
         Task {
             defer {
-                UIApplication.shared.isIdleTimerDisabled = false
-                isSyncing = false
+                engine.keepScreenAwake(false)
+                engine.isSyncing = false
             }
 
             do {
@@ -106,7 +110,11 @@ final class GoogleDriveSyncEngine: ObservableObject {
                     clientSecret: clientSecret,
                     refreshToken: refreshToken
                 )
-                appendLog("✅ OAuth access token refreshed (screen auto-lock disabled during sync).")
+                if ProcessInfo.processInfo.isLowPowerModeEnabled {
+                    appendLog("⚠️ Low Power Mode is ON — iOS may still dim/lock screen after 30s unless Low Power Mode is turned off.")
+                } else {
+                    appendLog("✅ OAuth token refreshed • Screen auto-lock disabled during sync.")
+                }
                 statusText = "Scanning local files for changes..."
 
                 let resultMsg = try await Task.detached(priority: .userInitiated) { () -> String in
@@ -180,6 +188,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
                     let scannedSnapshot = totalScanned
                     let skippedSnapshot = skippedUnchanged
                     await MainActor.run {
+                        engine.keepScreenAwake(true)
                         engine.appendLog("📂 Scanned \(scannedSnapshot) files: \(totalPending) to upload, \(skippedSnapshot) unchanged.")
                         if totalPending == 0 {
                             engine.etaText = "0s"
@@ -212,6 +221,10 @@ final class GoogleDriveSyncEngine: ObservableObject {
                         }
 
                         await MainActor.run {
+                            // Re-assert idle timer disable on each iteration so SwiftUI sheets cannot clear it
+                            if !UIApplication.shared.isIdleTimerDisabled {
+                                UIApplication.shared.isIdleTimerDisabled = true
+                            }
                             engine.etaText = etaString
                             engine.statusText = "Syncing (\(idx + 1)/\(totalPending)) • \(etaString): \(item.url.lastPathComponent)"
                         }
