@@ -7,6 +7,7 @@ struct AnalyticsView: View {
     @State private var rangePreset: AnalyticsRangePreset = .all
     @State private var selectedDate: String = "ALL"
     @State private var selectedCity: String = "ALL"
+    @State private var selectedCinema: String = "ALL"
     @State private var selectedMovie: String = "ALL"
     @State private var selectedSlot: AnalyticsSlotFilter = .all
     @State private var selectedDayNum: Int = 0
@@ -26,8 +27,9 @@ struct AnalyticsView: View {
 
     var body: some View {
         ZStack {
-            VStack(spacing: 8) {
-                let shows = filteredShows()
+            VStack(spacing: 7) {
+                let shows = filteredShows(applyDateRange: true)
+                let allDatesFilteredShows = filteredShows(applyDateRange: false)
                 let totalGross = shows.reduce(0.0) { $0 + $1.gross_npr }
                 let totalNet = shows.reduce(0.0) { $0 + $1.net_npr }
                 let totalSold = shows.reduce(0) { $0 + $1.sold }
@@ -44,7 +46,7 @@ struct AnalyticsView: View {
                     ? "No dates"
                     : "[\(sortedDates.first!) → \(sortedDates.last!)]"
 
-                // Top Action Buttons Bar
+                // 1. Top Action Buttons Bar
                 HStack(spacing: 5) {
                     AnalyticsTopBtn(title: "Folder", bg: "#2563EB") {
                         showCopyPicker = true
@@ -66,7 +68,7 @@ struct AnalyticsView: View {
                     }
                 }
 
-                // Cumulative Gross KPI Card
+                // 2. Cumulative Gross KPI Card
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Cumulative Gross: NPR \(QFXHelpers.fmtNp(totalGross)) (Net: \(QFXHelpers.fmtNp(totalNet)))")
                         .font(.system(size: 14, weight: .bold))
@@ -92,12 +94,13 @@ struct AnalyticsView: View {
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(hex: "#1E3A8A"), lineWidth: 1))
                 .cornerRadius(10)
 
-                // Amber CITY BENCHMARK Banner
+                // 3. Amber CITY BENCHMARK Banner
                 cityBenchmarkBanner(allShows: shows)
 
-                // Filter Chips Row
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
+                // 4. Two-Row Filter Chips (Fits cleanly on screen without clipping)
+                VStack(spacing: 5) {
+                    // Row 1: Date | City | Cinema | Movie
+                    HStack(spacing: 5) {
                         Button {
                             showDateCalendar = true
                         } label: {
@@ -108,14 +111,34 @@ struct AnalyticsView: View {
                         }
 
                         Menu {
-                            Button("City: ALL") { selectedCity = "ALL" }
+                            Button("City: ALL") {
+                                selectedCity = "ALL"
+                                selectedCinema = "ALL"
+                            }
                             ForEach(allCities(), id: \.self) { c in
-                                Button(c) { selectedCity = c }
+                                Button(c) {
+                                    selectedCity = c
+                                    if selectedCinema != "ALL" && !availableCinemas(forCity: c).contains(selectedCinema) {
+                                        selectedCinema = "ALL"
+                                    }
+                                }
                             }
                         } label: {
                             AnalyticsFilterChip(
-                                title: selectedCity == "ALL" ? "City: ALL" : "City: \(selectedCity)",
+                                title: selectedCity == "ALL" ? "City: ALL" : selectedCity,
                                 active: selectedCity != "ALL"
+                            )
+                        }
+
+                        Menu {
+                            Button("Cinema: ALL") { selectedCinema = "ALL" }
+                            ForEach(availableCinemas(forCity: selectedCity), id: \.self) { cin in
+                                Button(cin) { selectedCinema = cin }
+                            }
+                        } label: {
+                            AnalyticsFilterChip(
+                                title: selectedCinema == "ALL" ? "Cinema: ALL" : selectedCinema,
+                                active: selectedCinema != "ALL"
                             )
                         }
 
@@ -126,11 +149,14 @@ struct AnalyticsView: View {
                             }
                         } label: {
                             AnalyticsFilterChip(
-                                title: selectedMovie == "ALL" ? "Movie: ALL" : "Movie: \(String(selectedMovie.prefix(12)))",
+                                title: selectedMovie == "ALL" ? "Movie: ALL" : selectedMovie,
                                 active: selectedMovie != "ALL"
                             )
                         }
+                    }
 
+                    // Row 2: Slot | Days | Sort
+                    HStack(spacing: 5) {
                         Menu {
                             ForEach(AnalyticsSlotFilter.allCases) { slot in
                                 Button(slot == .all ? "Slot: ALL" : slot.rawValue) { selectedSlot = slot }
@@ -161,13 +187,13 @@ struct AnalyticsView: View {
                         } label: {
                             AnalyticsFilterChip(
                                 title: "Sort: \(sortMetric.rawValue)",
-                                active: false
+                                active: sortMetric != .gross
                             )
                         }
                     }
                 }
 
-                // Range Pills Row
+                // 5. Range Pills Row (Unchanged)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(AnalyticsRangePreset.allCases) { preset in
@@ -188,7 +214,7 @@ struct AnalyticsView: View {
                     }
                 }
 
-                // 6 Tabs
+                // 6. 6 Tabs
                 HStack(spacing: 4) {
                     let tabTitles = ["Movies", "Calendar", "Slots", "BO vs ONL", "Cinemas", "Cities"]
                     ForEach(0..<tabTitles.count, id: \.self) { idx in
@@ -208,7 +234,7 @@ struct AnalyticsView: View {
                     }
                 }
 
-                // Tab Content with SeatMapView routing across all show-bearing tabs
+                // 7. Tab Content
                 Group {
                     switch selectedTab {
                     case 0:
@@ -221,8 +247,9 @@ struct AnalyticsView: View {
                         )
                     case 1:
                         CalendarPanelView(
-                            shows: shows,
+                            shows: allDatesFilteredShows,
                             availableDates: storage.availableDates,
+                            sortMetric: sortMetric,
                             pickedCalDate: $pickedCalDate,
                             onSelectShow: onSelectShow
                         )
@@ -364,6 +391,7 @@ struct AnalyticsView: View {
         rangePreset = .all
         selectedDate = "ALL"
         selectedCity = "ALL"
+        selectedCinema = "ALL"
         selectedMovie = "ALL"
         selectedSlot = .all
         selectedDayNum = 0
@@ -373,6 +401,13 @@ struct AnalyticsView: View {
 
     private func allCities() -> [String] {
         Array(Set(storage.cachedShowsList.map(\.city).filter { !$0.isEmpty })).sorted()
+    }
+
+    private func availableCinemas(forCity city: String) -> [String] {
+        let base = city == "ALL"
+            ? storage.cachedShowsList
+            : storage.cachedShowsList.filter { $0.city == city }
+        return Array(Set(base.map(\.cinema).filter { !$0.isEmpty })).sorted()
     }
 
     private func allMovies() -> [String] {
@@ -400,13 +435,14 @@ struct AnalyticsView: View {
         }
     }
 
-    private func filteredShows() -> [ShowRecord] {
-        let allowedDates = allowedDateSet()
+    private func filteredShows(applyDateRange: Bool) -> [ShowRecord] {
+        let allowedDates = applyDateRange ? allowedDateSet() : nil
         let dayIndexMap = selectedDayNum > 0 ? AnalyticsAggregator.movieDayIndexMap(allShows: storage.cachedShowsList) : [:]
 
         return storage.cachedShowsList.filter { s in
             if let allowed = allowedDates, !allowed.contains(s.date) { return false }
             if selectedCity != "ALL" && s.city != selectedCity { return false }
+            if selectedCinema != "ALL" && s.cinema != selectedCinema { return false }
             if selectedMovie != "ALL" && s.movie != selectedMovie { return false }
             if selectedSlot != .all && AnalyticsSlotFilter.classify(timeStr: s.show_time) != selectedSlot { return false }
             if selectedDayNum > 0 {
@@ -428,7 +464,7 @@ struct AnalyticsView: View {
         let days = Set(shows.map(\.date)).count
 
         var lines = [
-            "📈 QFX Cumulative Analytics (\(selectedDate != "ALL" ? selectedDate : rangePreset.rawValue) | City: \(selectedCity))",
+            "📈 QFX Cumulative Analytics (\(selectedDate != "ALL" ? selectedDate : rangePreset.rawValue) | City: \(selectedCity) | Cinema: \(selectedCinema))",
             "Days: \(days) | Shows: \(shows.count) | Tickets: \(QFXHelpers.fmtNp(totalSold))/\(QFXHelpers.fmtNp(totalCap)) (\(String(format: "%.1f", occ))%)",
             "Cumulative Gross: NPR \(QFXHelpers.fmtNp(totalGross)) (Net: \(QFXHelpers.fmtNp(totalNet)))",
             "BO: \(QFXHelpers.fmtNp(totalBO)) vs Online: \(QFXHelpers.fmtNp(totalONL))",
@@ -452,7 +488,7 @@ struct AnalyticsView: View {
         let totalBO = shows.reduce(0) { $0 + $1.boxoffice_sold }
         let totalONL = shows.reduce(0) { $0 + $1.online_sold }
         let topMovies = AnalyticsAggregator.aggregate(shows: shows, by: \.movie, sortBy: .gross)
-        let titleLabel = selectedDate != "ALL" ? selectedDate : "\(rangePreset.rawValue) • \(selectedCity)"
+        let titleLabel = selectedDate != "ALL" ? selectedDate : "\(rangePreset.rawValue) • \(selectedCinema != "ALL" ? selectedCinema : selectedCity)"
 
         if let url = AnalyticsAggregator.renderExecutiveCard4x5(
             titleRange: titleLabel,
@@ -513,8 +549,11 @@ struct AnalyticsFilterChip: View {
         Text(title)
             .font(.system(size: 11, weight: .bold))
             .foregroundColor(.white)
-            .padding(.horizontal, 10)
-            .frame(height: 28)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity)
+            .frame(height: 27)
             .background(active ? Color(hex: "#1D4ED8") : Color(hex: "#161B26"))
             .cornerRadius(7)
     }
