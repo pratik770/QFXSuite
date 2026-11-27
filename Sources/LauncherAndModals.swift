@@ -4,11 +4,13 @@ struct LauncherView: View {
     @Binding var targetDate: String
     let cachedShowCount: Int
     let cachedDateCount: Int
+    let driveLastSync: String
     let onOpenCalendar: () -> Void
     let onOptimizedScan: () -> Void
     let onFullScan: () -> Void
     let onOpenDashboard: () -> Void
     let onOpenAnalytics: () -> Void
+    let onOpenDriveSync: () -> Void
     let onImportFiles: () -> Void
     let onImportFolder: () -> Void
     let onOpenInFilesApp: () -> Void
@@ -78,6 +80,13 @@ struct LauncherView: View {
                     subtitle: "Multi-day trends, calendar heatmap, BO vs Online split, Cinema & City rankings",
                     color: Color(hex: "#7C3AED"),
                     action: onOpenAnalytics
+                )
+
+                ActionCardButton(
+                    title: "☁️ Google Drive Incremental Sync",
+                    subtitle: "Uploads only new/changed files (SHA-256 diff) • \(driveLastSync)",
+                    color: Color(hex: "#0284C7"),
+                    action: onOpenDriveSync
                 )
 
                 VStack(spacing: 8) {
@@ -179,6 +188,169 @@ struct ScanningProgressView: View {
                 }
                 .onChange(of: scraper.logs.count) { _, count in
                     if count > 0 { proxy.scrollTo(count - 1, anchor: .bottom) }
+                }
+            }
+        }
+    }
+}
+
+struct GoogleDriveSyncSheet: View {
+    @ObservedObject private var syncEngine = GoogleDriveSyncEngine.shared
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var clientId: String = ""
+    @State private var clientSecret: String = ""
+    @State private var refreshToken: String = ""
+    @State private var showCredentialsForm = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                // Status Card
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(syncEngine.statusText)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(Color(hex: "#34D399"))
+                    Text("Only new files or files whose SHA-256 content changed are uploaded to 'QFXSuite_Backup' on Google Drive.")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(Color(hex: "#131926"))
+                .cornerRadius(10)
+
+                // Sync / Cancel & Credentials Toggle
+                HStack(spacing: 8) {
+                    if syncEngine.isSyncing {
+                        Button("Stop Sync") {
+                            syncEngine.cancelSync()
+                        }
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(Color.red)
+                        .cornerRadius(10)
+                    } else {
+                        Button("☁️ Sync Changed Files Now") {
+                            if !syncEngine.hasCredentials {
+                                showCredentialsForm = true
+                            } else {
+                                syncEngine.startIncrementalSync()
+                            }
+                        }
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(Color(hex: "#0284C7"))
+                        .cornerRadius(10)
+                    }
+
+                    Button(showCredentialsForm ? "Hide Keys" : "⚙️ Keys") {
+                        showCredentialsForm.toggle()
+                    }
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 86, height: 44)
+                    .background(Color(hex: "#374151"))
+                    .cornerRadius(10)
+                }
+
+                if showCredentialsForm || !syncEngine.hasCredentials {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Google OAuth2 Credentials (Stored in iOS Keychain)")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(Color(hex: "#93C5FD"))
+
+                        TextField("OAuth Client ID", text: $clientId)
+                            .font(.system(size: 12, design: .monospaced))
+                            .padding(8)
+                            .background(Color(hex: "#1F2937"))
+                            .cornerRadius(7)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+
+                        SecureField("OAuth Client Secret", text: $clientSecret)
+                            .font(.system(size: 12, design: .monospaced))
+                            .padding(8)
+                            .background(Color(hex: "#1F2937"))
+                            .cornerRadius(7)
+
+                        SecureField("OAuth Refresh Token", text: $refreshToken)
+                            .font(.system(size: 12, design: .monospaced))
+                            .padding(8)
+                            .background(Color(hex: "#1F2937"))
+                            .cornerRadius(7)
+
+                        HStack(spacing: 8) {
+                            Button("Save Keys") {
+                                syncEngine.saveCredentials(
+                                    clientId: clientId,
+                                    clientSecret: clientSecret,
+                                    refreshToken: refreshToken
+                                )
+                                showCredentialsForm = false
+                            }
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 36)
+                            .background(Color(hex: "#059669"))
+                            .cornerRadius(8)
+
+                            Button("Reset Manifest") {
+                                syncEngine.resetManifest()
+                            }
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(Color(hex: "#FBBF24"))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 36)
+                            .background(Color(hex: "#1F2937"))
+                            .cornerRadius(8)
+                        }
+                    }
+                    .padding(12)
+                    .background(Color(hex: "#131926"))
+                    .cornerRadius(10)
+                }
+
+                // Live Sync Log Console
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(syncEngine.logs.enumerated()), id: \.offset) { idx, line in
+                                Text(line)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(Color(hex: "#D1D5DB"))
+                                    .id(idx)
+                            }
+                        }
+                        .padding(10)
+                    }
+                    .background(Color(hex: "#111827"))
+                    .cornerRadius(10)
+                    .onChange(of: syncEngine.logs.count) { _, count in
+                        if count > 0 { proxy.scrollTo(count - 1, anchor: .bottom) }
+                    }
+                }
+            }
+            .padding(14)
+            .background(Color(hex: "#0B0F17").ignoresSafeArea())
+            .navigationTitle("Google Drive Sync")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onAppear {
+                clientId = syncEngine.getClientId()
+                clientSecret = syncEngine.getClientSecret()
+                refreshToken = syncEngine.getRefreshToken()
+                if !syncEngine.hasCredentials {
+                    showCredentialsForm = true
                 }
             }
         }
