@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import Security
 import SwiftUI
+import UIKit
 
 struct DriveSyncEntry: Codable {
     var fileId: String
@@ -85,6 +86,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
         logs = []
         etaText = "Calculating..."
         statusText = "Authenticating with Google Drive..."
+        UIApplication.shared.isIdleTimerDisabled = true
 
         let clientId = getClientId()
         let clientSecret = getClientSecret()
@@ -92,13 +94,18 @@ final class GoogleDriveSyncEngine: ObservableObject {
         let rootDir = QFXStorage.shared.rootDir
 
         Task {
+            defer {
+                UIApplication.shared.isIdleTimerDisabled = false
+                isSyncing = false
+            }
+
             do {
                 let accessToken = try await Self.fetchAccessToken(
                     clientId: clientId,
                     clientSecret: clientSecret,
                     refreshToken: refreshToken
                 )
-                appendLog("✅ OAuth access token refreshed.")
+                appendLog("✅ OAuth access token refreshed (screen auto-lock disabled during sync).")
                 statusText = "Scanning local files for changes..."
 
                 let resultMsg = try await Task.detached(priority: .userInitiated) { [weak self] () -> String in
@@ -116,7 +123,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
                         Self.saveManifest(manifest, to: manifestURL)
                     }
 
-                    // 1. Pre-scan & diff all local files to build an exact upload queue for accurate ETA
+                    // 1. Pre-scan & diff all local files
                     let validFolders = Array(QFXConfig.exportSubdirs.values).sorted()
                     var pendingQueue: [PendingUploadItem] = []
                     var skippedUnchanged = 0
@@ -283,7 +290,6 @@ final class GoogleDriveSyncEngine: ObservableObject {
                 etaText = ""
                 appendLog("❌ \(error.localizedDescription)")
             }
-            isSyncing = false
         }
     }
 
