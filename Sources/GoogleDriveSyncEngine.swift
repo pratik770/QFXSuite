@@ -704,7 +704,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
                     fileName: fileName,
                     parentId: parentId,
                     existingFileId: existingFileId,
-                    data: fileData,
+                    data: data,
                     mimeType: mimeType,
                     token: token
                 )
