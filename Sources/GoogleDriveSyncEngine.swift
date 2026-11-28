@@ -51,9 +51,59 @@ final class GoogleDriveSyncEngine: ObservableObject {
         }
     }
 
-    private func localSuiteRootURL() -> URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        return docs.appendingPathComponent("QFXSuite", isDirectory: true)
+    // MARK: - Dynamic Local Folder Resolution
+    private func resolveLocalSuiteRoot() -> (url: URL, isSecurityScoped: Bool) {
+        let fm = FileManager.default
+        let expectedSubfolders = ["shows", "state", "summary", "seat layout"]
+
+        // 1. Check for any security-scoped bookmark saved in UserDefaults (e.g. external Pythonista QFXSuite folder)
+        for (_, value) in UserDefaults.standard.dictionaryRepresentation() {
+            if let bookmarkData = value as? Data, bookmarkData.count > 64 {
+                var isStale = false
+                if let resolvedURL = try? URL(
+                    resolvingBookmarkData: bookmarkData,
+                    options: [],
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &isStale
+                ) {
+                    let scoped = resolvedURL.startAccessingSecurityScopedResource()
+                    let hasData = expectedSubfolders.contains {
+                        fm.fileExists(atPath: resolvedURL.appendingPathComponent($0).path)
+                    }
+                    if hasData {
+                        return (resolvedURL, scoped)
+                    }
+                    let nested = resolvedURL.appendingPathComponent("QFXSuite", isDirectory: true)
+                    let nestedHasData = expectedSubfolders.contains {
+                        fm.fileExists(atPath: nested.appendingPathComponent($0).path)
+                    }
+                    if nestedHasData {
+                        return (nested, scoped)
+                    }
+                    if scoped {
+                        resolvedURL.stopAccessingSecurityScopedResource()
+                    }
+                }
+            }
+        }
+
+        // 2. Check app sandbox Documents/QFXSuite
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let subSuite = docs.appendingPathComponent("QFXSuite", isDirectory: true)
+        if expectedSubfolders.contains(where: { fm.fileExists(atPath: subSuite.appendingPathComponent($0).path) }) {
+            return (subSuite, false)
+        }
+
+        // 3. Check app sandbox Documents directly (in case folders are written at root of Documents)
+        if expectedSubfolders.contains(where: { fm.fileExists(atPath: docs.appendingPathComponent($0).path) }) {
+            return (docs, false)
+        }
+
+        // 4. Default fallback to Documents/QFXSuite (or Documents if QFXSuite doesn't exist)
+        if fm.fileExists(atPath: subSuite.path) {
+            return (subSuite, false)
+        }
+        return (docs, false)
     }
 
     var hasCredentials: Bool {
@@ -72,7 +122,13 @@ final class GoogleDriveSyncEngine: ObservableObject {
     }
 
     func resetManifest() {
-        let url = manifestFileURL()
+        let resolved = resolveLocalSuiteRoot()
+        defer {
+            if resolved.isSecurityScoped {
+                resolved.url.stopAccessingSecurityScopedResource()
+            }
+        }
+        let url = manifestFileURL(rootURL: resolved.url)
         try? FileManager.default.removeItem(at: url)
         appendLog("🗑 Local sync manifest reset. Next sync will verify/upload all files.")
     }
@@ -117,20 +173,34 @@ final class GoogleDriveSyncEngine: ObservableObject {
             etaText = ""
         }
 
+        let resolved = resolveLocalSuiteRoot()
+        let rootURL = resolved.url
+        defer {
+            if resolved.isSecurityScoped {
+                rootURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
         do {
-            let rootURL = localSuiteRootURL()
             guard FileManager.default.fileExists(atPath: rootURL.path) else {
                 statusText = "No QFXSuite folder found"
-                appendLog("⚠️ Local QFXSuite folder does not exist yet.")
+                appendLog("⚠️ Folder not found at: \(rootURL.path)")
                 return
             }
 
+            appendLog("📁 Source folder: \(rootURL.lastPathComponent)")
             appendLog("🔐 Refreshing Google OAuth2 access token...")
             let accessToken = try await fetchAccessToken()
 
             appendLog("📂 Scanning local files & computing SHA-256 hashes...")
-            var manifest = loadManifest()
+            var manifest = loadManifest(rootURL: rootURL)
             let localFiles = enumerateLocalFiles(rootURL: rootURL)
+
+            if localFiles.isEmpty {
+                statusText = "No data files found to sync"
+                appendLog("⚠️ No .json or .csv files found in shows, state, summary, or seat layout inside \(rootURL.lastPathComponent).")
+                return
+            }
 
             var changedItems: [LocalScanItem] = []
             var skippedCount = 0
@@ -248,16 +318,15 @@ final class GoogleDriveSyncEngine: ObservableObject {
 
                     statusText = "Syncing (\(completedCount)/\(totalToUpload)): \(itemShortName(outcome.relativePath))"
 
-                    // Persist manifest incrementally every 20 files so progress survives interruption
                     if completedCount % 20 == 0 {
-                        saveManifest(manifest)
+                        saveManifest(manifest, rootURL: rootURL)
                     }
 
                     enqueueNext()
                 }
             }
 
-            saveManifest(manifest)
+            saveManifest(manifest, rootURL: rootURL)
 
             if Task.isCancelled { return }
 
@@ -284,7 +353,6 @@ final class GoogleDriveSyncEngine: ObservableObject {
             let fileData = try Data(contentsOf: item.fileURL)
             let mimeType = item.fileName.lowercased().hasSuffix(".csv") ? "text/csv" : "application/json"
 
-            // Fast path: if manifest already has Drive fileId, PATCH directly without files.list search
             if let knownId = item.existingFileId, !knownId.isEmpty {
                 do {
                     let patchedId = try await uploadWithRetry(
@@ -301,7 +369,6 @@ final class GoogleDriveSyncEngine: ObservableObject {
                 }
             }
 
-            // Fallback / First-time path: check if file already exists on Drive, then PATCH or POST
             let remoteId = try await findFileId(name: item.fileName, parentId: parentId, token: token)
             let savedId = try await uploadWithRetry(
                 fileName: item.fileName,
@@ -334,6 +401,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
         let allowedRoots = ["shows", "state", "summary", "seat layout"]
         var results: [(String, URL)] = []
         let fm = FileManager.default
+        let basePrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
 
         for folder in allowedRoots {
             let dirURL = rootURL.appendingPathComponent(folder)
@@ -348,7 +416,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
                 let ext = fileURL.pathExtension.lowercased()
                 guard ext == "json" || ext == "csv" else { continue }
 
-                let relPath = fileURL.path.replacingOccurrences(of: rootURL.path + "/", with: "")
+                let relPath = fileURL.path.replacingOccurrences(of: basePrefix, with: "")
                 results.append((relPath, fileURL))
             }
         }
@@ -359,12 +427,12 @@ final class GoogleDriveSyncEngine: ObservableObject {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func manifestFileURL() -> URL {
-        localSuiteRootURL().appendingPathComponent(".gdrive_sync_manifest.json")
+    private func manifestFileURL(rootURL: URL) -> URL {
+        rootURL.appendingPathComponent(".gdrive_sync_manifest.json")
     }
 
-    private func loadManifest() -> [String: ManifestRecord] {
-        let url = manifestFileURL()
+    private func loadManifest(rootURL: URL) -> [String: ManifestRecord] {
+        let url = manifestFileURL(rootURL: rootURL)
         guard let data = try? Data(contentsOf: url) else { return [:] }
 
         if let decoded = try? JSONDecoder().decode([String: ManifestRecord].self, from: data) {
@@ -383,8 +451,8 @@ final class GoogleDriveSyncEngine: ObservableObject {
         return [:]
     }
 
-    private func saveManifest(_ manifest: [String: ManifestRecord]) {
-        let url = manifestFileURL()
+    private func saveManifest(_ manifest: [String: ManifestRecord], rootURL: URL) {
+        let url = manifestFileURL(rootURL: rootURL)
         if let data = try? JSONEncoder().encode(manifest) {
             try? data.write(to: url, options: .atomic)
         }
