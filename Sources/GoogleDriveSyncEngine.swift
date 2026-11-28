@@ -67,13 +67,14 @@ final class GoogleDriveSyncEngine: ObservableObject {
                     bookmarkDataIsStale: &isStale
                 ) {
                     let scoped = resolvedURL.startAccessingSecurityScopedResource()
+                    let cleanURL = resolvedURL.resolvingSymlinksInPath()
                     let hasData = expectedSubfolders.contains {
-                        fm.fileExists(atPath: resolvedURL.appendingPathComponent($0).path)
+                        fm.fileExists(atPath: cleanURL.appendingPathComponent($0).path)
                     }
                     if hasData {
-                        return (resolvedURL, scoped)
+                        return (cleanURL, scoped)
                     }
-                    let nested = resolvedURL.appendingPathComponent("QFXSuite", isDirectory: true)
+                    let nested = cleanURL.appendingPathComponent("QFXSuite", isDirectory: true)
                     let nestedHasData = expectedSubfolders.contains {
                         fm.fileExists(atPath: nested.appendingPathComponent($0).path)
                     }
@@ -88,7 +89,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
         }
 
         // 2. Check app sandbox Documents/QFXSuite
-        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!.resolvingSymlinksInPath()
         let subSuite = docs.appendingPathComponent("QFXSuite", isDirectory: true)
         if expectedSubfolders.contains(where: { fm.fileExists(atPath: subSuite.appendingPathComponent($0).path) }) {
             return (subSuite, false)
@@ -173,10 +174,10 @@ final class GoogleDriveSyncEngine: ObservableObject {
         }
 
         let resolved = resolveLocalSuiteRoot()
-        let rootURL = resolved.url
+        let rootURL = resolved.url.resolvingSymlinksInPath()
         defer {
             if resolved.isSecurityScoped {
-                rootURL.stopAccessingSecurityScopedResource()
+                resolved.url.stopAccessingSecurityScopedResource()
             }
         }
 
@@ -193,6 +194,15 @@ final class GoogleDriveSyncEngine: ObservableObject {
 
             appendLog("📂 Scanning local files & computing SHA-256 hashes...")
             var manifest = loadManifest(rootURL: rootURL)
+
+            // Purge any stale "private..." manifest keys left over from pre-symlink builds
+            let cleanedManifest = manifest.filter { !$0.key.hasPrefix("private") }
+            if cleanedManifest.count != manifest.count {
+                manifest = cleanedManifest
+                saveManifest(manifest, rootURL: rootURL)
+                appendLog("🧹 Cleaned legacy path entries from local manifest.")
+            }
+
             let localFiles = enumerateLocalFiles(rootURL: rootURL)
 
             if localFiles.isEmpty {
@@ -244,18 +254,41 @@ final class GoogleDriveSyncEngine: ObservableObject {
                 return
             }
 
-            // Step 1: Pre-warm & cache all unique folder IDs once before launching parallel workers
-            statusText = "Preparing Drive folders..."
-            appendLog("📁 Resolving folder hierarchy for \(changedItems.count) changed files...")
+            // Step 1: Bulk-index existing Drive folders in 1-2 queries, then create only missing folders
+            statusText = "Indexing Drive folders..."
+            appendLog("📁 Indexing Google Drive folders for \(changedItems.count) changed files...")
             let backupRootId = try await findOrCreateFolder(name: backupRootFolderName, parentId: "root", token: accessToken)
             var folderCache: [String: String] = ["": backupRootId]
+
+            // Fetch all folders on Drive in bulk so existing folders need zero per-folder queries
+            let driveFolderLookup = try await fetchAllDriveFoldersByParent(token: accessToken)
+            var queue: [(path: String, id: String)] = [("", backupRootId)]
+            while !queue.isEmpty {
+                let current = queue.removeFirst()
+                if let children = driveFolderLookup[current.id] {
+                    for (childName, childId) in children {
+                        let childPath = current.path.isEmpty ? childName : "\(current.path)/\(childName)"
+                        folderCache[childPath] = childId
+                        queue.append((childPath, childId))
+                    }
+                }
+            }
+            appendLog("📂 Indexed \(folderCache.count) existing Drive folders.")
 
             let uniqueFolderPaths = Set(changedItems.map(\.parentRelFolder)).sorted { a, b in
                 a.split(separator: "/").count < b.split(separator: "/").count
             }
 
-            for folderPath in uniqueFolderPaths where !folderPath.isEmpty {
+            let missingFolders = uniqueFolderPaths.filter { !$0.isEmpty && folderCache[$0] == nil }
+            if !missingFolders.isEmpty {
+                appendLog("🆕 Creating \(missingFolders.count) new folder paths on Drive...")
+            }
+
+            for (idx, folderPath) in uniqueFolderPaths.enumerated() where !folderPath.isEmpty {
                 if Task.isCancelled { return }
+                if folderCache[folderPath] == nil {
+                    statusText = "Creating folder (\(idx + 1)/\(uniqueFolderPaths.count))..."
+                }
                 _ = try await resolveFolderHierarchy(
                     relFolderPath: folderPath,
                     rootId: backupRootId,
@@ -402,15 +435,16 @@ final class GoogleDriveSyncEngine: ObservableObject {
         }
     }
 
-    // MARK: - Local File Enumeration & Manifest
+    // MARK: - Local File Enumeration & Manifest (Symlink-Safe)
     private func enumerateLocalFiles(rootURL: URL) -> [(String, URL)] {
         let allowedRoots = ["shows", "state", "summary", "seat layout"]
         var results: [(String, URL)] = []
         let fm = FileManager.default
-        let basePrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+        let resolvedRoot = rootURL.resolvingSymlinksInPath()
+        let basePrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
 
         for folder in allowedRoots {
-            let dirURL = rootURL.appendingPathComponent(folder)
+            let dirURL = resolvedRoot.appendingPathComponent(folder)
             guard fm.fileExists(atPath: dirURL.path),
                   let enumerator = fm.enumerator(at: dirURL, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
                 continue
@@ -422,11 +456,17 @@ final class GoogleDriveSyncEngine: ObservableObject {
                 let ext = fileURL.pathExtension.lowercased()
                 guard ext == "json" || ext == "csv" else { continue }
 
-                let relPath = fileURL.path.replacingOccurrences(of: basePrefix, with: "")
+                let resolvedFilePath = fileURL.resolvingSymlinksInPath().path
+                guard resolvedFilePath.hasPrefix(basePrefix) else { continue }
+                let relPath = String(resolvedFilePath.dropFirst(basePrefix.count))
                 results.append((relPath, fileURL))
             }
         }
         return results.sorted { $0.0 < $1.0 }
+    }
+
+    private func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     private func manifestFileURL(rootURL: URL) -> URL {
@@ -506,6 +546,52 @@ final class GoogleDriveSyncEngine: ObservableObject {
             throw DriveAPIError.authFailed(body)
         }
         return token
+    }
+
+    /// Bulk-fetches all folders accessible to the app in 1-2 paginated calls (parentId -> [folderName: folderId])
+    private func fetchAllDriveFoldersByParent(token: String) async throws -> [String: [String: String]] {
+        var lookup: [String: [String: String]] = [:]
+        var pageToken: String? = nil
+
+        repeat {
+            var comps = URLComponents(string: "https://www.googleapis.com/drive/v3/files")!
+            var items = [
+                URLQueryItem(name: "q", value: "mimeType = 'application/vnd.google-apps.folder' and trashed = false"),
+                URLQueryItem(name: "fields", value: "nextPageToken,files(id,name,parents)"),
+                URLQueryItem(name: "pageSize", value: "1000")
+            ]
+            if let pt = pageToken {
+                items.append(URLQueryItem(name: "pageToken", value: pt))
+            }
+            comps.queryItems = items
+
+            var req = URLRequest(url: comps.url!)
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 429 || code == 403 {
+                throw DriveAPIError.rateLimited
+            }
+            guard code == 200,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let files = json["files"] as? [[String: Any]] else {
+                break
+            }
+
+            for file in files {
+                guard let id = file["id"] as? String,
+                      let name = file["name"] as? String,
+                      let parents = file["parents"] as? [String] else { continue }
+                for parentId in parents {
+                    lookup[parentId, default: [:]][name] = id
+                }
+            }
+
+            pageToken = json["nextPageToken"] as? String
+        } while pageToken != nil
+
+        return lookup
     }
 
     private func resolveFolderHierarchy(
@@ -618,7 +704,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
                     fileName: fileName,
                     parentId: parentId,
                     existingFileId: existingFileId,
-                    data: data,
+                    data: fileData,
                     mimeType: mimeType,
                     token: token
                 )
