@@ -14,7 +14,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
 
     private var syncTask: Task<Void, Never>?
     private let backupRootFolderName = "QFXSuite_Backup"
-    private let maxConcurrentUploads = 4
+    private let maxConcurrentTransfers = 4
 
     // Keychain Keys
     private let kcService = "com.qfxsuite.gdrive"
@@ -25,6 +25,9 @@ final class GoogleDriveSyncEngine: ObservableObject {
     struct ManifestRecord: Codable, Sendable {
         var sha256: String
         var fileId: String?
+        var mtime: TimeInterval?
+        var size: Int64?
+        var remoteModifiedTime: String?
     }
 
     private struct LocalScanItem: Sendable {
@@ -33,14 +36,37 @@ final class GoogleDriveSyncEngine: ObservableObject {
         let fileName: String
         let fileURL: URL
         let sha256: String
+        let mtime: TimeInterval
+        let size: Int64
         let existingFileId: String?
+    }
+
+    private struct RemoteDownloadItem: Sendable {
+        let relativePath: String
+        let fileName: String
+        let fileId: String
+        let remoteModifiedTime: String
+        let md5Checksum: String
+        let size: Int64
     }
 
     private struct UploadOutcome: Sendable {
         let relativePath: String
         let sha256: String
+        let mtime: TimeInterval
+        let size: Int64
         let fileId: String?
         let isNew: Bool
+        let errorMessage: String?
+    }
+
+    private struct DownloadOutcome: Sendable {
+        let relativePath: String
+        let sha256: String
+        let mtime: TimeInterval
+        let size: Int64
+        let fileId: String
+        let remoteModifiedTime: String
         let errorMessage: String?
     }
 
@@ -56,7 +82,6 @@ final class GoogleDriveSyncEngine: ObservableObject {
         let fm = FileManager.default
         let expectedSubfolders = ["shows", "state", "summary", "seat layout"]
 
-        // 1. Check for any security-scoped bookmark saved in UserDefaults (e.g. external Pythonista QFXSuite folder)
         for (_, value) in UserDefaults.standard.dictionaryRepresentation() {
             if let bookmarkData = value as? Data, bookmarkData.count > 64 {
                 var isStale = false
@@ -88,14 +113,12 @@ final class GoogleDriveSyncEngine: ObservableObject {
             }
         }
 
-        // 2. Check app sandbox Documents/QFXSuite
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!.resolvingSymlinksInPath()
         let subSuite = docs.appendingPathComponent("QFXSuite", isDirectory: true)
         if expectedSubfolders.contains(where: { fm.fileExists(atPath: subSuite.appendingPathComponent($0).path) }) {
             return (subSuite, false)
         }
 
-        // 3. Check app sandbox Documents directly
         if expectedSubfolders.contains(where: { fm.fileExists(atPath: docs.appendingPathComponent($0).path) }) {
             return (docs, false)
         }
@@ -130,7 +153,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
         }
         let url = manifestFileURL(rootURL: resolved.url)
         try? FileManager.default.removeItem(at: url)
-        appendLog("🗑 Local sync manifest reset. Next sync will verify/upload all files.")
+        appendLog("🗑 Local sync manifest reset. Next sync will verify/sync all files.")
     }
 
     func cancelSync() {
@@ -141,6 +164,10 @@ final class GoogleDriveSyncEngine: ObservableObject {
         appendLog("🛑 Google Drive sync cancelled by user.")
     }
 
+    /// Two-way incremental sync:
+    /// 1) Fast mtime+size skip for unchanged local files (no redundant SHA-256 disk reads across 2,500+ JSONs)
+    /// 2) Uploads new/modified local files to Drive
+    /// 3) Pulls new/updated remote files from Drive (e.g. from your Galaxy Note 8 cron scraper) & refreshes local cache
     func startIncrementalSync() {
         guard !isSyncing else { return }
         guard hasCredentials else {
@@ -166,7 +193,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
         }
     }
 
-    // MARK: - Core Parallel Sync Pipeline
+    // MARK: - Core Two-Way Incremental Pipeline
     private func performIncrementalSync() async {
         defer {
             isSyncing = false
@@ -182,20 +209,15 @@ final class GoogleDriveSyncEngine: ObservableObject {
         }
 
         do {
-            guard FileManager.default.fileExists(atPath: rootURL.path) else {
-                statusText = "No QFXSuite folder found"
-                appendLog("⚠️ Folder not found at: \(rootURL.path)")
-                return
-            }
+            try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
 
             appendLog("📁 Source folder: \(rootURL.lastPathComponent)")
             appendLog("🔐 Refreshing Google OAuth2 access token...")
             let accessToken = try await fetchAccessToken()
 
-            appendLog("📂 Scanning local files & computing SHA-256 hashes...")
+            appendLog("⚡ Fast-scanning local files via mtime/size manifest...")
             var manifest = loadManifest(rootURL: rootURL)
 
-            // Purge any stale "private..." manifest keys left over from pre-symlink builds
             let cleanedManifest = manifest.filter { !$0.key.hasPrefix("private") }
             if cleanedManifest.count != manifest.count {
                 manifest = cleanedManifest
@@ -205,62 +227,69 @@ final class GoogleDriveSyncEngine: ObservableObject {
 
             let localFiles = enumerateLocalFiles(rootURL: rootURL)
 
-            if localFiles.isEmpty {
-                statusText = "No data files found to sync"
-                appendLog("⚠️ No .json or .csv files found in shows, state, summary, or seat layout inside \(rootURL.lastPathComponent).")
-                return
-            }
+            // Fast-path diff: skip SHA-256 hashing when mtime & byte size match manifest
+            let scanResult = await Task.detached(priority: .userInitiated) {
+                var toUpload: [LocalScanItem] = []
+                var unchanged = 0
+                var updatedManifestEntries: [String: ManifestRecord] = [:]
 
-            // Compute SHA-256 hashes off the main actor
-            let hashedFiles = await Task.detached(priority: .userInitiated) {
-                localFiles.compactMap { (relPath, fileURL) -> (String, URL, String)? in
-                    guard let data = try? Data(contentsOf: fileURL) else { return nil }
+                for (relPath, fileURL, mtime, size) in localFiles {
+                    if let existing = manifest[relPath] {
+                        if let cachedMtime = existing.mtime,
+                           let cachedSize = existing.size,
+                           abs(cachedMtime - mtime) < 0.001,
+                           cachedSize == size {
+                            unchanged += 1
+                            continue
+                        }
+                    }
+
+                    guard let data = try? Data(contentsOf: fileURL) else { continue }
                     let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                    return (relPath, fileURL, hash)
+
+                    if let existing = manifest[relPath], existing.sha256 == hash {
+                        var patched = existing
+                        patched.mtime = mtime
+                        patched.size = size
+                        updatedManifestEntries[relPath] = patched
+                        unchanged += 1
+                        continue
+                    }
+
+                    let comps = relPath.split(separator: "/").map(String.init)
+                    let fileName = comps.last ?? fileURL.lastPathComponent
+                    let parentRelFolder = comps.dropLast().joined(separator: "/")
+
+                    toUpload.append(LocalScanItem(
+                        relativePath: relPath,
+                        parentRelFolder: parentRelFolder,
+                        fileName: fileName,
+                        fileURL: fileURL,
+                        sha256: hash,
+                        mtime: mtime,
+                        size: size,
+                        existingFileId: manifest[relPath]?.fileId
+                    ))
                 }
+                return (toUpload, unchanged, updatedManifestEntries)
             }.value
 
-            var changedItems: [LocalScanItem] = []
-            var skippedCount = 0
-
-            for (relPath, fileURL, hash) in hashedFiles {
-                if Task.isCancelled { return }
-                if let existing = manifest[relPath], existing.sha256 == hash {
-                    skippedCount += 1
-                    continue
-                }
-
-                let comps = relPath.split(separator: "/").map(String.init)
-                let fileName = comps.last ?? fileURL.lastPathComponent
-                let parentRelFolder = comps.dropLast().joined(separator: "/")
-
-                changedItems.append(LocalScanItem(
-                    relativePath: relPath,
-                    parentRelFolder: parentRelFolder,
-                    fileName: fileName,
-                    fileURL: fileURL,
-                    sha256: hash,
-                    existingFileId: manifest[relPath]?.fileId
-                ))
+            var changedItems = scanResult.0
+            let skippedCount = scanResult.1
+            for (k, v) in scanResult.2 {
+                manifest[k] = v
+            }
+            if !scanResult.2.isEmpty {
+                saveManifest(manifest, rootURL: rootURL)
             }
 
-            if changedItems.isEmpty {
-                let ts = Self.timestampString()
-                let msg = "Synced (\(ts)): +0 new, 0 updated, \(skippedCount) skipped"
-                statusText = msg
-                lastSyncSummary = msg
-                UserDefaults.standard.set(msg, forKey: "qfx_gdrive_last_summary")
-                appendLog("✅ All \(skippedCount) files are already up to date on Google Drive.")
-                return
-            }
-
-            // Step 1: Bulk-index existing Drive folders in 1-2 queries, then create only missing folders
+            // Step 1: Bulk-index Drive folder tree in 1-2 API calls
             statusText = "Indexing Drive folders..."
-            appendLog("📁 Indexing Google Drive folders for \(changedItems.count) changed files...")
+            appendLog("📁 Indexing Google Drive folder hierarchy...")
             let backupRootId = try await findOrCreateFolder(name: backupRootFolderName, parentId: "root", token: accessToken)
             var folderCache: [String: String] = ["": backupRootId]
+            var idToPath: [String: String] = [backupRootId: ""]
 
-            // Fetch all folders on Drive in bulk so existing folders need zero per-folder queries
             let driveFolderLookup = try await fetchAllDriveFoldersByParent(token: accessToken)
             var queue: [(path: String, id: String)] = [("", backupRootId)]
             while !queue.isEmpty {
@@ -269,108 +298,182 @@ final class GoogleDriveSyncEngine: ObservableObject {
                     for (childName, childId) in children {
                         let childPath = current.path.isEmpty ? childName : "\(current.path)/\(childName)"
                         folderCache[childPath] = childId
+                        idToPath[childId] = childPath
                         queue.append((childPath, childId))
                     }
                 }
             }
-            appendLog("📂 Indexed \(folderCache.count) existing Drive folders.")
+            appendLog("📂 Indexed \(folderCache.count) Drive folders (\(skippedCount) local files unchanged).")
 
-            let uniqueFolderPaths = Set(changedItems.map(\.parentRelFolder)).sorted { a, b in
-                a.split(separator: "/").count < b.split(separator: "/").count
-            }
-
-            let missingFolders = uniqueFolderPaths.filter { !$0.isEmpty && folderCache[$0] == nil }
-            if !missingFolders.isEmpty {
-                appendLog("🆕 Creating \(missingFolders.count) new folder paths on Drive...")
-            }
-
-            for (idx, folderPath) in uniqueFolderPaths.enumerated() where !folderPath.isEmpty {
-                if Task.isCancelled { return }
-                if folderCache[folderPath] == nil {
-                    statusText = "Creating folder (\(idx + 1)/\(uniqueFolderPaths.count))..."
-                }
-                _ = try await resolveFolderHierarchy(
-                    relFolderPath: folderPath,
-                    rootId: backupRootId,
-                    cache: &folderCache,
-                    token: accessToken
-                )
-            }
-
-            // Step 2: Upload changed files with bounded 4x concurrency
-            let totalToUpload = changedItems.count
-            let startTime = Date()
-            var completedCount = 0
+            // Step 2: Upload new/changed local files to Drive
             var newCount = 0
             var updatedCount = 0
             var failedCount = 0
 
-            appendLog("🚀 Uploading \(totalToUpload) files (\(maxConcurrentUploads)x parallel)...")
+            if !changedItems.isEmpty {
+                let uniqueFolderPaths = Set(changedItems.map(\.parentRelFolder)).sorted { a, b in
+                    a.split(separator: "/").count < b.split(separator: "/").count
+                }
+                let missingFolders = uniqueFolderPaths.filter { !$0.isEmpty && folderCache[$0] == nil }
+                if !missingFolders.isEmpty {
+                    appendLog("🆕 Creating \(missingFolders.count) new folder paths on Drive...")
+                }
 
-            await withTaskGroup(of: UploadOutcome.self) { group in
-                var nextIdx = 0
+                for (idx, folderPath) in uniqueFolderPaths.enumerated() where !folderPath.isEmpty {
+                    if Task.isCancelled { return }
+                    if folderCache[folderPath] == nil {
+                        statusText = "Creating folder (\(idx + 1)/\(uniqueFolderPaths.count))..."
+                    }
+                    let createdId = try await resolveFolderHierarchy(
+                        relFolderPath: folderPath,
+                        rootId: backupRootId,
+                        cache: &folderCache,
+                        token: accessToken
+                    )
+                    idToPath[createdId] = folderPath
+                }
 
-                func enqueueNext() {
-                    guard nextIdx < totalToUpload, !Task.isCancelled else { return }
-                    let item = changedItems[nextIdx]
-                    nextIdx += 1
-                    let parentId = folderCache[item.parentRelFolder] ?? backupRootId
+                let totalToUpload = changedItems.count
+                let startTime = Date()
+                var completedCount = 0
 
-                    group.addTask { [weak self] in
-                        guard let self else {
-                            return UploadOutcome(relativePath: item.relativePath, sha256: item.sha256, fileId: nil, isNew: false, errorMessage: "Deallocated")
+                appendLog("⬆️ Uploading \(totalToUpload) local changes (\(maxConcurrentTransfers)x parallel)...")
+
+                await withTaskGroup(of: UploadOutcome.self) { group in
+                    var nextIdx = 0
+
+                    func enqueueNext() {
+                        guard nextIdx < totalToUpload, !Task.isCancelled else { return }
+                        let item = changedItems[nextIdx]
+                        nextIdx += 1
+                        let parentId = folderCache[item.parentRelFolder] ?? backupRootId
+
+                        group.addTask { [weak self] in
+                            guard let self else {
+                                return UploadOutcome(relativePath: item.relativePath, sha256: item.sha256, mtime: item.mtime, size: item.size, fileId: nil, isNew: false, errorMessage: "Deallocated")
+                            }
+                            return await self.processSingleUpload(item: item, parentId: parentId, token: accessToken)
                         }
-                        return await self.processSingleFile(item: item, parentId: parentId, token: accessToken)
-                    }
-                }
-
-                for _ in 0..<min(maxConcurrentUploads, totalToUpload) {
-                    enqueueNext()
-                }
-
-                for await outcome in group {
-                    if Task.isCancelled { break }
-                    completedCount += 1
-
-                    let elapsed = Date().timeIntervalSince(startTime)
-                    if completedCount >= 2 && elapsed > 0.5 {
-                        let rate = Double(completedCount) / elapsed
-                        let remaining = max(0, totalToUpload - completedCount)
-                        let etaSecs = Int((Double(remaining) / rate).rounded())
-                        etaText = etaSecs >= 60 ? "ETA ~\(etaSecs / 60)m \(etaSecs % 60)s" : "ETA ~\(etaSecs)s"
                     }
 
-                    if let err = outcome.errorMessage {
-                        failedCount += 1
-                        appendLog("❌ Failed (\(itemShortName(outcome.relativePath))): \(err)")
-                    } else {
-                        manifest[outcome.relativePath] = ManifestRecord(sha256: outcome.sha256, fileId: outcome.fileId)
-                        if outcome.isNew {
-                            newCount += 1
-                            appendLog("⬆️ Uploaded: \(outcome.relativePath)")
+                    for _ in 0..<min(maxConcurrentTransfers, totalToUpload) {
+                        enqueueNext()
+                    }
+
+                    for await outcome in group {
+                        if Task.isCancelled { break }
+                        completedCount += 1
+
+                        let elapsed = Date().timeIntervalSince(startTime)
+                        if completedCount >= 2 && elapsed > 0.5 {
+                            let rate = Double(completedCount) / elapsed
+                            let remaining = max(0, totalToUpload - completedCount)
+                            let etaSecs = Int((Double(remaining) / rate).rounded())
+                            etaText = etaSecs >= 60 ? "ETA ~\(etaSecs / 60)m \(etaSecs % 60)s" : "ETA ~\(etaSecs)s"
+                        }
+
+                        if let err = outcome.errorMessage {
+                            failedCount += 1
+                            appendLog("❌ Upload failed (\(itemShortName(outcome.relativePath))): \(err)")
                         } else {
-                            updatedCount += 1
-                            appendLog("🔄 Updated: \(outcome.relativePath)")
+                            var rec = manifest[outcome.relativePath] ?? ManifestRecord(sha256: outcome.sha256)
+                            rec.sha256 = outcome.sha256
+                            rec.fileId = outcome.fileId
+                            rec.mtime = outcome.mtime
+                            rec.size = outcome.size
+                            manifest[outcome.relativePath] = rec
+
+                            if outcome.isNew {
+                                newCount += 1
+                                appendLog("⬆️ Uploaded: \(outcome.relativePath)")
+                            } else {
+                                updatedCount += 1
+                                appendLog("🔄 Updated: \(outcome.relativePath)")
+                            }
                         }
+
+                        statusText = "Uploading (\(completedCount)/\(totalToUpload)): \(itemShortName(outcome.relativePath))"
+                        if completedCount % 25 == 0 {
+                            saveManifest(manifest, rootURL: rootURL)
+                        }
+                        enqueueNext()
                     }
-
-                    statusText = "Syncing (\(completedCount)/\(totalToUpload)): \(itemShortName(outcome.relativePath))"
-
-                    if completedCount % 25 == 0 {
-                        saveManifest(manifest, rootURL: rootURL)
-                    }
-
-                    enqueueNext()
                 }
+                saveManifest(manifest, rootURL: rootURL)
             }
-
-            saveManifest(manifest, rootURL: rootURL)
 
             if Task.isCancelled { return }
 
+            // Step 3: Pull new or updated files from Google Drive (e.g., Note 8 scheduled scrapes)
+            statusText = "Checking Drive for remote updates..."
+            appendLog("⬇️ Checking Drive for remote files not yet on this iPhone...")
+            let remoteDownloads = try await findRemoteFilesToPull(
+                idToPath: idToPath,
+                rootURL: rootURL,
+                manifest: manifest,
+                token: accessToken
+            )
+
+            var pulledCount = 0
+            if !remoteDownloads.isEmpty {
+                let totalPull = remoteDownloads.count
+                var pulledDone = 0
+                appendLog("📥 Downloading \(totalPull) new/updated file(s) from Drive...")
+
+                await withTaskGroup(of: DownloadOutcome.self) { group in
+                    var nextIdx = 0
+
+                    func enqueuePull() {
+                        guard nextIdx < totalPull, !Task.isCancelled else { return }
+                        let item = remoteDownloads[nextIdx]
+                        nextIdx += 1
+                        group.addTask { [weak self] in
+                            guard let self else {
+                                return DownloadOutcome(relativePath: item.relativePath, sha256: "", mtime: 0, size: 0, fileId: item.fileId, remoteModifiedTime: item.remoteModifiedTime, errorMessage: "Deallocated")
+                            }
+                            return await self.processSingleDownload(item: item, rootURL: rootURL, token: accessToken)
+                        }
+                    }
+
+                    for _ in 0..<min(maxConcurrentTransfers, totalPull) {
+                        enqueuePull()
+                    }
+
+                    for await outcome in group {
+                        if Task.isCancelled { break }
+                        pulledDone += 1
+                        if let err = outcome.errorMessage {
+                            failedCount += 1
+                            appendLog("❌ Download failed (\(itemShortName(outcome.relativePath))): \(err)")
+                        } else {
+                            pulledCount += 1
+                            manifest[outcome.relativePath] = ManifestRecord(
+                                sha256: outcome.sha256,
+                                fileId: outcome.fileId,
+                                mtime: outcome.mtime,
+                                size: outcome.size,
+                                remoteModifiedTime: outcome.remoteModifiedTime
+                            )
+                            appendLog("⬇️ Pulled: \(outcome.relativePath)")
+                        }
+                        statusText = "Downloading (\(pulledDone)/\(totalPull)): \(itemShortName(outcome.relativePath))"
+                        if pulledDone % 25 == 0 {
+                            saveManifest(manifest, rootURL: rootURL)
+                        }
+                        enqueuePull()
+                    }
+                }
+                saveManifest(manifest, rootURL: rootURL)
+            }
+
+            if newCount > 0 || updatedCount > 0 || pulledCount > 0 {
+                QFXStorage.shared.invalidateLocalIndex()
+                await QFXStorage.shared.refreshCache(force: true)
+            }
+
             let ts = Self.timestampString()
             let failSuffix = failedCount > 0 ? ", \(failedCount) failed" : ""
-            let summary = "Synced (\(ts)): +\(newCount) new, \(updatedCount) updated, \(skippedCount) skipped\(failSuffix)"
+            let summary = "Synced (\(ts)): +\(newCount) up, \(updatedCount) upd, +\(pulledCount) down, \(skippedCount) skip\(failSuffix)"
             statusText = summary
             lastSyncSummary = summary
             UserDefaults.standard.set(summary, forKey: "qfx_gdrive_last_summary")
@@ -385,13 +488,141 @@ final class GoogleDriveSyncEngine: ObservableObject {
         relPath.split(separator: "/").last.map(String.init) ?? relPath
     }
 
+    // MARK: - Remote Pull Discovery
+    private func findRemoteFilesToPull(
+        idToPath: [String: String],
+        rootURL: URL,
+        manifest: [String: ManifestRecord],
+        token: String
+    ) async throws -> [RemoteDownloadItem] {
+        let allowedRoots = ["shows", "state", "summary", "seat layout"]
+        var toPull: [RemoteDownloadItem] = []
+        var pageToken: String? = nil
+        let fm = FileManager.default
+
+        repeat {
+            var comps = URLComponents(string: "https://www.googleapis.com/drive/v3/files")!
+            var items = [
+                URLQueryItem(name: "q", value: "mimeType != 'application/vnd.google-apps.folder' and trashed = false"),
+                URLQueryItem(name: "fields", value: "nextPageToken,files(id,name,parents,modifiedTime,md5Checksum,size)"),
+                URLQueryItem(name: "pageSize", value: "1000")
+            ]
+            if let pt = pageToken {
+                items.append(URLQueryItem(name: "pageToken", value: pt))
+            }
+            comps.queryItems = items
+
+            var req = URLRequest(url: comps.url!)
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 429 || code == 403 {
+                throw DriveAPIError.rateLimited
+            }
+            guard code == 200,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let files = json["files"] as? [[String: Any]] else {
+                break
+            }
+
+            for file in files {
+                guard let id = file["id"] as? String,
+                      let name = file["name"] as? String,
+                      let parents = file["parents"] as? [String],
+                      let parentId = parents.first,
+                      let folderRelPath = idToPath[parentId] else { continue }
+
+                let ext = (name as NSString).pathExtension.lowercased()
+                guard ext == "json" || ext == "csv" else { continue }
+
+                let relPath = folderRelPath.isEmpty ? name : "\(folderRelPath)/\(name)"
+                guard allowedRoots.contains(where: { relPath.hasPrefix($0 + "/") }) else { continue }
+
+                let remoteMod = (file["modifiedTime"] as? String) ?? ""
+                let remoteMD5 = (file["md5Checksum"] as? String) ?? ""
+                let remoteSize = Int64((file["size"] as? String) ?? "0") ?? 0
+                let localURL = rootURL.appendingPathComponent(relPath)
+                let localExists = fm.fileExists(atPath: localURL.path)
+
+                if let existing = manifest[relPath], localExists {
+                    if !remoteMod.isEmpty, existing.remoteModifiedTime == remoteMod {
+                        continue
+                    }
+                    if let localSize = existing.size, localSize == remoteSize, existing.fileId == id, existing.remoteModifiedTime == nil {
+                        continue
+                    }
+                }
+
+                toPull.append(RemoteDownloadItem(
+                    relativePath: relPath,
+                    fileName: name,
+                    fileId: id,
+                    remoteModifiedTime: remoteMod,
+                    md5Checksum: remoteMD5,
+                    size: remoteSize
+                ))
+            }
+
+            pageToken = json["nextPageToken"] as? String
+        } while pageToken != nil
+
+        return toPull.sorted { $0.relativePath < $1.relativePath }
+    }
+
+    // MARK: - Single File Download Worker
+    nonisolated private func processSingleDownload(item: RemoteDownloadItem, rootURL: URL, token: String) async -> DownloadOutcome {
+        do {
+            let url = URL(string: "https://www.googleapis.com/drive/v3/files/\(item.fileId)?alt=media")!
+            var req = URLRequest(url: url)
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 429 || code == 403 {
+                throw DriveAPIError.rateLimited
+            }
+            guard (200...299).contains(code), !data.isEmpty else {
+                throw DriveAPIError.httpError(code, "Download empty or failed")
+            }
+
+            let destURL = rootURL.appendingPathComponent(item.relativePath)
+            try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: destURL, options: .atomic)
+
+            let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let vals = try? destURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let mtime = vals?.contentModificationDate?.timeIntervalSince1970 ?? Date().timeIntervalSince1970
+            let size = Int64(vals?.fileSize ?? data.count)
+
+            return DownloadOutcome(
+                relativePath: item.relativePath,
+                sha256: hash,
+                mtime: mtime,
+                size: size,
+                fileId: item.fileId,
+                remoteModifiedTime: item.remoteModifiedTime,
+                errorMessage: nil
+            )
+        } catch {
+            return DownloadOutcome(
+                relativePath: item.relativePath,
+                sha256: "",
+                mtime: 0,
+                size: 0,
+                fileId: item.fileId,
+                remoteModifiedTime: item.remoteModifiedTime,
+                errorMessage: error.localizedDescription
+            )
+        }
+    }
+
     // MARK: - Single File Upload / Patch Worker
-    nonisolated private func processSingleFile(item: LocalScanItem, parentId: String, token: String) async -> UploadOutcome {
+    nonisolated private func processSingleUpload(item: LocalScanItem, parentId: String, token: String) async -> UploadOutcome {
         do {
             let fileData = try Data(contentsOf: item.fileURL)
             let mimeType = item.fileName.lowercased().hasSuffix(".csv") ? "text/csv" : "application/json"
 
-            // Fast path: PATCH directly if manifest already has Drive fileId
             if let knownId = item.existingFileId, !knownId.isEmpty {
                 do {
                     let patchedId = try await uploadWithRetry(
@@ -402,7 +633,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
                         mimeType: mimeType,
                         token: token
                     )
-                    return UploadOutcome(relativePath: item.relativePath, sha256: item.sha256, fileId: patchedId, isNew: false, errorMessage: nil)
+                    return UploadOutcome(relativePath: item.relativePath, sha256: item.sha256, mtime: item.mtime, size: item.size, fileId: patchedId, isNew: false, errorMessage: nil)
                 } catch DriveAPIError.notFound {
                     // File was deleted on Drive; fall through to lookup/create
                 }
@@ -420,6 +651,8 @@ final class GoogleDriveSyncEngine: ObservableObject {
             return UploadOutcome(
                 relativePath: item.relativePath,
                 sha256: item.sha256,
+                mtime: item.mtime,
+                size: item.size,
                 fileId: savedId,
                 isNew: remoteId == nil,
                 errorMessage: nil
@@ -428,6 +661,8 @@ final class GoogleDriveSyncEngine: ObservableObject {
             return UploadOutcome(
                 relativePath: item.relativePath,
                 sha256: item.sha256,
+                mtime: item.mtime,
+                size: item.size,
                 fileId: item.existingFileId,
                 isNew: false,
                 errorMessage: error.localizedDescription
@@ -435,10 +670,10 @@ final class GoogleDriveSyncEngine: ObservableObject {
         }
     }
 
-    // MARK: - Local File Enumeration & Manifest (Symlink-Safe)
-    private func enumerateLocalFiles(rootURL: URL) -> [(String, URL)] {
+    // MARK: - Local File Enumeration & Manifest (Symlink-Safe + mtime/size)
+    private func enumerateLocalFiles(rootURL: URL) -> [(String, URL, TimeInterval, Int64)] {
         let allowedRoots = ["shows", "state", "summary", "seat layout"]
-        var results: [(String, URL)] = []
+        var results: [(String, URL, TimeInterval, Int64)] = []
         let fm = FileManager.default
         let resolvedRoot = rootURL.resolvingSymlinksInPath()
         let basePrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
@@ -446,12 +681,16 @@ final class GoogleDriveSyncEngine: ObservableObject {
         for folder in allowedRoots {
             let dirURL = resolvedRoot.appendingPathComponent(folder)
             guard fm.fileExists(atPath: dirURL.path),
-                  let enumerator = fm.enumerator(at: dirURL, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
+                  let enumerator = fm.enumerator(
+                    at: dirURL,
+                    includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
+                    options: [.skipsHiddenFiles]
+                  ) else {
                 continue
             }
 
             for case let fileURL as URL in enumerator {
-                guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey]),
+                guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]),
                       vals.isRegularFile == true else { continue }
                 let ext = fileURL.pathExtension.lowercased()
                 guard ext == "json" || ext == "csv" else { continue }
@@ -459,14 +698,12 @@ final class GoogleDriveSyncEngine: ObservableObject {
                 let resolvedFilePath = fileURL.resolvingSymlinksInPath().path
                 guard resolvedFilePath.hasPrefix(basePrefix) else { continue }
                 let relPath = String(resolvedFilePath.dropFirst(basePrefix.count))
-                results.append((relPath, fileURL))
+                let mtime = vals.contentModificationDate?.timeIntervalSince1970 ?? 0
+                let size = Int64(vals.fileSize ?? 0)
+                results.append((relPath, fileURL, mtime, size))
             }
         }
         return results.sorted { $0.0 < $1.0 }
-    }
-
-    private func sha256Hex(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     private func manifestFileURL(rootURL: URL) -> URL {
@@ -481,12 +718,11 @@ final class GoogleDriveSyncEngine: ObservableObject {
             return decoded
         }
 
-        // Auto-migrate legacy [String: String] manifest format
         if let legacy = try? JSONDecoder().decode([String: String].self, from: data) {
             var migrated: [String: ManifestRecord] = [:]
             migrated.reserveCapacity(legacy.count)
             for (k, v) in legacy {
-                migrated[k] = ManifestRecord(sha256: v, fileId: nil)
+                migrated[k] = ManifestRecord(sha256: v, fileId: nil, mtime: nil, size: nil, remoteModifiedTime: nil)
             }
             return migrated
         }
@@ -548,7 +784,6 @@ final class GoogleDriveSyncEngine: ObservableObject {
         return token
     }
 
-    /// Bulk-fetches all folders accessible to the app in 1-2 paginated calls (parentId -> [folderName: folderId])
     private func fetchAllDriveFoldersByParent(token: String) async throws -> [String: [String: String]] {
         var lookup: [String: [String: String]] = [:]
         var pageToken: String? = nil
