@@ -22,6 +22,30 @@ enum AnalyticsSlotFilter: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    var shortLabel: String {
+        switch self {
+        case .all: return "All"
+        case .morning: return "Morning"
+        case .afternoon: return "Matinee"
+        case .evening: return "Evening"
+        case .night: return "Night"
+        }
+    }
+
+    var timeSubLabel: String {
+        switch self {
+        case .all: return "All"
+        case .morning: return "<12 PM"
+        case .afternoon: return "12–4 PM"
+        case .evening: return "4–8 PM"
+        case .night: return "8 PM+"
+        }
+    }
+
+    static var activeSlots: [AnalyticsSlotFilter] {
+        [.morning, .afternoon, .evening, .night]
+    }
+
     static func classify(timeStr: String) -> AnalyticsSlotFilter {
         let mins = QFXHelpers.parseTimeMinutes(timeStr)
         if mins < 12 * 60 { return .morning }
@@ -179,6 +203,46 @@ struct AnalyticsDaySummary: Identifiable {
     }
 }
 
+// MARK: - Phase 2: Day 1–14 Trajectory Point
+struct MovieTrajectoryPoint: Identifiable {
+    var id: String { "\(movie)_D\(dayNumber)" }
+    let movie: String
+    let dayNumber: Int
+    let date: String
+    let dailyGross: Double
+    let cumulativeGross: Double
+    let dailySold: Int
+    let cumulativeSold: Int
+    let occupancy: Double
+    let shows: Int
+}
+
+// MARK: - Phase 3: Showtime Slot x Format/Cinema Heatmap Cell
+struct SlotHeatmapCell: Identifiable {
+    var id: String { "\(rowKey)_\(slot.rawValue)" }
+    let rowKey: String
+    let slot: AnalyticsSlotFilter
+    let shows: Int
+    let sold: Int
+    let cap: Int
+    let gross: Double
+    let bo: Int
+    let onl: Int
+
+    var occupancy: Double {
+        cap > 0 ? (Double(sold) / Double(cap)) * 100.0 : 0.0
+    }
+
+    var grossPerShow: Double {
+        shows > 0 ? gross / Double(shows) : 0.0
+    }
+
+    var onlPct: Int {
+        let tot = bo + onl
+        return tot > 0 ? Int((Double(onl) / Double(tot) * 100.0).rounded()) : 0
+    }
+}
+
 enum AnalyticsAggregator {
     static func movieDayIndexMap(allShows: [ShowRecord]) -> [String: [String: Int]] {
         let byMovie = Dictionary(grouping: allShows) { $0.movie.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -192,6 +256,101 @@ enum AnalyticsAggregator {
             map[movie] = dMap
         }
         return map
+    }
+
+    /// Phase 2: Builds Day 1..maxDays cumulative & daily trajectory curves for selected movies
+    static func buildMovieTrajectories(
+        allShows: [ShowRecord],
+        movies: [String],
+        maxDays: Int = 14
+    ) -> [MovieTrajectoryPoint] {
+        let targetSet = Set(movies)
+        let byMovie = Dictionary(grouping: allShows.filter {
+            targetSet.contains($0.movie.trimmingCharacters(in: .whitespacesAndNewlines))
+        }) { $0.movie.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+        var points: [MovieTrajectoryPoint] = []
+        for movie in movies {
+            guard let mShows = byMovie[movie], !mShows.isEmpty else { continue }
+            let byDate = Dictionary(grouping: mShows, by: \.date)
+            let sortedDates = byDate.keys.sorted().prefix(maxDays)
+
+            var runningGross = 0.0
+            var runningSold = 0
+            for (idx, dateStr) in sortedDates.enumerated() {
+                let list = byDate[dateStr] ?? []
+                let dGross = list.reduce(0.0) { $0 + $1.gross_npr }
+                let dSold = list.reduce(0) { $0 + $1.sold }
+                let dCap = list.reduce(0) { $0 + $1.capacity }
+                runningGross += dGross
+                runningSold += dSold
+                let occ = dCap > 0 ? (Double(dSold) / Double(dCap)) * 100.0 : 0.0
+
+                points.append(MovieTrajectoryPoint(
+                    movie: movie,
+                    dayNumber: idx + 1,
+                    date: dateStr,
+                    dailyGross: dGross,
+                    cumulativeGross: runningGross,
+                    dailySold: dSold,
+                    cumulativeSold: runningSold,
+                    occupancy: occ,
+                    shows: list.count
+                ))
+            }
+        }
+        return points
+    }
+
+    /// Phase 3: Normalizes raw QFX format strings into clean badges (2D, 3D, ATMOS, PLF, etc.)
+    static func normalizedFormatLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if trimmed.isEmpty { return "2D / STD" }
+        return trimmed
+    }
+
+    /// Phase 3: Builds a 2D Slot x Row matrix (rows = Formats or Top Cinemas)
+    static func buildSlotHeatmapMatrix(
+        shows: [ShowRecord],
+        groupByCinema: Bool
+    ) -> (rowKeys: [String], cells: [String: [AnalyticsSlotFilter: SlotHeatmapCell]]) {
+        let groupedByRow: [String: [ShowRecord]]
+        if groupByCinema {
+            groupedByRow = Dictionary(grouping: shows) {
+                let c = $0.cinema.trimmingCharacters(in: .whitespacesAndNewlines)
+                return c.isEmpty ? "Unknown" : c
+            }
+        } else {
+            groupedByRow = Dictionary(grouping: shows) { normalizedFormatLabel($0.format) }
+        }
+
+        let sortedRows = groupedByRow.keys.sorted { a, b in
+            let ga = (groupedByRow[a] ?? []).reduce(0.0) { $0 + $1.gross_npr }
+            let gb = (groupedByRow[b] ?? []).reduce(0.0) { $0 + $1.gross_npr }
+            return ga > gb
+        }
+
+        var matrix: [String: [AnalyticsSlotFilter: SlotHeatmapCell]] = [:]
+        for rowKey in sortedRows {
+            let rowShows = groupedByRow[rowKey] ?? []
+            let bySlot = Dictionary(grouping: rowShows) { AnalyticsSlotFilter.classify(timeStr: $0.show_time) }
+            var rowCells: [AnalyticsSlotFilter: SlotHeatmapCell] = [:]
+            for slot in AnalyticsSlotFilter.activeSlots {
+                let list = bySlot[slot] ?? []
+                rowCells[slot] = SlotHeatmapCell(
+                    rowKey: rowKey,
+                    slot: slot,
+                    shows: list.count,
+                    sold: list.reduce(0) { $0 + $1.sold },
+                    cap: list.reduce(0) { $0 + $1.capacity },
+                    gross: list.reduce(0.0) { $0 + $1.gross_npr },
+                    bo: list.reduce(0) { $0 + $1.boxoffice_sold },
+                    onl: list.reduce(0) { $0 + $1.online_sold }
+                )
+            }
+            matrix[rowKey] = rowCells
+        }
+        return (Array(sortedRows.prefix(12)), matrix)
     }
 
     static func aggregate(
