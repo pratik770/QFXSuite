@@ -1,4 +1,5 @@
 import SwiftUI
+import Charts
 
 struct AnalyticsMoviesTab: View {
     let shows: [ShowRecord]
@@ -8,13 +9,166 @@ struct AnalyticsMoviesTab: View {
     let onSelectShow: (ShowRecord) -> Void
 
     @State private var trajectoryMovie: String? = nil
+    @State private var selectedCompareMovies: [String] = []
+    @State private var didSeedCompare = false
+    @State private var trajectoryMetricMode: Int = 0 // 0=Cumulative Gross, 1=Daily Gross, 2=Occupancy %
+    @State private var trajectoryWindowDays: Int = 14 // 7 or 14
 
     var body: some View {
         let ranked = AnalyticsAggregator.aggregate(shows: shows, by: \.movie, sortBy: sortMetric)
         let maxMetricVal = max(0.001, ranked.first?.metricNumericValue(for: sortMetric) ?? 1.0)
+        let allMovieNames = AnalyticsAggregator.aggregate(shows: allShowsForTrajectory, by: \.movie, sortBy: .gross).map(\.key)
+        let activeCompare = selectedCompareMovies.filter { allMovieNames.contains($0) }
+        let trajectoryPoints = AnalyticsAggregator.buildMovieTrajectories(
+            allShows: allShowsForTrajectory,
+            movies: activeCompare,
+            maxDays: trajectoryWindowDays
+        )
 
         ScrollView {
             VStack(spacing: 10) {
+                // Phase 2: Opening Weekend & Day 1–14 Trajectory Curves Card (Swift Charts)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("📈 Day 1–\(trajectoryWindowDays) Lifecycle Trajectory")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundColor(.white)
+                            Text("Compare opening legs & word-of-mouth momentum across runs")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(Color(hex: "#9CA3AF"))
+                        }
+                        Spacer()
+                        Picker("Window", selection: $trajectoryWindowDays) {
+                            Text("7D").tag(7)
+                            Text("14D").tag(14)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 92)
+                    }
+
+                    // Metric mode selector
+                    Picker("Trajectory Metric", selection: $trajectoryMetricMode) {
+                        Text("Cumulative NPR").tag(0)
+                        Text("Daily NPR").tag(1)
+                        Text("Occ %").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+
+                    // Interactive Movie Comparison Chips (up to 5 movies)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(allMovieNames.prefix(15), id: \.self) { mTitle in
+                                let isSel = activeCompare.contains(mTitle)
+                                Button {
+                                    toggleCompareMovie(mTitle)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: isSel ? "checkmark.circle.fill" : "plus.circle")
+                                            .font(.system(size: 10.5))
+                                        Text(mTitle)
+                                            .font(.system(size: 11, weight: .bold))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundColor(isSel ? .white : Color(hex: "#D1D5DB"))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(isSel ? Color(hex: "#2563EB") : Color(hex: "#1F2937"))
+                                    .cornerRadius(14)
+                                }
+                            }
+                        }
+                    }
+
+                    if trajectoryPoints.isEmpty {
+                        Text("Select 1 to 5 movies above to plot their Day 1–\(trajectoryWindowDays) curve.")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
+                            .padding(.vertical, 16)
+                    } else {
+                        Chart(trajectoryPoints) { pt in
+                            let yVal: Double = {
+                                switch trajectoryMetricMode {
+                                case 1: return pt.dailyGross
+                                case 2: return pt.occupancy
+                                default: return pt.cumulativeGross
+                                }
+                            }()
+
+                            LineMark(
+                                x: .value("Run Day", pt.dayNumber),
+                                y: .value("Value", yVal)
+                            )
+                            .foregroundStyle(by: .value("Movie", pt.movie))
+                            .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                            .interpolationMethod(.catmullRom)
+
+                            PointMark(
+                                x: .value("Run Day", pt.dayNumber),
+                                y: .value("Value", yVal)
+                            )
+                            .foregroundStyle(by: .value("Movie", pt.movie))
+                            .symbolSize(26)
+                        }
+                        .chartXScale(domain: 1...max(2, trajectoryWindowDays))
+                        .chartXAxis {
+                            AxisMarks(values: .stride(by: trajectoryWindowDays == 7 ? 1 : 2)) { val in
+                                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
+                                    .foregroundStyle(Color(hex: "#1F2937"))
+                                AxisValueLabel {
+                                    if let d = val.as(Int.self) {
+                                        Text("D\(d)")
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundStyle(Color(hex: "#9CA3AF"))
+                                    }
+                                }
+                            }
+                        }
+                        .chartYAxis {
+                            AxisMarks(position: .leading) { val in
+                                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                                    .foregroundStyle(Color(hex: "#1F2937"))
+                                AxisValueLabel {
+                                    if let num = val.as(Double.self) {
+                                        Text(formatChartAxis(num, isPct: trajectoryMetricMode == 2))
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundStyle(Color(hex: "#9CA3AF"))
+                                    }
+                                }
+                            }
+                        }
+                        .chartLegend(position: .bottom, alignment: .leading, spacing: 8)
+                        .frame(height: 195)
+                        .padding(.top, 4)
+
+                        // Quick Day-1 vs Day-3 / Cumulative Milestone Strip
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(activeCompare, id: \.self) { mTitle in
+                                let mPts = trajectoryPoints.filter { $0.movie == mTitle }
+                                if let d1 = mPts.first, let last = mPts.last {
+                                    let d3Text: String = {
+                                        if let d3 = mPts.first(where: { $0.dayNumber == 3 }) {
+                                            return " • D3 Cum: NPR \(QFXHelpers.fmtNp(d3.cumulativeGross))"
+                                        }
+                                        return ""
+                                    }()
+                                    Text("• \(mTitle): D1 NPR \(QFXHelpers.fmtNp(d1.dailyGross))\(d3Text) • D\(last.dayNumber) Total: NPR \(QFXHelpers.fmtNp(last.cumulativeGross))")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(Color(hex: "#D1D5DB"))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.75)
+                                }
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(12)
+                .background(Color(hex: "#131926"))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(hex: "#1E3A8A"), lineWidth: 1))
+                .cornerRadius(12)
+
+                // Existing Top Movies Horizontal Bar Chart
                 VStack(alignment: .leading, spacing: 8) {
                     Text(sortMetric.chartHeading)
                         .font(.system(size: 14, weight: .bold))
@@ -97,6 +251,15 @@ struct AnalyticsMoviesTab: View {
             }
             .padding(.bottom, 16)
         }
+        .onAppear {
+            if !didSeedCompare {
+                didSeedCompare = true
+                let top3 = AnalyticsAggregator.aggregate(shows: allShowsForTrajectory, by: \.movie, sortBy: .gross)
+                    .prefix(3)
+                    .map(\.key)
+                selectedCompareMovies = Array(top3)
+            }
+        }
         .sheet(isPresented: Binding(
             get: { trajectoryMovie != nil },
             set: { if !$0 { trajectoryMovie = nil } }
@@ -115,6 +278,31 @@ struct AnalyticsMoviesTab: View {
                 .presentationDetents([.medium, .large])
             }
         }
+    }
+
+    private func toggleCompareMovie(_ title: String) {
+        if let idx = selectedCompareMovies.firstIndex(of: title) {
+            selectedCompareMovies.remove(at: idx)
+        } else {
+            if selectedCompareMovies.count >= 5 {
+                selectedCompareMovies.removeFirst()
+            }
+            selectedCompareMovies.append(title)
+        }
+    }
+
+    private func formatChartAxis(_ val: Double, isPct: Bool) -> String {
+        if isPct {
+            return "\(Int(val.rounded()))%"
+        }
+        if val >= 10_000_000 {
+            return String(format: "%.1fCr", val / 10_000_000.0)
+        } else if val >= 100_000 {
+            return String(format: "%.1fL", val / 100_000.0)
+        } else if val >= 1_000 {
+            return String(format: "%.0fk", val / 1_000.0)
+        }
+        return "\(Int(val.rounded()))"
     }
 }
 
