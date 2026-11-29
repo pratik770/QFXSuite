@@ -9,8 +9,27 @@ final class QFXStorage: ObservableObject {
     @Published private(set) var availableDates: Set<String> = []
     private var isCacheLoaded = false
 
+    // Persistent Local Index Cache (.qfx_shows_index.json)
+    // Maps state/CSV filenames to their file mtime + size + parsed records so startup & reload
+    // skip re-decoding unchanged historical files and avoid enumerating 2,500+ seat layout JSONs.
+    private struct IndexedSourceFile: Codable {
+        let mtime: TimeInterval
+        let size: Int64
+        let records: [ShowRecord]
+    }
+
+    private struct LocalShowIndex: Codable {
+        var version: Int = 1
+        var sources: [String: IndexedSourceFile] = [:]
+        var layoutIDsByDate: [String: [String]] = [:]
+    }
+
     var rootDir: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    private var indexFileURL: URL {
+        rootDir.appendingPathComponent(".qfx_shows_index.json")
     }
 
     func ensureBaseFoldersExist() {
@@ -63,6 +82,11 @@ final class QFXStorage: ObservableObject {
         try text.data(using: .utf8)?.write(to: url, options: .atomic)
     }
 
+    func invalidateLocalIndex() {
+        try? FileManager.default.removeItem(at: indexFileURL)
+        isCacheLoaded = false
+    }
+
     func indexSeatLayoutIDs(for dateStr: String) -> [String: URL] {
         var found: [String: URL] = [:]
         let dateDir = rootDir
@@ -99,25 +123,58 @@ final class QFXStorage: ObservableObject {
         return [:]
     }
 
+    /// Fast incremental cache refresh powered by `.qfx_shows_index.json`
     func refreshCache(force: Bool = false) async {
         if isCacheLoaded && !force { return }
         let root = self.rootDir
+        let idxURL = self.indexFileURL
+        let todayStr = QFXHelpers.todayString()
 
         let loaded: [ShowRecord] = await Task.detached(priority: .userInitiated) {
-            var records: [String: ShowRecord] = [:]
             let fm = FileManager.default
+            var diskIndex: LocalShowIndex = {
+                if let data = try? Data(contentsOf: idxURL),
+                   let decoded = try? JSONDecoder().decode(LocalShowIndex.self, from: data),
+                   decoded.version == 1 {
+                    return decoded
+                }
+                return LocalShowIndex()
+            }()
 
+            var indexDirty = false
+            var activeSourceKeys = Set<String>()
+            var records: [String: ShowRecord] = [:]
+
+            func fileFingerprint(_ url: URL) -> (mtime: TimeInterval, size: Int64)? {
+                guard let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                      let mdate = vals.contentModificationDate else { return nil }
+                return (mdate.timeIntervalSince1970, Int64(vals.fileSize ?? 0))
+            }
+
+            // 1. Parse state JSONs incrementally (only re-decode files whose mtime/size changed)
             let stateDirs = [
                 root.appendingPathComponent("state", isDirectory: true),
                 root
             ]
             for dir in stateDirs {
-                guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
+                guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) else { continue }
                 for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
                     where file.lastPathComponent.hasPrefix("qfxb_state_") && file.pathExtension.lowercased() == "json" {
-                    if let data = try? Data(contentsOf: file),
-                       let dict = try? JSONDecoder().decode([String: ShowRecord].self, from: data) {
+
+                    let srcKey = "state:\(file.lastPathComponent)"
+                    activeSourceKeys.insert(srcKey)
+                    guard let fp = fileFingerprint(file) else { continue }
+
+                    let fileRecords: [ShowRecord]
+                    if let cached = diskIndex.sources[srcKey],
+                       abs(cached.mtime - fp.mtime) < 0.001,
+                       cached.size == fp.size {
+                        fileRecords = cached.records
+                    } else if let data = try? Data(contentsOf: file),
+                              let dict = try? JSONDecoder().decode([String: ShowRecord].self, from: data) {
                         let fallbackDate = String(file.lastPathComponent.dropFirst(11).prefix(10))
+                        var parsedList: [ShowRecord] = []
+                        parsedList.reserveCapacity(dict.count)
                         for (sidKey, var item) in dict {
                             if item.date.isEmpty { item.date = fallbackDate }
                             if item.ss_id.isEmpty { item.ss_id = sidKey }
@@ -127,38 +184,80 @@ final class QFXStorage: ObservableObject {
                             if item.occupancy_pct == 0 && item.capacity > 0 {
                                 item.occupancy_pct = (Double(item.sold) / Double(item.capacity) * 1000).rounded() / 10
                             }
-                            records["\(item.date)_\(item.ss_id)"] = item
+                            parsedList.append(item)
                         }
+                        fileRecords = parsedList
+                        diskIndex.sources[srcKey] = IndexedSourceFile(mtime: fp.mtime, size: fp.size, records: parsedList)
+                        indexDirty = true
+                    } else {
+                        continue
+                    }
+
+                    for item in fileRecords {
+                        records["\(item.date)_\(item.ss_id)"] = item
                     }
                 }
             }
 
+            // 2. Parse shows CSV fallbacks incrementally
             let csvDirs = [
                 root.appendingPathComponent("shows", isDirectory: true),
                 root
             ]
             for dir in csvDirs {
-                guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
+                guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) else { continue }
                 for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
                     where file.lastPathComponent.hasPrefix("qfxb_shows_") && file.pathExtension.lowercased() == "csv" {
-                    if let content = try? String(contentsOf: file, encoding: .utf8) {
+
+                    let srcKey = "csv:\(file.lastPathComponent)"
+                    activeSourceKeys.insert(srcKey)
+                    guard let fp = fileFingerprint(file) else { continue }
+
+                    let csvRows: [ShowRecord]
+                    if let cached = diskIndex.sources[srcKey],
+                       abs(cached.mtime - fp.mtime) < 0.001,
+                       cached.size == fp.size {
+                        csvRows = cached.records
+                    } else if let content = try? String(contentsOf: file, encoding: .utf8) {
                         let fallbackDate = String(file.lastPathComponent.dropFirst(11).prefix(10))
-                        for row in Self.parseShowsCSV(content, fallbackDate: fallbackDate) {
-                            let key = "\(row.date)_\(row.ss_id)"
-                            if records[key] == nil {
-                                records[key] = row
-                            }
+                        csvRows = Self.parseShowsCSV(content, fallbackDate: fallbackDate)
+                        diskIndex.sources[srcKey] = IndexedSourceFile(mtime: fp.mtime, size: fp.size, records: csvRows)
+                        indexDirty = true
+                    } else {
+                        continue
+                    }
+
+                    for row in csvRows {
+                        let key = "\(row.date)_\(row.ss_id)"
+                        if records[key] == nil {
+                            records[key] = row
                         }
                     }
                 }
             }
 
+            // Prune deleted state/CSV entries from index
+            let staleKeys = diskIndex.sources.keys.filter { !activeSourceKeys.contains($0) }
+            if !staleKeys.isEmpty {
+                for k in staleKeys { diskIndex.sources.removeValue(forKey: k) }
+                indexDirty = true
+            }
+
+            // 3. Index seat layout snapshot IDs by date without re-walking older completed dates
             let layoutRoot = root.appendingPathComponent("seat layout", isDirectory: true)
             var layoutIDsByDate: [String: Set<String>] = [:]
             if let dateDirs = try? fm.contentsOfDirectory(at: layoutRoot, includingPropertiesForKeys: [.isDirectoryKey]) {
                 let regex = try? NSRegularExpression(pattern: #"\(([^()]+)\)_"#)
+                let presentDates = Set(dateDirs.map(\.lastPathComponent))
+
                 for dURL in dateDirs where dURL.lastPathComponent.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
                     let dStr = dURL.lastPathComponent
+                    let isRecentOrToday = (dStr >= todayStr)
+                    if !isRecentOrToday, let cachedIDs = diskIndex.layoutIDsByDate[dStr], !cachedIDs.isEmpty {
+                        layoutIDsByDate[dStr] = Set(cachedIDs)
+                        continue
+                    }
+
                     var idSet = Set<String>()
                     if let allItems = fm.enumerator(at: dURL, includingPropertiesForKeys: nil)?.allObjects as? [URL] {
                         for fURL in allItems where fURL.pathExtension.lowercased() == "json" {
@@ -170,6 +269,16 @@ final class QFXStorage: ObservableObject {
                         }
                     }
                     layoutIDsByDate[dStr] = idSet
+                    let sortedArr = Array(idSet).sorted()
+                    if diskIndex.layoutIDsByDate[dStr] != sortedArr {
+                        diskIndex.layoutIDsByDate[dStr] = sortedArr
+                        indexDirty = true
+                    }
+                }
+
+                for cachedDate in diskIndex.layoutIDsByDate.keys where !presentDates.contains(cachedDate) {
+                    diskIndex.layoutIDsByDate.removeValue(forKey: cachedDate)
+                    indexDirty = true
                 }
             }
 
@@ -177,6 +286,12 @@ final class QFXStorage: ObservableObject {
                 if layoutIDsByDate[item.date]?.contains(item.ss_id) == true {
                     item.has_seat_snapshot = true
                     records[key] = item
+                }
+            }
+
+            if indexDirty {
+                if let encoded = try? JSONEncoder().encode(diskIndex) {
+                    try? encoded.write(to: idxURL, options: .atomic)
                 }
             }
 
@@ -354,6 +469,7 @@ final class QFXStorage: ObservableObject {
             }
         }.value
 
+        invalidateLocalIndex()
         await refreshCache(force: true)
         return summary
     }
