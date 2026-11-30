@@ -13,28 +13,73 @@ struct AnalyticsMoviesTab: View {
     @State private var didSeedCompare = false
     @State private var trajectoryMetricMode: Int = 0 // 0=Cumulative Gross, 1=Daily Gross, 2=Occupancy %
     @State private var trajectoryWindowDays: Int = 14 // 7 or 14
+    @State private var selectedRunDay: Int? = nil
+    @State private var showTrajectorySearchPicker = false
+
+    private struct RecentMovieChipItem: Identifiable {
+        var id: String { title }
+        let title: String
+        let firstDate: String
+        let latestDate: String
+        let gross: Double
+    }
+
+    private func buildRecentMovies() -> [RecentMovieChipItem] {
+        let grouped = Dictionary(grouping: allShowsForTrajectory) {
+            $0.movie.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return grouped.compactMap { title, list -> RecentMovieChipItem? in
+            guard !title.isEmpty else { return nil }
+            let dates = list.map(\.date).sorted()
+            let gross = list.reduce(0.0) { $0 + $1.gross_npr }
+            return RecentMovieChipItem(
+                title: title,
+                firstDate: dates.first ?? "",
+                latestDate: dates.last ?? "",
+                gross: gross
+            )
+        }.sorted { a, b in
+            if a.firstDate != b.firstDate { return a.firstDate > b.firstDate }
+            if a.latestDate != b.latestDate { return a.latestDate > b.latestDate }
+            return a.gross > b.gross
+        }
+    }
 
     var body: some View {
         let ranked = AnalyticsAggregator.aggregate(shows: shows, by: \.movie, sortBy: sortMetric)
         let maxMetricVal = max(0.001, ranked.first?.metricNumericValue(for: sortMetric) ?? 1.0)
-        let allMovieNames = AnalyticsAggregator.aggregate(shows: allShowsForTrajectory, by: \.movie, sortBy: .gross).map(\.key)
+        let recentMovies = buildRecentMovies()
+        let allMovieNames = Set(recentMovies.map(\.title))
         let activeCompare = selectedCompareMovies.filter { allMovieNames.contains($0) }
         let trajectoryPoints = AnalyticsAggregator.buildMovieTrajectories(
             allShows: allShowsForTrajectory,
             movies: activeCompare,
             maxDays: trajectoryWindowDays
         )
+        let clampedSelectedDay: Int? = {
+            guard let d = selectedRunDay else { return nil }
+            return min(max(1, d), trajectoryWindowDays)
+        }()
+
+        // Build chip list: 7 most recently released movies + any currently selected movies picked via search
+        let chipMovies: [String] = {
+            var base = Array(recentMovies.prefix(7).map(\.title))
+            for m in activeCompare where !base.contains(m) {
+                base.append(m)
+            }
+            return base
+        }()
 
         ScrollView {
             VStack(spacing: 10) {
-                // Phase 2: Opening Weekend & Day 1–14 Trajectory Curves Card (Swift Charts)
+                // Phase 2: Touch-Responsive Opening Weekend & Day 1–14 Trajectory Curves (Swift Charts)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("📈 Day 1–\(trajectoryWindowDays) Lifecycle Trajectory")
                                 .font(.system(size: 13.5, weight: .bold))
                                 .foregroundColor(.white)
-                            Text("Compare opening legs & word-of-mouth momentum across runs")
+                            Text("Tap or drag across the chart to inspect any day's numbers")
                                 .font(.system(size: 10.5))
                                 .foregroundColor(Color(hex: "#9CA3AF"))
                         }
@@ -55,10 +100,26 @@ struct AnalyticsMoviesTab: View {
                     }
                     .pickerStyle(.segmented)
 
-                    // Interactive Movie Comparison Chips (up to 5 movies)
+                    // Search Picker Button + 7 Most Recently Released Movies Chips
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            ForEach(allMovieNames.prefix(15), id: \.self) { mTitle in
+                            Button {
+                                showTrajectorySearchPicker = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "magnifyingglass")
+                                        .font(.system(size: 10.5, weight: .bold))
+                                    Text("Search")
+                                        .font(.system(size: 11, weight: .bold))
+                                }
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color(hex: "#059669"))
+                                .cornerRadius(14)
+                            }
+
+                            ForEach(chipMovies, id: \.self) { mTitle in
                                 let isSel = activeCompare.contains(mTitle)
                                 Button {
                                     toggleCompareMovie(mTitle)
@@ -86,31 +147,41 @@ struct AnalyticsMoviesTab: View {
                             .foregroundColor(Color(hex: "#9CA3AF"))
                             .padding(.vertical, 16)
                     } else {
-                        Chart(trajectoryPoints) { pt in
-                            let yVal: Double = {
-                                switch trajectoryMetricMode {
-                                case 1: return pt.dailyGross
-                                case 2: return pt.occupancy
-                                default: return pt.cumulativeGross
-                                }
-                            }()
+                        Chart {
+                            ForEach(trajectoryPoints) { pt in
+                                let yVal: Double = {
+                                    switch trajectoryMetricMode {
+                                    case 1: return pt.dailyGross
+                                    case 2: return pt.occupancy
+                                    default: return pt.cumulativeGross
+                                    }
+                                }()
+                                let isHighlighted = (clampedSelectedDay == pt.dayNumber)
 
-                            LineMark(
-                                x: .value("Run Day", pt.dayNumber),
-                                y: .value("Value", yVal)
-                            )
-                            .foregroundStyle(by: .value("Movie", pt.movie))
-                            .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
-                            .interpolationMethod(.catmullRom)
+                                LineMark(
+                                    x: .value("Run Day", pt.dayNumber),
+                                    y: .value("Value", yVal)
+                                )
+                                .foregroundStyle(by: .value("Movie", pt.movie))
+                                .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                                .interpolationMethod(.catmullRom)
 
-                            PointMark(
-                                x: .value("Run Day", pt.dayNumber),
-                                y: .value("Value", yVal)
-                            )
-                            .foregroundStyle(by: .value("Movie", pt.movie))
-                            .symbolSize(26)
+                                PointMark(
+                                    x: .value("Run Day", pt.dayNumber),
+                                    y: .value("Value", yVal)
+                                )
+                                .foregroundStyle(by: .value("Movie", pt.movie))
+                                .symbolSize(isHighlighted ? 90 : 28)
+                            }
+
+                            if let selDay = clampedSelectedDay {
+                                RuleMark(x: .value("Selected Day", selDay))
+                                    .foregroundStyle(Color(hex: "#60A5FA").opacity(0.75))
+                                    .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                            }
                         }
                         .chartXScale(domain: 1...max(2, trajectoryWindowDays))
+                        .chartXSelection(value: $selectedRunDay)
                         .chartXAxis {
                             AxisMarks(values: .stride(by: trajectoryWindowDays == 7 ? 1 : 2)) { val in
                                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
@@ -119,7 +190,7 @@ struct AnalyticsMoviesTab: View {
                                     if let d = val.as(Int.self) {
                                         Text("D\(d)")
                                             .font(.system(size: 9.5, design: .monospaced))
-                                            .foregroundStyle(Color(hex: "#9CA3AF"))
+                                            .foregroundStyle(clampedSelectedDay == d ? Color(hex: "#60A5FA") : Color(hex: "#9CA3AF"))
                                     }
                                 }
                             }
@@ -138,29 +209,65 @@ struct AnalyticsMoviesTab: View {
                             }
                         }
                         .chartLegend(position: .bottom, alignment: .leading, spacing: 8)
-                        .frame(height: 195)
+                        .frame(height: 200)
                         .padding(.top, 4)
 
-                        // Quick Day-1 vs Day-3 / Cumulative Milestone Strip
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(activeCompare, id: \.self) { mTitle in
-                                let mPts = trajectoryPoints.filter { $0.movie == mTitle }
-                                if let d1 = mPts.first, let last = mPts.last {
-                                    let d3Text: String = {
-                                        if let d3 = mPts.first(where: { $0.dayNumber == 3 }) {
-                                            return " • D3 Cum: NPR \(QFXHelpers.fmtNp(d3.cumulativeGross))"
-                                        }
-                                        return ""
-                                    }()
-                                    Text("• \(mTitle): D1 NPR \(QFXHelpers.fmtNp(d1.dailyGross))\(d3Text) • D\(last.dayNumber) Total: NPR \(QFXHelpers.fmtNp(last.cumulativeGross))")
+                        // Interactive Day Readout Card when touching/scrubbing the chart
+                        if let selDay = clampedSelectedDay {
+                            let dayPoints = trajectoryPoints.filter { $0.dayNumber == selDay }
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("📍 Day \(selDay) Breakdown")
+                                        .font(.system(size: 11.5, weight: .bold))
+                                        .foregroundColor(Color(hex: "#60A5FA"))
+                                    Spacer()
+                                    Button("Clear") {
+                                        selectedRunDay = nil
+                                    }
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundColor(Color(hex: "#9CA3AF"))
+                                }
+
+                                if dayPoints.isEmpty {
+                                    Text("No cached shows on Day \(selDay) for selected movies.")
                                         .font(.system(size: 10.5))
-                                        .foregroundColor(Color(hex: "#D1D5DB"))
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.75)
+                                        .foregroundColor(Color(hex: "#9CA3AF"))
+                                } else {
+                                    ForEach(dayPoints) { pt in
+                                        Text("• \(pt.movie) (\(pt.date)): Daily NPR \(QFXHelpers.fmtNp(pt.dailyGross)) • Cum NPR \(QFXHelpers.fmtNp(pt.cumulativeGross)) • \(String(format: "%.1f", pt.occupancy))% occ (\(pt.shows) sh)")
+                                            .font(.system(size: 10.5))
+                                            .foregroundColor(.white)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.72)
+                                    }
                                 }
                             }
+                            .padding(9)
+                            .background(Color(hex: "#0F172A"))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(hex: "#2563EB"), lineWidth: 1))
+                            .cornerRadius(8)
+                        } else {
+                            // Default Day-1 vs Day-3 / Cumulative Milestone Strip
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(activeCompare, id: \.self) { mTitle in
+                                    let mPts = trajectoryPoints.filter { $0.movie == mTitle }
+                                    if let d1 = mPts.first, let last = mPts.last {
+                                        let d3Text: String = {
+                                            if let d3 = mPts.first(where: { $0.dayNumber == 3 }) {
+                                                return " • D3 Cum: NPR \(QFXHelpers.fmtNp(d3.cumulativeGross))"
+                                            }
+                                            return ""
+                                        }()
+                                        Text("• \(mTitle): D1 NPR \(QFXHelpers.fmtNp(d1.dailyGross))\(d3Text) • D\(last.dayNumber) Total: NPR \(QFXHelpers.fmtNp(last.cumulativeGross))")
+                                            .font(.system(size: 10.5))
+                                            .foregroundColor(Color(hex: "#D1D5DB"))
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
+                                    }
+                                }
+                            }
+                            .padding(.top, 2)
                         }
-                        .padding(.top, 2)
                     }
                 }
                 .padding(12)
@@ -254,11 +361,17 @@ struct AnalyticsMoviesTab: View {
         .onAppear {
             if !didSeedCompare {
                 didSeedCompare = true
-                let top3 = AnalyticsAggregator.aggregate(shows: allShowsForTrajectory, by: \.movie, sortBy: .gross)
-                    .prefix(3)
-                    .map(\.key)
-                selectedCompareMovies = Array(top3)
+                let top3Recent = buildRecentMovies().prefix(3).map(\.title)
+                selectedCompareMovies = Array(top3Recent)
             }
+        }
+        .sheet(isPresented: $showTrajectorySearchPicker) {
+            TrajectoryMovieMultiPickerSheet(
+                allShows: allShowsForTrajectory,
+                selectedMovies: $selectedCompareMovies,
+                maxSelection: 5
+            )
+            .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: Binding(
             get: { trajectoryMovie != nil },
@@ -303,6 +416,154 @@ struct AnalyticsMoviesTab: View {
             return String(format: "%.0fk", val / 1_000.0)
         }
         return "\(Int(val.rounded()))"
+    }
+}
+
+struct TrajectoryMovieMultiPickerSheet: View {
+    let allShows: [ShowRecord]
+    @Binding var selectedMovies: [String]
+    let maxSelection: Int
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var query: String = ""
+    @FocusState private var isSearchFocused: Bool
+
+    private struct PickerMovieRow: Identifiable {
+        var id: String { title }
+        let title: String
+        let firstDate: String
+        let latestDate: String
+        let activeDays: Int
+        let gross: Double
+    }
+
+    var body: some View {
+        let grouped = Dictionary(grouping: allShows) { $0.movie.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let allItems: [PickerMovieRow] = grouped.compactMap { title, list -> PickerMovieRow? in
+            guard !title.isEmpty else { return nil }
+            let uniqueDates = Array(Set(list.map(\.date))).sorted()
+            return PickerMovieRow(
+                title: title,
+                firstDate: uniqueDates.first ?? "",
+                latestDate: uniqueDates.last ?? "",
+                activeDays: uniqueDates.count,
+                gross: list.reduce(0.0) { $0 + $1.gross_npr }
+            )
+        }.sorted { a, b in
+            if a.firstDate != b.firstDate { return a.firstDate > b.firstDate }
+            if a.latestDate != b.latestDate { return a.latestDate > b.latestDate }
+            return a.gross > b.gross
+        }
+
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = trimmed.isEmpty
+            ? allItems
+            : allItems.filter { $0.title.lowercased().contains(trimmed) }
+
+        NavigationStack {
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+
+                    TextField("Search any movie to compare...", text: $query)
+                        .font(.system(size: 14))
+                        .foregroundColor(.white)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .focused($isSearchFocused)
+
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundColor(Color(hex: "#9CA3AF"))
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 38)
+                .background(Color(hex: "#1F2937"))
+                .cornerRadius(10)
+
+                HStack {
+                    Text("Selected: \(selectedMovies.count)/\(maxSelection) movies")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(Color(hex: "#93C5FD"))
+                    Spacer()
+                    if !selectedMovies.isEmpty {
+                        Button("Clear All") {
+                            selectedMovies.removeAll()
+                        }
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(Color(hex: "#F87171"))
+                    }
+                }
+                .padding(.horizontal, 4)
+
+                List {
+                    ForEach(filtered) { item in
+                        let isSel = selectedMovies.contains(item.title)
+                        Button {
+                            if let idx = selectedMovies.firstIndex(of: item.title) {
+                                selectedMovies.remove(at: idx)
+                            } else {
+                                if selectedMovies.count >= maxSelection {
+                                    selectedMovies.removeFirst()
+                                }
+                                selectedMovies.append(item.title)
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.title)
+                                        .font(.system(size: 14, weight: .bold))
+                                        .foregroundColor(.white)
+                                        .multilineTextAlignment(.leading)
+
+                                    Text("Release: \(item.firstDate) • \(item.activeDays)d • NPR \(QFXHelpers.fmtNp(item.gross))")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Color(hex: "#9CA3AF"))
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Image(systemName: isSel ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 18))
+                                    .foregroundColor(isSel ? Color(hex: "#34D399") : Color(hex: "#6B7280"))
+                            }
+                            .padding(.vertical, 3)
+                        }
+                        .listRowBackground(Color(hex: "#161B26"))
+                    }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .scrollDismissesKeyboard(.interactively)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            .background(Color(hex: "#0B0F17").ignoresSafeArea())
+            .navigationTitle("Compare Movies (Max \(maxSelection))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") {
+                        isSearchFocused = false
+                        dismiss()
+                    }
+                    .font(.system(size: 15, weight: .bold))
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Hide Keyboard") {
+                        isSearchFocused = false
+                    }
+                }
+            }
+        }
     }
 }
 
