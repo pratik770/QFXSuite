@@ -10,7 +10,7 @@ struct DashboardView: View {
     @State private var selectedMovie: String = "ALL"
     @State private var selectedStatus: String = "All Shows" // "All Shows" -> "Started" -> "Upcoming"
     @State private var searchText: String = ""
-    @State private var sortMode: Int = 0 // 0=Default (Cinema/Hall/Time), 1=Gross, 2=Occ%, 3=Sold
+    @State private var sortMode: Int = 0 // 0=Default (Cinema/Hall/Time), 1=Gross, 2=Occ%, 3=Sold, 4=SSID (Asc), 5=SSID (Desc)
     @State private var selectedTab: Int = 0 // 0=Movies, 1=Cities, 2=Cinemas, 3=Shows
 
     @State private var expandedMovie: String? = nil
@@ -234,6 +234,8 @@ struct DashboardView: View {
                         Button(sortMode == 1 ? "✓ Gross (High → Low)" : "Gross (High → Low)") { sortMode = 1 }
                         Button(sortMode == 2 ? "✓ Occupancy % (High → Low)" : "Occupancy % (High → Low)") { sortMode = 2 }
                         Button(sortMode == 3 ? "✓ Tickets Sold (High → Low)" : "Tickets Sold (High → Low)") { sortMode = 3 }
+                        Button(sortMode == 4 ? "✓ SSID (Low → High)" : "SSID (Low → High)") { sortMode = 4 }
+                        Button(sortMode == 5 ? "✓ SSID (High → Low)" : "SSID (High → Low)") { sortMode = 5 }
                     }
 
                     Section("Data") {
@@ -461,6 +463,14 @@ struct DashboardView: View {
                 let ga = (grouped[a] ?? []).reduce(0.0) { $0 + $1.gross_npr }
                 let gb = (grouped[b] ?? []).reduce(0.0) { $0 + $1.gross_npr }
                 return ga > gb
+            } else if sortMode == 4 {
+                let minA = (grouped[a] ?? []).compactMap { Int($0.ss_id) }.min() ?? Int.max
+                let minB = (grouped[b] ?? []).compactMap { Int($0.ss_id) }.min() ?? Int.max
+                if minA != minB { return minA < minB }
+            } else if sortMode == 5 {
+                let maxA = (grouped[a] ?? []).compactMap { Int($0.ss_id) }.max() ?? Int.min
+                let maxB = (grouped[b] ?? []).compactMap { Int($0.ss_id) }.max() ?? Int.min
+                if maxA != maxB { return maxA > maxB }
             }
             return a < b
         }
@@ -665,6 +675,16 @@ struct DashboardView: View {
             case 1: return a.gross_npr > b.gross_npr
             case 2: return a.occupancy_pct > b.occupancy_pct
             case 3: return a.sold > b.sold
+            case 4:
+                let ia = Int(a.ss_id.trimmingCharacters(in: .whitespacesAndNewlines))
+                let ib = Int(b.ss_id.trimmingCharacters(in: .whitespacesAndNewlines))
+                if let ia, let ib, ia != ib { return ia < ib }
+                return a.ss_id.localizedStandardCompare(b.ss_id) == .orderedAscending
+            case 5:
+                let ia = Int(a.ss_id.trimmingCharacters(in: .whitespacesAndNewlines))
+                let ib = Int(b.ss_id.trimmingCharacters(in: .whitespacesAndNewlines))
+                if let ia, let ib, ia != ib { return ia > ib }
+                return a.ss_id.localizedStandardCompare(b.ss_id) == .orderedDescending
             default:
                 if a.date != b.date { return a.date > b.date }
                 if a.cinema != b.cinema { return a.cinema < b.cinema }
