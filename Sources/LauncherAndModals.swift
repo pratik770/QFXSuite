@@ -4,9 +4,10 @@ struct LauncherView: View {
     @Binding var targetDate: String
     let cachedShowCount: Int
     let cachedDateCount: Int
+    let lastFullScanTimestamp: TimeInterval
+    let lastBackupTimestamp: TimeInterval
     let driveLastSync: String
     let onOpenCalendar: () -> Void
-    let onOptimizedScan: () -> Void
     let onFullScan: () -> Void
     let onOpenDashboard: () -> Void
     let onOpenAnalytics: () -> Void
@@ -15,137 +16,157 @@ struct LauncherView: View {
     @FocusState private var isDateFieldFocused: Bool
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 15) {
-                Spacer(minLength: 16)
-                Text("🎬 QFX Box Office Suite")
-                    .font(.system(size: 24, weight: .bold))
-                    .foregroundColor(Color(hex: "#F9FAFB"))
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            ScrollView {
+                VStack(spacing: 15) {
+                    Spacer(minLength: 16)
+                    Text("🎬 QFX Box Office Suite")
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundColor(Color(hex: "#F9FAFB"))
 
-                Text("Select target date via calendar, run scan, or open dashboard & analytics")
-                    .font(.system(size: 13))
-                    .foregroundColor(Color(hex: "#9CA3AF"))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
+                    Text("Select target date via calendar, run scan, or open dashboard & analytics")
+                        .font(.system(size: 13))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
 
-                HStack(spacing: 10) {
-                    Text("Target Date:")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(Color(hex: "#D1D5DB"))
+                    HStack(spacing: 10) {
+                        Text("Target Date:")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(Color(hex: "#D1D5DB"))
 
-                    HStack(spacing: 4) {
-                        TextField("YYYY-MM-DD", text: $targetDate)
-                            .font(.system(size: 15, weight: .bold, design: .monospaced))
-                            .foregroundColor(.white)
-                            .keyboardType(.numberPad)
-                            .multilineTextAlignment(.center)
-                            .focused($isDateFieldFocused)
-                            .onChange(of: targetDate) { _, newValue in
-                                let formatted = Self.formatDateInput(newValue)
-                                if formatted != newValue {
-                                    targetDate = formatted
+                        HStack(spacing: 4) {
+                            TextField("YYYY-MM-DD", text: $targetDate)
+                                .font(.system(size: 15, weight: .bold, design: .monospaced))
+                                .foregroundColor(.white)
+                                .keyboardType(.numberPad)
+                                .multilineTextAlignment(.center)
+                                .focused($isDateFieldFocused)
+                                .onChange(of: targetDate) { _, newValue in
+                                    let formatted = Self.formatDateInput(newValue)
+                                    if formatted != newValue {
+                                        targetDate = formatted
+                                    }
+                                }
+
+                            if !targetDate.isEmpty {
+                                Button {
+                                    targetDate = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 15))
+                                        .foregroundColor(Color(hex: "#9CA3AF"))
                                 }
                             }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 8)
+                        .background(Color(hex: "#1F2937"))
+                        .cornerRadius(8)
 
-                        if !targetDate.isEmpty {
-                            Button {
-                                targetDate = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 15))
-                                    .foregroundColor(Color(hex: "#9CA3AF"))
-                            }
+                        Button {
+                            isDateFieldFocused = false
+                            onOpenCalendar()
+                        } label: {
+                            Text("📅")
+                                .font(.system(size: 18))
+                                .frame(width: 44, height: 38)
+                                .background(Color(hex: "#2563EB"))
+                                .cornerRadius(8)
                         }
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 8)
-                    .background(Color(hex: "#1F2937"))
-                    .cornerRadius(8)
+                    .padding(12)
+                    .background(Color(hex: "#131926"))
+                    .cornerRadius(12)
 
-                    Button {
-                        isDateFieldFocused = false
-                        onOpenCalendar()
-                    } label: {
-                        Text("📅")
-                            .font(.system(size: 18))
-                            .frame(width: 44, height: 38)
-                            .background(Color(hex: "#2563EB"))
-                            .cornerRadius(8)
-                    }
+                    ActionCardButton(
+                        title: "🔍 Run Full Scan",
+                        trailingBadge: Self.formatLastDoneBadge(timestamp: lastFullScanTimestamp, now: context.date),
+                        subtitle: "Re-fetches all QFX shows, channels & seat plans from scratch for Target Date",
+                        color: Color(hex: "#0F766E"),
+                        action: {
+                            isDateFieldFocused = false
+                            onFullScan()
+                        }
+                    )
+
+                    ActionCardButton(
+                        title: "📊 QFX Dashboard (\(QFXHelpers.fmtNp(cachedShowCount)) cached)",
+                        subtitle: "Browse cached box office reports, channels & tap shows for live/cached seat map",
+                        color: Color(hex: "#2563EB"),
+                        action: {
+                            isDateFieldFocused = false
+                            onOpenDashboard()
+                        }
+                    )
+
+                    ActionCardButton(
+                        title: "📈 QFX Analytics (\(cachedDateCount) days)",
+                        subtitle: "Multi-day trends, calendar heatmap, BO vs Online split, Cinema & City rankings",
+                        color: Color(hex: "#7C3AED"),
+                        action: {
+                            isDateFieldFocused = false
+                            onOpenAnalytics()
+                        }
+                    )
+
+                    ActionCardButton(
+                        title: "☁️ Google Drive Incremental Sync",
+                        trailingBadge: Self.formatLastDoneBadge(timestamp: lastBackupTimestamp, now: context.date),
+                        subtitle: "Uploads only new/changed files (SHA-256 diff) • \(driveLastSync)",
+                        color: Color(hex: "#0284C7"),
+                        action: {
+                            isDateFieldFocused = false
+                            onOpenDriveSync()
+                        }
+                    )
+
+                    Spacer(minLength: 16)
                 }
-                .padding(12)
-                .background(Color(hex: "#131926"))
-                .cornerRadius(12)
-
-                ActionCardButton(
-                    title: "⚡ Run Optimized Scan",
-                    subtitle: "Skips cached finished shows (30m+ old) & fetches active/upcoming shows fast",
-                    color: Color(hex: "#059669"),
-                    action: {
-                        isDateFieldFocused = false
-                        onOptimizedScan()
-                    }
-                )
-
-                ActionCardButton(
-                    title: "🔍 Run Full Scan",
-                    subtitle: "Re-fetches all QFX shows, channels & seat plans from scratch for Target Date",
-                    color: Color(hex: "#0F766E"),
-                    action: {
-                        isDateFieldFocused = false
-                        onFullScan()
-                    }
-                )
-
-                ActionCardButton(
-                    title: "📊 QFX Dashboard (\(QFXHelpers.fmtNp(cachedShowCount)) cached)",
-                    subtitle: "Browse cached box office reports, channels & tap shows for live/cached seat map",
-                    color: Color(hex: "#2563EB"),
-                    action: {
-                        isDateFieldFocused = false
-                        onOpenDashboard()
-                    }
-                )
-
-                ActionCardButton(
-                    title: "📈 QFX Analytics (\(cachedDateCount) days)",
-                    subtitle: "Multi-day trends, calendar heatmap, BO vs Online split, Cinema & City rankings",
-                    color: Color(hex: "#7C3AED"),
-                    action: {
-                        isDateFieldFocused = false
-                        onOpenAnalytics()
-                    }
-                )
-
-                ActionCardButton(
-                    title: "☁️ Google Drive Incremental Sync",
-                    subtitle: "Uploads only new/changed files (SHA-256 diff) • \(driveLastSync)",
-                    color: Color(hex: "#0284C7"),
-                    action: {
-                        isDateFieldFocused = false
-                        onOpenDriveSync()
-                    }
-                )
-
-                Spacer(minLength: 16)
+                .padding(.horizontal, 20)
+                .frame(maxWidth: 480)
             }
-            .padding(.horizontal, 20)
-            .frame(maxWidth: 480)
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            isDateFieldFocused = false
-        }
-        .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button("Done") {
-                    isDateFieldFocused = false
+            .scrollDismissesKeyboard(.interactively)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                isDateFieldFocused = false
+            }
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        isDateFieldFocused = false
+                    }
+                    .font(.system(size: 15, weight: .bold))
                 }
-                .font(.system(size: 15, weight: .bold))
             }
         }
+    }
+
+    static func formatLastDoneBadge(timestamp: TimeInterval, now: Date) -> String? {
+        guard timestamp > 0 else { return nil }
+        let date = Date(timeIntervalSince1970: timestamp)
+        let tf = DateFormatter()
+        tf.dateFormat = "h:mm a"
+        let timeStr = tf.string(from: date)
+
+        let elapsed = max(0, now.timeIntervalSince(date))
+        let totalMins = Int(elapsed / 60)
+        let relStr: String
+        if totalMins < 1 {
+            relStr = "just now"
+        } else if totalMins < 60 {
+            relStr = "\(totalMins)m ago"
+        } else {
+            let hrs = totalMins / 60
+            let mins = totalMins % 60
+            if mins == 0 {
+                relStr = hrs == 1 ? "1 hr ago" : "\(hrs) hrs ago"
+            } else {
+                relStr = "\(hrs)h \(mins)m ago"
+            }
+        }
+        return "last done at \(timeStr) (\(relStr))"
     }
 
     static func formatDateInput(_ raw: String) -> String {
@@ -163,6 +184,7 @@ struct LauncherView: View {
 
 struct ActionCardButton: View {
     let title: String
+    var trailingBadge: String? = nil
     let subtitle: String
     let color: Color
     let action: () -> Void
@@ -170,13 +192,31 @@ struct ActionCardButton: View {
     var body: some View {
         VStack(spacing: 5) {
             Button(action: action) {
-                Text(title)
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 48)
-                    .background(color)
-                    .cornerRadius(12)
+                HStack(spacing: 8) {
+                    Text(title)
+                        .font(.system(size: 15.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+
+                    if let badge = trailingBadge {
+                        Spacer(minLength: 4)
+                        Text(badge)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(Color.white.opacity(0.95))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.black.opacity(0.28))
+                            .cornerRadius(7)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .frame(maxWidth: .infinity)
+                .frame(height: 50)
+                .background(color)
+                .cornerRadius(12)
             }
             Text(subtitle)
                 .font(.system(size: 11))
@@ -290,19 +330,39 @@ struct GoogleDriveSyncSheet: View {
                         .background(Color.red)
                         .cornerRadius(10)
                     } else {
-                        Button("☁️ Sync Changed Files Now") {
+                        Button {
                             if !syncEngine.hasCredentials {
                                 showCredentialsForm = true
                             } else {
                                 syncEngine.startIncrementalSync()
                             }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text("☁️ Sync Changed Files Now")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+
+                                if let badge = LauncherView.formatLastDoneBadge(timestamp: syncEngine.lastBackupTimestamp, now: Date()) {
+                                    Spacer(minLength: 4)
+                                    Text(badge)
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundColor(Color.white.opacity(0.95))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Color.black.opacity(0.28))
+                                        .cornerRadius(6)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.7)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 44)
+                            .background(Color(hex: "#0284C7"))
+                            .cornerRadius(10)
                         }
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(Color(hex: "#0284C7"))
-                        .cornerRadius(10)
                     }
 
                     Button(showCredentialsForm ? "Hide Keys" : "⚙️ Keys") {
@@ -469,7 +529,6 @@ struct MoviePickerModalView: View {
 
         NavigationStack {
             VStack(spacing: 10) {
-                // Live Search Box with Inline Clear (✕) Button
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 13))
@@ -497,7 +556,6 @@ struct MoviePickerModalView: View {
                 .background(Color(hex: "#1F2937"))
                 .cornerRadius(10)
 
-                // Scope Toggle: Matching Filters vs. All Cached
                 if hasDifferentScopes {
                     Picker("Movie Scope", selection: $showAllCached) {
                         Text("Matching Filters (\(scopedOptions.count))").tag(false)
@@ -506,7 +564,6 @@ struct MoviePickerModalView: View {
                     .pickerStyle(.segmented)
                 }
 
-                // Movie List (Sorted by Most Recent Show Date, then Gross)
                 List {
                     Button {
                         isSearchFocused = false
