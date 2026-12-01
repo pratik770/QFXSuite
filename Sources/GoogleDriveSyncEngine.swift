@@ -10,6 +10,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
     @Published var statusText: String = "Ready to sync"
     @Published var etaText: String = ""
     @Published var lastSyncSummary: String = "Not synced yet"
+    @Published var lastBackupTimestamp: TimeInterval = 0
     @Published var logs: [String] = []
 
     private var syncTask: Task<Void, Never>?
@@ -75,6 +76,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
             lastSyncSummary = saved
             statusText = saved
         }
+        lastBackupTimestamp = UserDefaults.standard.double(forKey: "qfx_last_backup_ts")
     }
 
     // MARK: - Dynamic Local Folder Resolution
@@ -164,10 +166,6 @@ final class GoogleDriveSyncEngine: ObservableObject {
         appendLog("🛑 Google Drive sync cancelled by user.")
     }
 
-    /// Two-way incremental sync:
-    /// 1) Fast mtime+size skip for unchanged local files (no redundant SHA-256 disk reads across 2,500+ JSONs)
-    /// 2) Uploads new/modified local files to Drive
-    /// 3) Pulls new/updated remote files from Drive (e.g. from your Galaxy Note 8 cron scraper) & refreshes local cache
     func startIncrementalSync() {
         guard !isSyncing else { return }
         guard hasCredentials else {
@@ -227,7 +225,6 @@ final class GoogleDriveSyncEngine: ObservableObject {
 
             let localFiles = enumerateLocalFiles(rootURL: rootURL)
 
-            // Fast-path diff: skip SHA-256 hashing when mtime & byte size match manifest
             let scanResult = await Task.detached(priority: .userInitiated) {
                 var toUpload: [LocalScanItem] = []
                 var unchanged = 0
@@ -404,7 +401,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
 
             if Task.isCancelled { return }
 
-            // Step 3: Pull new or updated files from Google Drive (e.g., Note 8 scheduled scrapes)
+            // Step 3: Pull new or updated files from Google Drive
             statusText = "Checking Drive for remote updates..."
             appendLog("⬇️ Checking Drive for remote files not yet on this iPhone...")
             let remoteDownloads = try await findRemoteFilesToPull(
@@ -470,6 +467,10 @@ final class GoogleDriveSyncEngine: ObservableObject {
                 QFXStorage.shared.invalidateLocalIndex()
                 await QFXStorage.shared.refreshCache(force: true)
             }
+
+            let nowTs = Date().timeIntervalSince1970
+            lastBackupTimestamp = nowTs
+            UserDefaults.standard.set(nowTs, forKey: "qfx_last_backup_ts")
 
             let ts = Self.timestampString()
             let failSuffix = failedCount > 0 ? ", \(failedCount) failed" : ""
@@ -670,7 +671,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
         }
     }
 
-    // MARK: - Local File Enumeration & Manifest (Symlink-Safe + mtime/size)
+    // MARK: - Local File Enumeration & Manifest
     private func enumerateLocalFiles(rootURL: URL) -> [(String, URL, TimeInterval, Int64)] {
         let allowedRoots = ["shows", "state", "summary", "seat layout"]
         var results: [(String, URL, TimeInterval, Int64)] = []
