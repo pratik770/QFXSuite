@@ -22,6 +22,7 @@ struct RootContainerView: View {
     @StateObject private var storage = QFXStorage.shared
     @StateObject private var driveSync = GoogleDriveSyncEngine.shared
     @AppStorage("qfx_gdrive_auto_sync_full") private var autoSyncAfterFullScan: Bool = false
+    @AppStorage("qfx_last_full_scan_ts") private var lastFullScanTimestamp: Double = 0
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var targetDate: String = QFXHelpers.todayString()
@@ -46,6 +47,8 @@ struct RootContainerView: View {
                         targetDate: $targetDate,
                         cachedShowCount: storage.cachedShowsList.count,
                         cachedDateCount: storage.availableDates.count,
+                        lastFullScanTimestamp: lastFullScanTimestamp,
+                        lastBackupTimestamp: driveSync.lastBackupTimestamp,
                         driveLastSync: driveSync.lastSyncSummary,
                         onOpenCalendar: {
                             Task {
@@ -53,17 +56,11 @@ struct RootContainerView: View {
                                 showCalendar = true
                             }
                         },
-                        onOptimizedScan: {
-                            let resolvedDate = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
-                            if targetDate != resolvedDate { targetDate = resolvedDate }
-                            scraper.runScan(targetDate: resolvedDate, optimized: true) { doneDate in
-                                path.append(.dashboard(initialDate: doneDate))
-                            }
-                        },
                         onFullScan: {
                             let resolvedDate = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
                             if targetDate != resolvedDate { targetDate = resolvedDate }
                             scraper.runScan(targetDate: resolvedDate, optimized: false) { doneDate in
+                                lastFullScanTimestamp = Date().timeIntervalSince1970
                                 if autoSyncAfterFullScan && driveSync.hasCredentials {
                                     driveSync.startIncrementalSync()
                                 }
