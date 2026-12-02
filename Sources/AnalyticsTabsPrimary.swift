@@ -40,8 +40,8 @@ struct AnalyticsMoviesTab: View {
             )
         }.sorted { a, b in
             if a.firstDate != b.firstDate { return a.firstDate > b.firstDate }
-            if a.latestDate != b.latestDate { return a.latestDate > b.latestDate }
-            return a.gross > b.gross
+            if a.gross != b.gross { return a.gross > b.gross }
+            return a.latestDate > b.latestDate
         }
     }
 
@@ -451,8 +451,8 @@ struct TrajectoryMovieMultiPickerSheet: View {
             )
         }.sorted { a, b in
             if a.firstDate != b.firstDate { return a.firstDate > b.firstDate }
-            if a.latestDate != b.latestDate { return a.latestDate > b.latestDate }
-            return a.gross > b.gross
+            if a.gross != b.gross { return a.gross > b.gross }
+            return a.latestDate > b.latestDate
         }
 
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
