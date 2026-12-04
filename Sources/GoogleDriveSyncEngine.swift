@@ -271,7 +271,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
                 return (toUpload, unchanged, updatedManifestEntries)
             }.value
 
-            var changedItems = scanResult.0
+            let changedItems = scanResult.0
             let skippedCount = scanResult.1
             for (k, v) in scanResult.2 {
                 manifest[k] = v
