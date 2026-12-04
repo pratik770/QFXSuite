@@ -3,280 +3,426 @@ import SwiftUI
 struct SeatMapView: View {
     let show: ShowRecord
 
-    @State private var seats: [SeatItem] = []
-    @State private var sourceLabel: String = "Loading..."
-    @State private var isLive = false
-    @State private var isLoading = true
-    @State private var colorMode: String = "CHANNEL"
-    @State private var selectedSeat: SeatItem?
     @StateObject private var webSession = QFXWebSession()
+    @ObservedObject private var storage = QFXStorage.shared
+
+    @State private var currentShow: ShowRecord
+    @State private var seats: [SeatItem] = []
+    @State private var isLoadingLive = false
+    @State private var isLiveSynced = false
+    @State private var statusLine = "CACHED SNAPSHOT"
+    @State private var selectedTierFilter: String = "ALL"
+    @State private var selectedChannelFilter: String = "ALL"
+
+    init(show: ShowRecord) {
+        self.show = show
+        _currentShow = State(initialValue: show)
+    }
+
+    private var availableTiers: [String] {
+        let set = Set(seats.map(\.tier).filter { !$0.isEmpty })
+        return ["ALL"] + set.sorted()
+    }
+
+    private var rowGroups: [(rowNum: Int, rowLabel: String, rowSeats: [SeatItem])] {
+        let grouped = Dictionary(grouping: seats) { $0.row ?? 0 }
+        return grouped.keys.sorted().map { rNum in
+            let rowItems = (grouped[rNum] ?? []).sorted { a, b in
+                let ca = a.col ?? QFXHelpers.naturalSeatNumber(a.seat)
+                let cb = b.col ?? QFXHelpers.naturalSeatNumber(b.seat)
+                if ca != cb { return ca < cb }
+                return a.seat < b.seat
+            }
+            let label = rowItems.first.map { QFXHelpers.extractRowLetter($0.seat) } ?? String(rNum)
+            return (rowNum: rNum, rowLabel: label.isEmpty ? String(rNum) : label, rowSeats: rowItems)
+        }
+    }
 
     var body: some View {
-        VStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(show.format.isEmpty ? show.movie : "\(show.movie) (\(show.format))")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(Color(hex: "#F9FAFB"))
+        VStack(spacing: 0) {
+            // Header Summary Card
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(currentShow.movie)
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(.white)
+                            .lineLimit(2)
 
-                Text("\(show.cinema) (\(show.city)) • \(show.hall) • \(show.date) \(show.show_time)")
-                    .font(.system(size: 11))
-                    .foregroundColor(Color(hex: "#9CA3AF"))
+                        Text("\(currentShow.cinema) • \(currentShow.hall) • \(currentShow.date) \(currentShow.show_time)")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
+                    }
+                    Spacer()
+                    if isLoadingLive {
+                        ProgressView()
+                            .tint(Color(hex: "#60A5FA"))
+                            .scaleEffect(0.85)
+                    }
+                }
 
-                let sold = seats.filter(\.sold).count
-                let bo = seats.filter { $0.sold && $0.group == "BOXOFFICE" }.count
-                let onl = seats.filter { $0.sold && $0.group == "ONLINE" }.count
-                let gross = seats.filter(\.sold).reduce(0.0) { $0 + $1.price }
-                let occ = seats.isEmpty ? 0 : Double(sold) / Double(seats.count) * 100
-                let onlPct = sold > 0 ? Double(onl) / Double(sold) * 100 : 0
+                HStack(spacing: 8) {
+                    Text(statusLine)
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(isLiveSynced ? Color(hex: "#34D399") : Color(hex: "#FBBF24"))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(isLiveSynced ? Color(hex: "#064E3B") : Color(hex: "#292014"))
+                        .cornerRadius(6)
 
-                Text("\(sourceLabel): \(sold)/\(seats.count) (\(String(format: "%.1f", occ))%) • BO: \(bo) | ONL: \(onl) (\(Int(onlPct.rounded()))%) • NPR \(QFXHelpers.fmtNp(gross))")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundColor(isLive ? Color(hex: "#34D399") : Color(hex: "#FBBF24"))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                    Text("ID:\(currentShow.ss_id)")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(Color(hex: "#93C5FD"))
+
+                    Spacer()
+
+                    Text("\(QFXHelpers.fmtNp(currentShow.sold))/\(QFXHelpers.fmtNp(currentShow.capacity)) (\(String(format: "%.1f", currentShow.occupancy_pct))%)")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(.white)
+                }
+
+                HStack(spacing: 10) {
+                    Text("Gross: NPR \(QFXHelpers.fmtNp(currentShow.gross_npr))")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Color(hex: "#34D399"))
+
+                    Text("BO: \(QFXHelpers.fmtNp(currentShow.boxoffice_sold)) • ONL: \(QFXHelpers.fmtNp(currentShow.online_sold))")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(hex: "#D1D5DB"))
+
+                    Spacer()
+                }
+
+                if !currentShow.channel_breakdown.isEmpty {
+                    Text("Channels: \(currentShow.channel_breakdown)")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                        .lineLimit(2)
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             .background(Color(hex: "#131926"))
-            .cornerRadius(12)
 
-            HStack {
-                LegendPill(color: Color(hex: "#10B981"), label: "Available")
-                Spacer()
-                LegendPill(color: Color(hex: "#EF4444"), label: colorMode == "CHANNEL" ? "Box Office" : "Sold")
-                Spacer()
-                LegendPill(color: colorMode == "CHANNEL" ? Color(hex: "#3B82F6") : Color(hex: "#F59E0B"), label: colorMode == "CHANNEL" ? "Online" : "Hold/Res")
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-            .background(Color(hex: "#161B26"))
-            .cornerRadius(8)
+            // Legend + Filter Bar
+            VStack(spacing: 6) {
+                HStack(spacing: 10) {
+                    legendDot(color: Color(hex: "#1F2937"), label: "Open")
+                    legendDot(color: Color(hex: "#EF4444"), label: "BoxOffice")
+                    legendDot(color: Color(hex: "#2563EB"), label: "Online")
+                    legendDot(color: Color(hex: "#F59E0B"), label: "Hold")
+                    Spacer()
+                }
+                .font(.system(size: 10.5, weight: .semibold))
 
-            if isLoading {
-                Spacer()
-                ProgressView("Fetching live seat layout...")
-                Spacer()
-            } else if seats.isEmpty {
-                Spacer()
-                Text("0 seat records returned & no cached snapshot")
-                    .foregroundColor(Color(hex: "#F87171"))
-                Spacer()
-            } else {
-                ScrollView([.horizontal, .vertical]) {
-                    VStack(spacing: 14) {
-                        Text("▲    S C R E E N    ▲")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(Color(hex: "#93C5FD"))
-                            .frame(width: 260, height: 24)
-                            .background(Color(hex: "#1E3A8A"))
-                            .cornerRadius(8)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(["ALL", "BOXOFFICE", "ONLINE", "AVAILABLE"], id: \.self) { ch in
+                            Button {
+                                selectedChannelFilter = ch
+                            } label: {
+                                Text(ch == "ALL" ? "All Status" : ch.capitalized)
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundColor(selectedChannelFilter == ch ? .white : Color(hex: "#9CA3AF"))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(selectedChannelFilter == ch ? Color(hex: "#2563EB") : Color(hex: "#1F2937"))
+                                    .cornerRadius(6)
+                            }
+                        }
 
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(groupedRows(), id: \.key) { row in
-                                HStack(spacing: 5) {
-                                    Text(row.label)
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundColor(Color(hex: "#9CA3AF"))
-                                        .frame(width: 28)
-
-                                    ForEach(row.items) { seat in
-                                        Button {
-                                            selectedSeat = seat
-                                        } label: {
-                                            Text(seat.seat)
-                                                .font(.system(size: 8, weight: .bold))
-                                                .foregroundColor(seatForeground(seat))
-                                                .frame(width: 36, height: 26)
-                                                .background(seatBackground(seat))
-                                                .cornerRadius(5)
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: 5)
-                                                        .stroke(selectedSeat?.id == seat.id ? Color.white : Color.clear, lineWidth: 2)
-                                                )
-                                        }
-                                    }
+                        if availableTiers.count > 2 {
+                            ForEach(availableTiers.filter { $0 != "ALL" }, id: \.self) { tier in
+                                Button {
+                                    selectedTierFilter = (selectedTierFilter == tier) ? "ALL" : tier
+                                } label: {
+                                    Text(tier)
+                                        .font(.system(size: 10.5, weight: .bold))
+                                        .foregroundColor(selectedTierFilter == tier ? .white : Color(hex: "#9CA3AF"))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(selectedTierFilter == tier ? Color(hex: "#059669") : Color(hex: "#1F2937"))
+                                        .cornerRadius(6)
                                 }
                             }
                         }
                     }
-                    .padding(16)
                 }
-                .background(Color(hex: "#0E131D"))
-                .cornerRadius(12)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(hex: "#0F172A"))
 
+            // Screen Indicator
             VStack(spacing: 3) {
-                if let s = selectedSeat {
-                    if s.sold {
-                        Text("Seat \(s.seat)  •  SOLD via \(s.channel.isEmpty ? "UNKNOWN" : s.channel) [\(s.group)]")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(s.group == "BOXOFFICE" ? Color(hex: "#F87171") : Color(hex: "#60A5FA"))
-                    } else if s.hold {
-                        Text("Seat \(s.seat)  •  HOLD (\(s.status))  •  \(s.tier)")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(Color(hex: "#FBBF24"))
-                    } else {
-                        Text("Seat \(s.seat)  •  AVAILABLE  •  \(s.tier)")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(Color(hex: "#34D399"))
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(Color(hex: "#60A5FA").opacity(0.65))
+                    .frame(height: 4)
+                    .padding(.horizontal, 40)
+                Text("SCREEN THIS WAY")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(Color(hex: "#93C5FD"))
+            }
+            .padding(.vertical, 8)
+
+            // Auditorium Seat Grid
+            if seats.isEmpty {
+                Spacer()
+                VStack(spacing: 8) {
+                    Text(isLoadingLive ? "Fetching live seat layout..." : "No cached or live seat records available for this show.")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                        .multilineTextAlignment(.center)
+                    if !isLoadingLive {
+                        Button("Retry Live Fetch") {
+                            Task { await refreshLiveAndPersist() }
+                        }
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(Color(hex: "#2563EB"))
+                        .cornerRadius(8)
                     }
-                    Text("\(s.tier)  •  Gross: NPR \(QFXHelpers.fmtNp(s.price)) (Net: NPR \(QFXHelpers.fmtNp(s.net)))  •  Row \(s.row ?? 0), Col \(s.col ?? 0)")
-                        .font(.system(size: 11))
-                        .foregroundColor(Color(hex: "#9CA3AF"))
-                } else {
-                    Text("Tap any seat tile above to inspect channel & price")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(Color(hex: "#F3F4F6"))
-                    Text("BOXOFFICE vs WEBSITE USER / APP USER / Esewa API / KHALTI API")
-                        .font(.system(size: 11))
-                        .foregroundColor(Color(hex: "#9CA3AF"))
+                }
+                .padding(24)
+                Spacer()
+            } else {
+                ScrollView([.horizontal, .vertical]) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(rowGroups, id: \.rowNum) { group in
+                            HStack(spacing: 5) {
+                                Text(group.rowLabel)
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(Color(hex: "#9CA3AF"))
+                                    .frame(width: 22, alignment: .trailing)
+
+                                ForEach(group.rowSeats) { seat in
+                                    seatCell(seat)
+                                }
+                            }
+                        }
+                    }
+                    .padding(14)
                 }
             }
-            .frame(maxWidth: .infinity)
-            .padding(10)
-            .background(Color(hex: "#131926"))
-            .cornerRadius(10)
         }
-        .padding(.horizontal, 12)
         .background(Color(hex: "#0B0F17").ignoresSafeArea())
-        .navigationTitle("ID:\(show.ss_id) • \(show.hall)")
+        .navigationTitle("Seat Map")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button(colorMode == "CHANNEL" ? "Channel" : "Status") {
-                    colorMode = (colorMode == "CHANNEL") ? "STATUS" : "CHANNEL"
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Task { await refreshLiveAndPersist() }
+                } label: {
+                    if isLoadingLive {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(0.8)
+                    } else {
+                        Text("Reload")
+                            .font(.system(size: 13, weight: .bold))
+                    }
                 }
-                Button("Copy") { copySeatSummary() }
-                Button("Reload") {
-                    Task { await loadSeats() }
-                }
+                .disabled(isLoadingLive)
             }
         }
-        .task { await loadSeats() }
+        .task {
+            loadCachedSnapshotFirst()
+            await refreshLiveAndPersist()
+        }
     }
 
-    private func loadSeats() async {
-        isLoading = true
-        if let cached = QFXStorage.shared.loadSeatSnapshot(for: show) {
-            seats = cached.seat_snapshot
-            isLive = false
-            sourceLabel = "CACHED SNAPSHOT"
-            isLoading = false
+    private func legendDot(color: Color, label: String) -> some View {
+        HStack(spacing: 4) {
+            RoundedRectangle(cornerRadius: 3)
+                .fill(color)
+                .frame(width: 11, height: 11)
+            Text(label)
+                .foregroundColor(Color(hex: "#D1D5DB"))
         }
+    }
+
+    @ViewBuilder
+    private func seatCell(_ seat: SeatItem) -> some View {
+        let matchesTier = selectedTierFilter == "ALL" || seat.tier == selectedTierFilter
+        let matchesChannel: Bool = {
+            switch selectedChannelFilter {
+            case "BOXOFFICE": return seat.sold && seat.group == "BOXOFFICE"
+            case "ONLINE": return seat.sold && seat.group == "ONLINE"
+            case "AVAILABLE": return !seat.sold && !seat.hold
+            default: return true
+            }
+        }()
+        let isDimmed = !(matchesTier && matchesChannel)
+
+        let bgColor: Color = {
+            if seat.sold {
+                return seat.group == "BOXOFFICE" ? Color(hex: "#EF4444") : Color(hex: "#2563EB")
+            } else if seat.hold {
+                return Color(hex: "#F59E0B")
+            } else {
+                return Color(hex: "#1F2937")
+            }
+        }()
+
+        Text(seat.seat)
+            .font(.system(size: 9, weight: .bold, design: .monospaced))
+            .foregroundColor(.white)
+            .frame(width: 28, height: 24)
+            .background(bgColor)
+            .cornerRadius(4)
+            .opacity(isDimmed ? 0.22 : 1.0)
+    }
+
+    private func loadCachedSnapshotFirst() {
+        if let transient = show.transient_snapshot, !transient.isEmpty {
+            seats = transient
+            statusLine = "CACHED SNAPSHOT"
+            return
+        }
+        if let savedFile = storage.loadSeatLayoutSnapshot(for: show) {
+            seats = savedFile.seat_snapshot
+            currentShow.capacity = max(currentShow.capacity, savedFile.capacity)
+            currentShow.sold = max(currentShow.sold, savedFile.sold)
+            currentShow.boxoffice_sold = max(currentShow.boxoffice_sold, savedFile.boxoffice_sold)
+            currentShow.online_sold = max(currentShow.online_sold, savedFile.online_sold)
+            currentShow.gross_npr = max(currentShow.gross_npr, savedFile.gross_npr)
+            currentShow.net_npr = max(currentShow.net_npr, savedFile.net_npr)
+            if !savedFile.channel_counts.isEmpty {
+                currentShow.channel_counts = savedFile.channel_counts
+                currentShow.channel_breakdown = savedFile.channel_breakdown
+            }
+            currentShow.has_seat_snapshot = true
+            currentShow.snapshot_saved_at = savedFile.snapshot_saved_at
+            statusLine = "CACHED SNAPSHOT"
+        } else {
+            statusLine = "NO LOCAL SNAPSHOT"
+        }
+    }
+
+    private func refreshLiveAndPersist() async {
+        guard !isLoadingLive else { return }
+        isLoadingLive = true
+        defer { isLoadingLive = false }
 
         await webSession.ensureSessionReady()
         let token = await webSession.extractToken()
+        let url = "\(QFXConfig.seatLayoutURL)/\(currentShow.ss_id)"
 
-        if let payload = try? await webSession.fetchJSON(url: "\(QFXConfig.seatLayoutURL)/\(show.ss_id)", token: token, retries: 2),
-           let records = payload["Records"] as? [[String: Any]], !records.isEmpty {
-            var parsed: [SeatItem] = []
-            for s in records {
-                let name = (s["sl_seat_name"] as? String ?? "").trimmingCharacters(in: .whitespaces)
-                let srt = (s["srt_name"] as? String ?? "").lowercased()
-                if name.isEmpty || srt == "no seat" { continue }
-                let stStr = "\(s["sl_seat_status"] ?? "0")"
-                let isDone = (s["is_booking_done"] as? Bool) ?? ((s["is_booking_done"] as? Int ?? 0) == 1)
-                let isSold = isDone || ["1", "2", "booked", "sold"].contains(stStr.lowercased())
-                let isHold = !isSold && !["0", "", "available"].contains(stStr.lowercased())
-                let rawCh = (s["booking_channel"] as? String ?? "").trimmingCharacters(in: .whitespaces)
-                let chId = s["booking_channel_id"] != nil ? "\(s["booking_channel_id"]!)" : nil
-                let bCol = (s["booking_color"] as? String ?? "").trimmingCharacters(in: .whitespaces)
-                let grp = isSold ? QFXHelpers.classifyChannel(channelName: rawCh, channelId: chId, bookingColor: bCol) : "AVAILABLE"
-                let posPrice = s["posSeatPrice"] as? [String: Any]
-                let price = (s["seat_price"] as? Double) ?? Double("\(s["seat_price"] ?? "")") ?? (posPrice?["seat_price"] as? Double) ?? 0
-                let net = (s["seat_net_price"] as? Double) ?? Double("\(s["seat_net_price"] ?? "")") ?? (posPrice?["seat_net_price"] as? Double) ?? 0
-
-                parsed.append(SeatItem(
-                    seat: name,
-                    row: (s["sl_row_num"] as? Int) ?? (s["sl_row_index"] as? Int),
-                    col: (s["sl_col_num"] as? Int) ?? (s["sl_col_index"] as? Int),
-                    tier: (s["sst_seat_type"] as? String ?? "Standard").trimmingCharacters(in: .whitespaces),
-                    price: price, net: net, sold: isSold, hold: isHold,
-                    status: stStr, channel: rawCh, channel_id: chId, group: grp
-                ))
+        guard let rawPayload = try? await webSession.fetchJSON(url: url, token: token) else {
+            // Keep existing cached snapshot untouched if live API call fails
+            if !seats.isEmpty && !isLiveSynced {
+                statusLine = "CACHED SNAPSHOT (OFFLINE)"
             }
-            if !parsed.isEmpty {
-                seats = parsed
-                isLive = true
-                let df = DateFormatter(); df.dateFormat = "h:mm:ss a"
-                sourceLabel = "LIVE (\(df.string(from: Date())))"
+            return
+        }
+
+        let payload: [String: Any] = {
+            if let inner = rawPayload["data"] as? [String: Any], inner["Records"] != nil {
+                return inner
             }
+            return rawPayload
+        }()
+
+        guard let records = payload["Records"] as? [[String: Any]] else { return }
+        let realSeats = records.filter { s in
+            let name = (s["sl_seat_name"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            let srt = (s["srt_name"] as? String ?? "").lowercased()
+            return !name.isEmpty && srt != "no seat"
         }
-        isLoading = false
-    }
 
-    private func copySeatSummary() {
-        let sold = seats.filter(\.sold).count
-        let avail = seats.filter { !$0.sold && !$0.hold }.count
-        let hold = seats.filter(\.hold).count
-        let bo = seats.filter { $0.sold && $0.group == "BOXOFFICE" }.count
-        let onl = seats.filter { $0.sold && $0.group == "ONLINE" }.count
-        let gross = seats.filter(\.sold).reduce(0.0) { $0 + $1.price }
-        let net = seats.filter(\.sold).reduce(0.0) { $0 + $1.net }
-        let occ = seats.isEmpty ? 0 : Double(sold) / Double(seats.count) * 100
-        let onlPct = sold > 0 ? Double(onl) / Double(sold) * 100 : 0
-
-        let text = [
-            "🎟️ Seat Map (\(sourceLabel)) — \(show.movie) (\(show.format)) [ID:\(show.ss_id)]",
-            "📍 \(show.cinema) (\(show.city)) | \(show.hall)",
-            "🕒 \(show.date) \(show.show_time)",
-            "📊 Sold: \(QFXHelpers.fmtNp(sold))/\(QFXHelpers.fmtNp(seats.count)) (\(String(format: "%.1f", occ))%) | Avail: \(QFXHelpers.fmtNp(avail)) | Hold: \(QFXHelpers.fmtNp(hold))",
-            "🎫 Channels: Box Office \(QFXHelpers.fmtNp(bo)) vs Online \(QFXHelpers.fmtNp(onl)) (\(String(format: "%.1f", onlPct))%)",
-            "💰 Gross: NPR \(QFXHelpers.fmtNp(gross)) | Net: NPR \(QFXHelpers.fmtNp(net))"
-        ].joined(separator: "\n")
-        UIPasteboard.general.string = text
-    }
-
-    struct SeatRowGroup {
-        let key: String
-        let label: String
-        let items: [SeatItem]
-    }
-
-    private func groupedRows() -> [SeatRowGroup] {
-        var order: [String] = []
-        var buckets: [String: [SeatItem]] = [:]
-        for s in seats {
-            let letter = QFXHelpers.extractRowLetter(s.seat)
-            let pod = QFXHelpers.hasPodSuffix(s.seat)
-            let key = "\(letter)_\(pod)_\(s.tier.lowercased())"
-            if buckets[key] == nil { order.append(key) }
-            buckets[key, default: []].append(s)
-        }
-        return order.map { k in
-            let sorted = buckets[k]!.sorted { a, b in
-                let ca = a.col ?? 9999, cb = b.col ?? 9999
-                if ca != cb { return ca < cb }
-                return QFXHelpers.naturalSeatNumber(a.seat) < QFXHelpers.naturalSeatNumber(b.seat)
+        // Guard: Never overwrite valid cached data if QFX returns empty seat records (e.g., archived/cancelled show)
+        guard !realSeats.isEmpty else {
+            if !seats.isEmpty && !isLiveSynced {
+                statusLine = "CACHED SNAPSHOT (ARCHIVED)"
             }
-            let lbl = QFXHelpers.extractRowLetter(sorted.first?.seat ?? "")
-            return SeatRowGroup(key: k, label: lbl, items: sorted)
+            return
         }
-    }
 
-    private func seatBackground(_ s: SeatItem) -> Color {
-        if s.sold {
-            if colorMode == "CHANNEL" && s.group == "ONLINE" { return Color(hex: "#3B82F6") }
-            return Color(hex: "#EF4444")
+        var soldSeats = 0, boSold = 0, onlSold = 0, otherSold = 0
+        var boGross = 0.0, onlGross = 0.0, grossNPR = 0.0, netNPR = 0.0
+        var tierPrices: [String: Double] = [:]
+        var chCounts: [String: Int] = [:]
+        var chGross: [String: Double] = [:]
+        var parsedSeats: [SeatItem] = []
+
+        for s in realSeats {
+            let seatName = (s["sl_seat_name"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            let tier = (s["sst_seat_type"] as? String ?? "Standard").trimmingCharacters(in: .whitespaces)
+            let posPrice = s["posSeatPrice"] as? [String: Any]
+            let price = (s["seat_price"] as? Double) ?? Double("\(s["seat_price"] ?? "")") ?? (posPrice?["seat_price"] as? Double) ?? 0
+            let net = (s["seat_net_price"] as? Double) ?? Double("\(s["seat_net_price"] ?? "")") ?? (posPrice?["seat_net_price"] as? Double) ?? 0
+            if price > 0 { tierPrices[tier] = price }
+
+            let stStr = "\(s["sl_seat_status"] ?? "0")".trimmingCharacters(in: .whitespaces)
+            let isDone = (s["is_booking_done"] as? Bool) ?? ((s["is_booking_done"] as? Int ?? 0) == 1)
+            let isSold = isDone || ["1", "2", "booked", "sold"].contains(stStr.lowercased())
+            let isHold = !isSold && !["0", "", "available"].contains(stStr.lowercased())
+
+            let rawCh = (s["booking_channel"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            let chId = s["booking_channel_id"] != nil ? "\(s["booking_channel_id"]!)" : nil
+            let bCol = (s["booking_color"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            let grp = isSold ? QFXHelpers.classifyChannel(channelName: rawCh, channelId: chId, bookingColor: bCol) : "AVAILABLE"
+
+            if isSold {
+                soldSeats += 1
+                grossNPR += price
+                netNPR += net
+                let label = rawCh.isEmpty ? "UNKNOWN" : rawCh
+                chCounts[label, default: 0] += 1
+                chGross[label, default: 0] += price
+
+                if grp == "BOXOFFICE" {
+                    boSold += 1; boGross += price
+                } else if grp == "ONLINE" {
+                    onlSold += 1; onlGross += price
+                } else {
+                    otherSold += 1
+                }
+            }
+
+            let rowVal = (s["sl_row_num"] as? Int) ?? (s["sl_row_index"] as? Int)
+            let colVal = (s["sl_col_num"] as? Int) ?? (s["sl_col_index"] as? Int)
+            parsedSeats.append(SeatItem(
+                seat: seatName, row: rowVal, col: colVal, tier: tier,
+                price: price, net: net, sold: isSold, hold: isHold,
+                status: stStr, channel: rawCh, channel_id: chId, group: grp
+            ))
         }
-        if s.hold { return Color(hex: "#F59E0B") }
-        return Color(hex: "#10B981")
-    }
 
-    private func seatForeground(_ s: SeatItem) -> Color {
-        if s.sold { return .white }
-        if s.hold { return Color(hex: "#111827") }
-        return Color(hex: "#052E16")
-    }
-}
-
-struct LegendPill: View {
-    let color: Color
-    let label: String
-    var body: some View {
-        HStack(spacing: 6) {
-            RoundedRectangle(cornerRadius: 4).fill(color).frame(width: 12, height: 12)
-            Text(label).font(.system(size: 11, weight: .bold)).foregroundColor(Color(hex: "#E5E7EB"))
+        let isoNow = ISO8601DateFormatter().string(from: Date())
+        var nextShow = currentShow
+        nextShow.capacity = realSeats.count
+        nextShow.sold = soldSeats
+        nextShow.boxoffice_sold = boSold
+        nextShow.online_sold = onlSold
+        nextShow.other_sold = otherSold
+        nextShow.boxoffice_gross = (boGross * 100).rounded() / 100
+        nextShow.online_gross = (onlGross * 100).rounded() / 100
+        nextShow.gross_npr = (grossNPR * 100).rounded() / 100
+        nextShow.net_npr = (netNPR * 100).rounded() / 100
+        nextShow.channel_counts = chCounts
+        nextShow.channel_gross = chGross
+        nextShow.channel_breakdown = QFXHelpers.formatChannelBreakdown(chCounts)
+        nextShow.has_seat_snapshot = true
+        nextShow.snapshot_saved_at = isoNow
+        nextShow.transient_snapshot = parsedSeats
+        if !tierPrices.isEmpty {
+            nextShow.ticket_prices = tierPrices.map { "\($0.key): \(Int($0.value))" }.joined(separator: ", ")
         }
+        nextShow.occupancy_pct = nextShow.capacity > 0
+            ? (Double(nextShow.sold) / Double(nextShow.capacity) * 1000).rounded() / 10
+            : 0
+
+        // Persist snapshot JSON, update qfxb_state_<date>.json, regenerate daily CSVs, and refresh QFXStorage
+        let persistedShow = await storage.persistLiveSeatRefresh(show: nextShow, snapshot: parsedSeats)
+
+        self.seats = parsedSeats
+        self.currentShow = persistedShow
+        self.isLiveSynced = true
+
+        let tf = DateFormatter()
+        tf.dateFormat = "h:mm:ss a"
+        self.statusLine = "LIVE • SAVED (\(tf.string(from: Date())))"
     }
 }
