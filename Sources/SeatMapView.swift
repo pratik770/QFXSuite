@@ -4,7 +4,7 @@ struct SeatMapView: View {
     let show: ShowRecord
 
     @StateObject private var webSession = QFXWebSession()
-    @ObservedObject private var storage = QFXStorage.shared
+    private let storage = QFXStorage.shared
 
     @State private var currentShow: ShowRecord
     @State private var seats: [SeatItem] = []
@@ -282,6 +282,8 @@ struct SeatMapView: View {
         }
         if let savedFile = storage.loadSeatLayoutSnapshot(for: show) {
             seats = savedFile.seat_snapshot
+            if !savedFile.cinema_id.isEmpty { currentShow.cinema_id = savedFile.cinema_id }
+            if !savedFile.screen_id.isEmpty { currentShow.screen_id = savedFile.screen_id }
             currentShow.capacity = max(currentShow.capacity, savedFile.capacity)
             currentShow.sold = max(currentShow.sold, savedFile.sold)
             currentShow.boxoffice_sold = max(currentShow.boxoffice_sold, savedFile.boxoffice_sold)
@@ -310,7 +312,6 @@ struct SeatMapView: View {
         let url = "\(QFXConfig.seatLayoutURL)/\(currentShow.ss_id)"
 
         guard let rawPayload = try? await webSession.fetchJSON(url: url, token: token) else {
-            // Keep existing cached snapshot untouched if live API call fails
             if !seats.isEmpty && !isLiveSynced {
                 statusLine = "CACHED SNAPSHOT (OFFLINE)"
             }
@@ -331,7 +332,6 @@ struct SeatMapView: View {
             return !name.isEmpty && srt != "no seat"
         }
 
-        // Guard: Never overwrite valid cached data if QFX returns empty seat records (e.g., archived/cancelled show)
         guard !realSeats.isEmpty else {
             if !seats.isEmpty && !isLiveSynced {
                 statusLine = "CACHED SNAPSHOT (ARCHIVED)"
@@ -392,6 +392,16 @@ struct SeatMapView: View {
 
         let isoNow = ISO8601DateFormatter().string(from: Date())
         var nextShow = currentShow
+        if let firstSeat = realSeats.first {
+            if nextShow.cinema_id.isEmpty, let cid = firstSeat["cinema_id"] ?? firstSeat["sl_cinema_id"] {
+                let s = "\(cid)".trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty && s != "<null>" { nextShow.cinema_id = s }
+            }
+            if nextShow.screen_id.isEmpty, let sid = firstSeat["screen_id"] ?? firstSeat["sl_screen_id"] {
+                let s = "\(sid)".trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty && s != "<null>" { nextShow.screen_id = s }
+            }
+        }
         nextShow.capacity = realSeats.count
         nextShow.sold = soldSeats
         nextShow.boxoffice_sold = boSold
@@ -414,7 +424,6 @@ struct SeatMapView: View {
             ? (Double(nextShow.sold) / Double(nextShow.capacity) * 1000).rounded() / 10
             : 0
 
-        // Persist snapshot JSON, update qfxb_state_<date>.json, regenerate daily CSVs, and refresh QFXStorage
         let persistedShow = await storage.persistLiveSeatRefresh(show: nextShow, snapshot: parsedSeats)
 
         self.seats = parsedSeats
