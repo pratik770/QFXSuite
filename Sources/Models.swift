@@ -2,10 +2,12 @@ import Foundation
 
 enum QFXConfig {
     static let baseAPI = "https://web-api.qfxcinemas.com/api/v3/external"
+    static let websiteBaseAPI = "https://website-api.qfxcinemas.com/api/v3/external"
     static let cinemasURL = "\(baseAPI)/cinemas"
     static let nowShowingURL = "\(baseAPI)/now-showing-movies"
     static let movieShowsURL = "\(baseAPI)/movie-shows"
     static let seatLayoutURL = "\(baseAPI)/seat-layout"
+    static let scheduleDetailsURL = "\(websiteBaseAPI)/schedule-details"
     static let optimizedGraceMinutes = 30
     static let batchConcurrency = 4
     static let defaultAuthToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ0b2tlbiI6IjBmZDc1OWM2LTczMTYtNDdlZi1iZmYyLTg3ZWYwNTYxYWUxMCIsImlhdCI6MTc2MDQ3MDMzMX0.wkfUdwL5dZB3iPf_JeaLNI1GvtzqAXBntuu1AAtkwLk"
@@ -72,6 +74,8 @@ struct SeatItem: Codable, Identifiable, Hashable {
 
 struct SeatLayoutFile: Codable {
     let ss_id: String
+    let cinema_id: String
+    let screen_id: String
     let date: String
     let city: String
     let cinema: String
@@ -91,21 +95,53 @@ struct SeatLayoutFile: Codable {
     let seat_snapshot: [SeatItem]
 
     enum CodingKeys: String, CodingKey {
-        case ss_id, date, city, cinema, hall, movie, format, show_time
+        case ss_id, cinema_id, screen_id, date, city, cinema, hall, movie, format, show_time
         case capacity, sold, boxoffice_sold, online_sold, gross_npr, net_npr
         case channel_counts, channel_breakdown, snapshot_saved_at, seat_snapshot
     }
 
-    init(ss_id: String, date: String, city: String, cinema: String, hall: String, movie: String,
-         format: String, show_time: String, capacity: Int, sold: Int, boxoffice_sold: Int,
-         online_sold: Int, gross_npr: Double, net_npr: Double, channel_counts: [String: Int],
-         channel_breakdown: String, snapshot_saved_at: String, seat_snapshot: [SeatItem]) {
-        self.ss_id = ss_id; self.date = date; self.city = city; self.cinema = cinema
-        self.hall = hall; self.movie = movie; self.format = format; self.show_time = show_time
-        self.capacity = capacity; self.sold = sold; self.boxoffice_sold = boxoffice_sold
-        self.online_sold = online_sold; self.gross_npr = gross_npr; self.net_npr = net_npr
-        self.channel_counts = channel_counts; self.channel_breakdown = channel_breakdown
-        self.snapshot_saved_at = snapshot_saved_at; self.seat_snapshot = seat_snapshot
+    init(
+        ss_id: String,
+        cinema_id: String = "",
+        screen_id: String = "",
+        date: String,
+        city: String,
+        cinema: String,
+        hall: String,
+        movie: String,
+        format: String,
+        show_time: String,
+        capacity: Int,
+        sold: Int,
+        boxoffice_sold: Int,
+        online_sold: Int,
+        gross_npr: Double,
+        net_npr: Double,
+        channel_counts: [String: Int],
+        channel_breakdown: String,
+        snapshot_saved_at: String,
+        seat_snapshot: [SeatItem]
+    ) {
+        self.ss_id = ss_id
+        self.cinema_id = cinema_id
+        self.screen_id = screen_id
+        self.date = date
+        self.city = city
+        self.cinema = cinema
+        self.hall = hall
+        self.movie = movie
+        self.format = format
+        self.show_time = show_time
+        self.capacity = capacity
+        self.sold = sold
+        self.boxoffice_sold = boxoffice_sold
+        self.online_sold = online_sold
+        self.gross_npr = gross_npr
+        self.net_npr = net_npr
+        self.channel_counts = channel_counts
+        self.channel_breakdown = channel_breakdown
+        self.snapshot_saved_at = snapshot_saved_at
+        self.seat_snapshot = seat_snapshot
     }
 
     init(from decoder: Decoder) throws {
@@ -116,6 +152,20 @@ struct SeatLayoutFile: Codable {
             ss_id = String(i)
         } else {
             ss_id = ""
+        }
+        if let s = try? c.decode(String.self, forKey: .cinema_id) {
+            cinema_id = s
+        } else if let i = try? c.decode(Int.self, forKey: .cinema_id) {
+            cinema_id = String(i)
+        } else {
+            cinema_id = ""
+        }
+        if let s = try? c.decode(String.self, forKey: .screen_id) {
+            screen_id = s
+        } else if let i = try? c.decode(Int.self, forKey: .screen_id) {
+            screen_id = String(i)
+        } else {
+            screen_id = ""
         }
         date = (try? c.decode(String.self, forKey: .date)) ?? ""
         city = (try? c.decode(String.self, forKey: .city)) ?? ""
@@ -141,6 +191,8 @@ struct ShowRecord: Codable, Identifiable, Hashable {
     var id: String { "\(date)_\(ss_id)" }
     var date: String
     var ss_id: String
+    var cinema_id: String
+    var screen_id: String
     var is_new: Bool
     var city: String
     var cinema: String
@@ -169,7 +221,7 @@ struct ShowRecord: Codable, Identifiable, Hashable {
     var transient_snapshot: [SeatItem]? = nil
 
     enum CodingKeys: String, CodingKey {
-        case date, ss_id, is_new, city, cinema, hall, movie, format, show_time
+        case date, ss_id, cinema_id, screen_id, is_new, city, cinema, hall, movie, format, show_time
         case capacity, sold, boxoffice_sold, online_sold, other_sold
         case boxoffice_gross, online_gross, channel_counts, channel_gross
         case channel_breakdown, has_seat_snapshot, snapshot_saved_at
@@ -177,24 +229,63 @@ struct ShowRecord: Codable, Identifiable, Hashable {
     }
 
     init(
-        date: String, ss_id: String, is_new: Bool, city: String, cinema: String, hall: String,
-        movie: String, format: String, show_time: String, capacity: Int, sold: Int,
-        boxoffice_sold: Int, online_sold: Int, other_sold: Int, boxoffice_gross: Double,
-        online_gross: Double, channel_counts: [String: Int], channel_gross: [String: Double],
-        channel_breakdown: String, has_seat_snapshot: Bool, snapshot_saved_at: String,
-        ticket_prices: String, gross_npr: Double, net_npr: Double, occupancy_pct: Double,
+        date: String,
+        ss_id: String,
+        cinema_id: String = "",
+        screen_id: String = "",
+        is_new: Bool,
+        city: String,
+        cinema: String,
+        hall: String,
+        movie: String,
+        format: String,
+        show_time: String,
+        capacity: Int,
+        sold: Int,
+        boxoffice_sold: Int,
+        online_sold: Int,
+        other_sold: Int,
+        boxoffice_gross: Double,
+        online_gross: Double,
+        channel_counts: [String: Int],
+        channel_gross: [String: Double],
+        channel_breakdown: String,
+        has_seat_snapshot: Bool,
+        snapshot_saved_at: String,
+        ticket_prices: String,
+        gross_npr: Double,
+        net_npr: Double,
+        occupancy_pct: Double,
         discovery_url: String
     ) {
-        self.date = date; self.ss_id = ss_id; self.is_new = is_new; self.city = city
-        self.cinema = cinema; self.hall = hall; self.movie = movie; self.format = format
-        self.show_time = show_time; self.capacity = capacity; self.sold = sold
-        self.boxoffice_sold = boxoffice_sold; self.online_sold = online_sold
-        self.other_sold = other_sold; self.boxoffice_gross = boxoffice_gross
-        self.online_gross = online_gross; self.channel_counts = channel_counts
-        self.channel_gross = channel_gross; self.channel_breakdown = channel_breakdown
-        self.has_seat_snapshot = has_seat_snapshot; self.snapshot_saved_at = snapshot_saved_at
-        self.ticket_prices = ticket_prices; self.gross_npr = gross_npr; self.net_npr = net_npr
-        self.occupancy_pct = occupancy_pct; self.discovery_url = discovery_url
+        self.date = date
+        self.ss_id = ss_id
+        self.cinema_id = cinema_id
+        self.screen_id = screen_id
+        self.is_new = is_new
+        self.city = city
+        self.cinema = cinema
+        self.hall = hall
+        self.movie = movie
+        self.format = format
+        self.show_time = show_time
+        self.capacity = capacity
+        self.sold = sold
+        self.boxoffice_sold = boxoffice_sold
+        self.online_sold = online_sold
+        self.other_sold = other_sold
+        self.boxoffice_gross = boxoffice_gross
+        self.online_gross = online_gross
+        self.channel_counts = channel_counts
+        self.channel_gross = channel_gross
+        self.channel_breakdown = channel_breakdown
+        self.has_seat_snapshot = has_seat_snapshot
+        self.snapshot_saved_at = snapshot_saved_at
+        self.ticket_prices = ticket_prices
+        self.gross_npr = gross_npr
+        self.net_npr = net_npr
+        self.occupancy_pct = occupancy_pct
+        self.discovery_url = discovery_url
     }
 
     init(from decoder: Decoder) throws {
@@ -206,6 +297,20 @@ struct ShowRecord: Codable, Identifiable, Hashable {
             ss_id = String(intId)
         } else {
             ss_id = ""
+        }
+        if let strCid = try? c.decode(String.self, forKey: .cinema_id) {
+            cinema_id = strCid
+        } else if let intCid = try? c.decode(Int.self, forKey: .cinema_id) {
+            cinema_id = String(intCid)
+        } else {
+            cinema_id = ""
+        }
+        if let strSid = try? c.decode(String.self, forKey: .screen_id) {
+            screen_id = strSid
+        } else if let intSid = try? c.decode(Int.self, forKey: .screen_id) {
+            screen_id = String(intSid)
+        } else {
+            screen_id = ""
         }
         is_new = (try? c.decode(Bool.self, forKey: .is_new)) ?? false
         city = (try? c.decode(String.self, forKey: .city)) ?? "Unknown"
