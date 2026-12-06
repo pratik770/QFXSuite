@@ -171,7 +171,7 @@ final class QFXScraperEngine: ObservableObject {
         return orderedUnique
     }
 
-    // MARK: - Scan by SSID (Single or Range with Cached SSID Skipping)
+    // MARK: - Scan by SSID (Marks [NEW], [CACHED], and [CACHED • UPDATED])
     func runSSIDScan(
         ssids: [Int],
         skipCached: Bool = true,
@@ -202,24 +202,43 @@ final class QFXScraperEngine: ObservableObject {
             }
 
             var toFetch: [String] = []
+            var preExistingSet = Set<String>()
             var skippedCount = 0
+            var loggedCachedLines = 0
+            let maxCachedLogLines = 50
 
             for idInt in ssids {
                 let sidKey = String(idInt)
                 let isAlreadyCached = (allExistingLayoutPaths[sidKey] != nil) || (cachedShowBySSID[sidKey]?.has_seat_snapshot == true)
+                if isAlreadyCached {
+                    preExistingSet.insert(sidKey)
+                }
+
                 if skipCached && isAlreadyCached {
                     skippedCount += 1
+                    if loggedCachedLines < maxCachedLogLines {
+                        if let cachedRec = cachedShowBySSID[sidKey] {
+                            appendLog("⏭️ [CACHED] SSID \(sidKey) • [\(cachedRec.date)] \(cachedRec.cinema) • \(cachedRec.show_time) — \(cachedRec.movie)")
+                        } else {
+                            appendLog("⏭️ [CACHED] SSID \(sidKey) (already saved on disk)")
+                        }
+                        loggedCachedLines += 1
+                    }
                 } else {
                     toFetch.append(sidKey)
                 }
             }
 
+            if skippedCount > maxCachedLogLines {
+                appendLog("⏭️ [CACHED] ...and \(skippedCount - maxCachedLogLines) more cached SSID(s) skipped")
+            }
+
             let rangeDesc = ssids.count == 1 ? "SSID \(ssids[0])" : "\(ssids.count) SSIDs (\(ssids.first!) → \(ssids.last!))"
-            appendLog("[SSID-SCAN] Starting scan for \(rangeDesc) | To fetch: \(toFetch.count) | Cached skipped: \(skippedCount)")
+            appendLog("[SSID-SCAN] \(rangeDesc) | To fetch: \(toFetch.count) | [CACHED] skipped: \(skippedCount)")
 
             if toFetch.isEmpty {
-                statusBanner = "✅ All \(skippedCount) SSIDs are already cached!"
-                appendLog("✅ [SSID-SCAN] Nothing new to fetch — all \(skippedCount) SSIDs already exist in local cache.")
+                statusBanner = "✅ All \(skippedCount) SSIDs are [CACHED]!"
+                appendLog("✅ [SSID-SCAN] Nothing new to fetch — all \(skippedCount) SSIDs are already [CACHED].")
                 AudioServicesPlaySystemSound(1104)
                 let latestCachedDate = ssids.reversed().compactMap { cachedShowBySSID[String($0)]?.date }.first
                 onComplete(latestCachedDate)
@@ -243,7 +262,8 @@ final class QFXScraperEngine: ObservableObject {
                 }
             }
 
-            var fetchedCount = 0
+            var newSavedCount = 0
+            var updatedCachedCount = 0
             var emptyOrMissingCount = 0
             var touchedDates = Set<String>()
             var stateCacheByDate: [String: [String: ShowRecord]] = [:]
@@ -254,7 +274,7 @@ final class QFXScraperEngine: ObservableObject {
             for chunkStart in stride(from: 0, to: toFetch.count, by: batchSize) {
                 if Task.isCancelled { return }
                 let chunk = Array(toFetch[chunkStart..<min(chunkStart + batchSize, toFetch.count)])
-                statusBanner = "🎯 SSID \(chunk.first ?? "") • \(completedCount + 1)–\(min(completedCount + chunk.count, toFetch.count))/\(toFetch.count) (\(skippedCount) cached)"
+                statusBanner = "🎯 SSID \(chunk.first ?? "") • \(completedCount + 1)–\(min(completedCount + chunk.count, toFetch.count))/\(toFetch.count) (\(newSavedCount) new, \(skippedCount) cached)"
 
                 await withTaskGroup(of: (String, [String: Any]?, [String: Any]?).self) { group in
                     for (offset, sidKey) in chunk.enumerated() {
@@ -271,12 +291,14 @@ final class QFXScraperEngine: ObservableObject {
 
                     for await (sidKey, rawLayout, rawDetails) in group {
                         completedCount += 1
+                        let wasCached = preExistingSet.contains(sidKey)
 
                         guard let layoutObj = unwrapPayload(rawLayout),
                               let records = layoutObj["Records"] as? [[String: Any]],
                               !records.isEmpty else {
                             emptyOrMissingCount += 1
-                            appendLog("⚪ [\(completedCount)/\(toFetch.count)] SSID \(sidKey): No seat records (empty / inactive)")
+                            let prefix = wasCached ? "[CACHED • EMPTY]" : "[EMPTY]"
+                            appendLog("⚪ [\(completedCount)/\(toFetch.count)] \(prefix) SSID \(sidKey): No seat records")
                             continue
                         }
 
@@ -288,15 +310,21 @@ final class QFXScraperEngine: ObservableObject {
                             layoutPayload: layoutObj,
                             detailsPayload: detailsObj,
                             existingRecord: prev,
+                            wasCached: wasCached,
                             cinemaLookup: cinemaLookup,
                             fallbackDate: fallbackDate
                         )
 
                         if applySeatPlan(layoutObj, to: &record) {
-                            fetchedCount += 1
                             let showDate = record.date.isEmpty ? fallbackDate : record.date
                             record.date = showDate
                             touchedDates.insert(showDate)
+
+                            if wasCached {
+                                updatedCachedCount += 1
+                            } else {
+                                newSavedCount += 1
+                            }
 
                             // Save seat layout/<date>/<city>/<cinema>/<hall>/<time>(<ss_id>)_<movie>.json
                             if let snap = record.transient_snapshot, !snap.isEmpty {
@@ -336,10 +364,11 @@ final class QFXScraperEngine: ObservableObject {
                             }
                             stateCacheByDate[showDate]?[sidKey] = record
 
-                            appendLog("✅ [\(completedCount)/\(toFetch.count)] SSID \(sidKey) • [\(showDate)] \(record.cinema) • \(record.hall) • \(record.show_time) — \(record.movie) (\(record.sold)/\(record.capacity), NPR \(QFXHelpers.fmtNp(record.gross_npr)))")
+                            let statusTag = wasCached ? "♻️ [CACHED • UPDATED]" : "🆕 [NEW]"
+                            appendLog("\(statusTag) [\(completedCount)/\(toFetch.count)] SSID \(sidKey) • [\(showDate)] \(record.cinema) • \(record.hall) • \(record.show_time) — \(record.movie) (\(record.sold)/\(record.capacity), NPR \(QFXHelpers.fmtNp(record.gross_npr)))")
                         } else {
                             emptyOrMissingCount += 1
-                            appendLog("⚪ [\(completedCount)/\(toFetch.count)] SSID \(sidKey): No valid seats")
+                            appendLog("⚪ [\(completedCount)/\(toFetch.count)] [EMPTY] SSID \(sidKey): No valid seats")
                         }
                     }
                 }
@@ -360,7 +389,8 @@ final class QFXScraperEngine: ObservableObject {
             }
 
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(tStart))
-            appendLog("🏁 [SSID-SCAN] Done in \(elapsed)s! Saved: \(fetchedCount) • Cached skipped: \(skippedCount) • Empty/Missing: \(emptyOrMissingCount)")
+            let updatedPart = updatedCachedCount > 0 ? " • [CACHED UPDATED]: \(updatedCachedCount)" : ""
+            appendLog("🏁 [SSID-SCAN] Done in \(elapsed)s! [NEW]: \(newSavedCount) • [CACHED SKIPPED]: \(skippedCount)\(updatedPart) • Empty/Missing: \(emptyOrMissingCount)")
 
             AudioServicesPlaySystemSound(1104)
             let targetNavDate = touchedDates.sorted(by: >).first
@@ -403,6 +433,7 @@ final class QFXScraperEngine: ObservableObject {
         layoutPayload: [String: Any],
         detailsPayload: [String: Any]?,
         existingRecord: ShowRecord?,
+        wasCached: Bool,
         cinemaLookup: [String: (name: String, city: String)],
         fallbackDate: String
     ) -> ShowRecord {
@@ -454,7 +485,7 @@ final class QFXScraperEngine: ObservableObject {
             ss_id: ssId,
             cinema_id: cinemaId,
             screen_id: screenId,
-            is_new: existingRecord == nil,
+            is_new: !wasCached,
             city: city,
             cinema: cinema,
             hall: hall,
