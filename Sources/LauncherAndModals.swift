@@ -9,6 +9,7 @@ struct LauncherView: View {
     let driveLastSync: String
     let onOpenCalendar: () -> Void
     let onFullScan: () -> Void
+    let onOpenSSIDScan: () -> Void
     let onOpenDashboard: () -> Void
     let onOpenAnalytics: () -> Void
     let onOpenDriveSync: () -> Void
@@ -87,6 +88,16 @@ struct LauncherView: View {
                         action: {
                             isDateFieldFocused = false
                             onFullScan()
+                        }
+                    )
+
+                    ActionCardButton(
+                        title: "🎯 Scan by SSID",
+                        subtitle: "Fetch single ss_id or range (e.g. 206000-206400), skipping cached SSIDs",
+                        color: Color(hex: "#D97706"),
+                        action: {
+                            isDateFieldFocused = false
+                            onOpenSSIDScan()
                         }
                     )
 
@@ -179,6 +190,132 @@ struct LauncherView: View {
             result.append(ch)
         }
         return result
+    }
+}
+
+struct ScanBySSIDModalView: View {
+    let defaultDate: String
+    let onStartScan: (_ ssids: [Int], _ skipCached: Bool) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("qfx_last_ssid_input") private var ssidInput: String = ""
+    @AppStorage("qfx_ssid_skip_cached") private var skipCached: Bool = true
+    @FocusState private var isInputFocused: Bool
+
+    var body: some View {
+        let parsedIDs = QFXScraperEngine.parseSSIDInput(ssidInput)
+
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Enter Show Schedule ID (ss_id) or Range")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundColor(.white)
+
+                    Text("Supports a single ID (e.g. 206400), an ascending or descending range (e.g. 206000-206400 or 206400-206000), or comma-separated values.")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+
+                    HStack(spacing: 8) {
+                        TextField("e.g. 206000-206400", text: $ssidInput)
+                            .font(.system(size: 15, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                            .keyboardType(.numbersAndPunctuation)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .focused($isInputFocused)
+
+                        if !ssidInput.isEmpty {
+                            Button {
+                                ssidInput = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundColor(Color(hex: "#9CA3AF"))
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 44)
+                    .background(Color(hex: "#1F2937"))
+                    .cornerRadius(9)
+
+                    if !ssidInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if parsedIDs.isEmpty {
+                            Text("⚠️ Invalid format. Use numbers or ranges like 206000-206100.")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(Color(hex: "#F87171"))
+                        } else if parsedIDs.count == 1 {
+                            Text("✓ Ready to scan 1 SSID: \(parsedIDs[0])")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(Color(hex: "#34D399"))
+                        } else {
+                            Text("✓ Ready to scan \(QFXHelpers.fmtNp(parsedIDs.count)) SSIDs (\(parsedIDs.first!) → \(parsedIDs.last!))")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(Color(hex: "#34D399"))
+                        }
+                    }
+                }
+                .padding(12)
+                .background(Color(hex: "#131926"))
+                .cornerRadius(12)
+
+                Toggle(isOn: $skipCached) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Skip already-cached SSIDs")
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundColor(.white)
+                        Text("Skips any ss_id that already has a saved seat layout snapshot on disk")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
+                    }
+                }
+                .tint(Color(hex: "#D97706"))
+                .padding(12)
+                .background(Color(hex: "#131926"))
+                .cornerRadius(12)
+
+                Button {
+                    guard !parsedIDs.isEmpty else { return }
+                    isInputFocused = false
+                    dismiss()
+                    onStartScan(parsedIDs, skipCached)
+                } label: {
+                    Text(parsedIDs.count > 1 ? "🎯 Start Range Scan (\(QFXHelpers.fmtNp(parsedIDs.count)) SSIDs)" : "🎯 Start SSID Scan")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(parsedIDs.isEmpty ? Color(hex: "#374151") : Color(hex: "#D97706"))
+                        .cornerRadius(11)
+                }
+                .disabled(parsedIDs.isEmpty)
+
+                Spacer()
+            }
+            .padding(16)
+            .background(Color(hex: "#0B0F17").ignoresSafeArea())
+            .navigationTitle("Scan by SSID")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Cancel") {
+                        isInputFocused = false
+                        dismiss()
+                    }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        isInputFocused = false
+                    }
+                    .font(.system(size: 15, weight: .bold))
+                }
+            }
+            .onAppear {
+                isInputFocused = true
+            }
+        }
     }
 }
 
