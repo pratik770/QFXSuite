@@ -198,7 +198,11 @@ struct DashboardView: View {
                     case 2:
                         groupedCinemasList(shows: shows)
                     default:
-                        groupedShowsByCinemaList(shows: shows)
+                        if sortMode == 4 || sortMode == 5 {
+                            flatShowsBySSIDList(shows: shows)
+                        } else {
+                            groupedShowsByCinemaList(shows: shows)
+                        }
                     }
                 }
             }
@@ -234,8 +238,14 @@ struct DashboardView: View {
                         Button(sortMode == 1 ? "✓ Gross (High → Low)" : "Gross (High → Low)") { sortMode = 1 }
                         Button(sortMode == 2 ? "✓ Occupancy % (High → Low)" : "Occupancy % (High → Low)") { sortMode = 2 }
                         Button(sortMode == 3 ? "✓ Tickets Sold (High → Low)" : "Tickets Sold (High → Low)") { sortMode = 3 }
-                        Button(sortMode == 4 ? "✓ SSID (Low → High)" : "SSID (Low → High)") { sortMode = 4 }
-                        Button(sortMode == 5 ? "✓ SSID (High → Low)" : "SSID (High → Low)") { sortMode = 5 }
+                        Button(sortMode == 4 ? "✓ SSID Only (201, 202, 203…)" : "SSID Only (201, 202, 203…)") {
+                            sortMode = 4
+                            selectedTab = 3
+                        }
+                        Button(sortMode == 5 ? "✓ SSID Only (High → Low)" : "SSID Only (High → Low)") {
+                            sortMode = 5
+                            selectedTab = 3
+                        }
                     }
 
                     Section("Data") {
@@ -350,7 +360,7 @@ struct DashboardView: View {
                         if isExp {
                             let subShows = sortShowRecords(grouped[item.key] ?? [])
                             ForEach(subShows) { s in
-                                showDetailRow(s)
+                                showDetailRow(s, includeCinema: false)
                             }
                         }
                     }
@@ -383,7 +393,7 @@ struct DashboardView: View {
                         if isExp {
                             let subShows = sortShowRecords(grouped[item.key] ?? [])
                             ForEach(subShows) { s in
-                                showDetailRow(s)
+                                showDetailRow(s, includeCinema: true)
                             }
                         }
                     }
@@ -418,7 +428,7 @@ struct DashboardView: View {
                         if isExp {
                             let subShows = sortShowRecords(grouped[item.key] ?? [])
                             ForEach(subShows) { s in
-                                showDetailRow(s)
+                                showDetailRow(s, includeCinema: false)
                             }
                         }
                     }
@@ -452,7 +462,37 @@ struct DashboardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - Tab 3: Shows Grouped by Cinema
+    // MARK: - Tab 3 (Flat SSID-Only Mode): Un-grouped Strict SSID Order
+    @ViewBuilder
+    private func flatShowsBySSIDList(shows: [ShowRecord]) -> some View {
+        let sortedList = sortShowRecords(shows)
+
+        ScrollView {
+            LazyVStack(spacing: 6) {
+                HStack {
+                    Text(sortMode == 4 ? "Sorted by SSID Only (Low → High)" : "Sorted by SSID Only (High → Low)")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(Color(hex: "#60A5FA"))
+                    Spacer()
+                    Text("\(QFXHelpers.fmtNp(sortedList.count)) shows")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                }
+                .padding(.vertical, 5)
+                .padding(.horizontal, 10)
+                .background(Color(hex: "#131926"))
+                .cornerRadius(8)
+
+                ForEach(sortedList) { s in
+                    showDetailRow(s, includeCinema: true)
+                }
+            }
+            .padding(.bottom, 14)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    // MARK: - Tab 3 (Default Mode): Shows Grouped by Cinema
     @ViewBuilder
     private func groupedShowsByCinemaList(shows: [ShowRecord]) -> some View {
         let grouped = Dictionary(grouping: shows) {
@@ -463,14 +503,6 @@ struct DashboardView: View {
                 let ga = (grouped[a] ?? []).reduce(0.0) { $0 + $1.gross_npr }
                 let gb = (grouped[b] ?? []).reduce(0.0) { $0 + $1.gross_npr }
                 return ga > gb
-            } else if sortMode == 4 {
-                let minA = (grouped[a] ?? []).compactMap { Int($0.ss_id) }.min() ?? Int.max
-                let minB = (grouped[b] ?? []).compactMap { Int($0.ss_id) }.min() ?? Int.max
-                if minA != minB { return minA < minB }
-            } else if sortMode == 5 {
-                let maxA = (grouped[a] ?? []).compactMap { Int($0.ss_id) }.max() ?? Int.min
-                let maxB = (grouped[b] ?? []).compactMap { Int($0.ss_id) }.max() ?? Int.min
-                if maxA != maxB { return maxA > maxB }
             }
             return a < b
         }
@@ -509,7 +541,7 @@ struct DashboardView: View {
 
                         if !isCollapsed {
                             ForEach(list) { s in
-                                showDetailRow(s)
+                                showDetailRow(s, includeCinema: false)
                             }
                         }
                     }
@@ -521,22 +553,34 @@ struct DashboardView: View {
     }
 
     @ViewBuilder
-    private func showDetailRow(_ s: ShowRecord) -> some View {
+    private func showDetailRow(_ s: ShowRecord, includeCinema: Bool) -> some View {
         let started = Self.checkShowStarted(dateStr: s.date, timeStr: s.show_time)
         Button {
             isSearchFocused = false
             onSelectShow(s)
         } label: {
             VStack(alignment: .leading, spacing: 3) {
-                Text("\(s.date) • \(s.hall) • \(s.show_time) — \(s.movie)\(s.has_seat_snapshot ? " [SNAP]" : "")")
-                    .font(.system(size: 12.5, weight: .bold))
-                    .foregroundColor(.white)
-                    .multilineTextAlignment(.leading)
+                if includeCinema {
+                    Text("ID:\(s.ss_id) • \(s.cinema) (\(s.city)) — \(s.movie)\(s.has_seat_snapshot ? " [SNAP]" : "")")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .multilineTextAlignment(.leading)
 
-                Text("\(started ? "[STARTED]" : "[UPCOMING]") ID:\(s.ss_id) • \(QFXHelpers.fmtNp(s.sold))/\(QFXHelpers.fmtNp(s.capacity)) (\(String(format: "%.1f", s.occupancy_pct))%) • BO:\(s.boxoffice_sold) ONL:\(s.online_sold) | NPR \(QFXHelpers.fmtNp(s.gross_npr))")
-                    .font(.system(size: 11))
-                    .foregroundColor(Color(hex: "#9CA3AF"))
-                    .multilineTextAlignment(.leading)
+                    Text("\(started ? "[STARTED]" : "[UPCOMING]") \(s.date) • \(s.hall) • \(s.show_time) • \(QFXHelpers.fmtNp(s.sold))/\(QFXHelpers.fmtNp(s.capacity)) (\(String(format: "%.1f", s.occupancy_pct))%) • BO:\(s.boxoffice_sold) ONL:\(s.online_sold) | NPR \(QFXHelpers.fmtNp(s.gross_npr))")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                        .multilineTextAlignment(.leading)
+                } else {
+                    Text("\(s.date) • \(s.hall) • \(s.show_time) — \(s.movie)\(s.has_seat_snapshot ? " [SNAP]" : "")")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .multilineTextAlignment(.leading)
+
+                    Text("\(started ? "[STARTED]" : "[UPCOMING]") ID:\(s.ss_id) • \(QFXHelpers.fmtNp(s.sold))/\(QFXHelpers.fmtNp(s.capacity)) (\(String(format: "%.1f", s.occupancy_pct))%) • BO:\(s.boxoffice_sold) ONL:\(s.online_sold) | NPR \(QFXHelpers.fmtNp(s.gross_npr))")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                        .multilineTextAlignment(.leading)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
@@ -707,7 +751,7 @@ struct DashboardView: View {
             ""
         ]
         for s in shows {
-            lines.append("• \(s.cinema) | \(s.hall) | \(s.show_time) | \(s.movie): \(s.sold)/\(s.capacity) (NPR \(QFXHelpers.fmtNp(s.gross_npr)))")
+            lines.append("• ID:\(s.ss_id) | \(s.cinema) | \(s.hall) | \(s.show_time) | \(s.movie): \(s.sold)/\(s.capacity) (NPR \(QFXHelpers.fmtNp(s.gross_npr)))")
         }
         UIPasteboard.general.string = lines.joined(separator: "\n")
         copiedBanner = true
