@@ -28,6 +28,7 @@ struct RootContainerView: View {
     @State private var targetDate: String = QFXHelpers.todayString()
     @State private var path: [AppRoute] = []
     @State private var showCalendar = false
+    @State private var showSSIDModal = false
     @State private var showDriveSyncSheet = false
     @State private var showCopyPicker = false
     @State private var showURLPrompt = false
@@ -66,6 +67,9 @@ struct RootContainerView: View {
                                 }
                                 path.append(.dashboard(initialDate: doneDate))
                             }
+                        },
+                        onOpenSSIDScan: {
+                            showSSIDModal = true
                         },
                         onOpenDashboard: {
                             let resolvedDate = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
@@ -156,6 +160,20 @@ struct RootContainerView: View {
             .sheet(isPresented: $showCalendar) {
                 CalendarModalView(selectedDate: $targetDate, cachedDates: storage.availableDates)
                     .presentationDetents([.medium])
+            }
+            .sheet(isPresented: $showSSIDModal) {
+                ScanBySSIDModalView(defaultDate: targetDate.count == 10 ? targetDate : QFXHelpers.todayString()) { ssids, skipCached in
+                    let fallback = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
+                    scraper.runSSIDScan(ssids: ssids, skipCached: skipCached, fallbackDate: fallback) { doneDate in
+                        if autoSyncAfterFullScan && driveSync.hasCredentials {
+                            driveSync.startIncrementalSync()
+                        }
+                        if let navDate = doneDate {
+                            path.append(.dashboard(initialDate: navDate))
+                        }
+                    }
+                }
+                .presentationDetents([.medium])
             }
             .sheet(isPresented: $showDriveSyncSheet) {
                 GoogleDriveSyncSheet()
