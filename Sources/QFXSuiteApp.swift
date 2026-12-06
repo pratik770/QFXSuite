@@ -26,6 +26,7 @@ struct RootContainerView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var targetDate: String = QFXHelpers.todayString()
+    @State private var rangeEndDate: String? = nil
     @State private var path: [AppRoute] = []
     @State private var showCalendar = false
     @State private var showSSIDModal = false
@@ -46,6 +47,7 @@ struct RootContainerView: View {
                 } else {
                     LauncherView(
                         targetDate: $targetDate,
+                        rangeEndDate: $rangeEndDate,
                         cachedShowCount: storage.cachedShowsList.count,
                         cachedDateCount: storage.availableDates.count,
                         lastFullScanTimestamp: lastFullScanTimestamp,
@@ -58,21 +60,32 @@ struct RootContainerView: View {
                             }
                         },
                         onFullScan: {
-                            let resolvedDate = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
-                            if targetDate != resolvedDate { targetDate = resolvedDate }
-                            scraper.runScan(targetDate: resolvedDate, optimized: false) { doneDate in
+                            let resolvedStart = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
+                            if targetDate != resolvedStart { targetDate = resolvedStart }
+
+                            let scanDates: [String] = {
+                                if let end = rangeEndDate, end.count == 10, end != resolvedStart {
+                                    return QFXScraperEngine.expandDateRange(start: resolvedStart, end: end)
+                                }
+                                return [resolvedStart]
+                            }()
+
+                            scraper.runDateRangeScan(dates: scanDates, optimized: false) { completedDates in
                                 lastFullScanTimestamp = Date().timeIntervalSince1970
                                 if autoSyncAfterFullScan && driveSync.hasCredentials {
                                     driveSync.startIncrementalSync()
                                 }
-                                path.append(.dashboard(initialDate: doneDate))
+                                let navDate = completedDates.count > 1 ? "ALL" : (completedDates.last ?? resolvedStart)
+                                path.append(.dashboard(initialDate: navDate))
                             }
                         },
                         onOpenSSIDScan: {
                             showSSIDModal = true
                         },
                         onOpenDashboard: {
-                            let resolvedDate = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
+                            let resolvedDate = (rangeEndDate != nil)
+                                ? "ALL"
+                                : (targetDate.count == 10 ? targetDate : QFXHelpers.todayString())
                             path.append(.dashboard(initialDate: resolvedDate))
                         },
                         onOpenAnalytics: {
@@ -158,8 +171,13 @@ struct RootContainerView: View {
                 }
             }
             .sheet(isPresented: $showCalendar) {
-                CalendarModalView(selectedDate: $targetDate, cachedDates: storage.availableDates)
-                    .presentationDetents([.medium])
+                CalendarModalView(
+                    selectedDate: $targetDate,
+                    rangeEndDate: $rangeEndDate,
+                    cachedDates: storage.availableDates,
+                    allowRangeOption: true
+                )
+                .presentationDetents([.medium, .large])
             }
             .sheet(isPresented: $showSSIDModal) {
                 ScanBySSIDModalView(defaultDate: targetDate.count == 10 ? targetDate : QFXHelpers.todayString()) { ssids, skipCached in
