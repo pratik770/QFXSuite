@@ -130,6 +130,357 @@ final class QFXScraperEngine: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
+    // MARK: - SSID Input Parser (Single, Ascending/Descending Ranges, Comma-Separated)
+    static func parseSSIDInput(_ raw: String) -> [Int] {
+        var orderedUnique: [Int] = []
+        var seen = Set<Int>()
+
+        let tokens = raw
+            .replacingOccurrences(of: "\n", with: ",")
+            .replacingOccurrences(of: ";", with: ",")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        for token in tokens {
+            let cleaned = token
+                .replacingOccurrences(of: "–", with: "-")
+                .replacingOccurrences(of: "—", with: "-")
+                .replacingOccurrences(of: "..", with: "-")
+
+            if cleaned.contains("-") {
+                let parts = cleaned.split(separator: "-").map { $0.trimmingCharacters(in: .whitespaces) }
+                if parts.count == 2, let start = Int(parts[0]), let end = Int(parts[1]), start > 0, end > 0 {
+                    if start <= end {
+                        for id in start...end where !seen.contains(id) {
+                            seen.insert(id)
+                            orderedUnique.append(id)
+                        }
+                    } else {
+                        for id in stride(from: start, through: end, by: -1) where !seen.contains(id) {
+                            seen.insert(id)
+                            orderedUnique.append(id)
+                        }
+                    }
+                }
+            } else if let single = Int(cleaned), single > 0, !seen.contains(single) {
+                seen.insert(single)
+                orderedUnique.append(single)
+            }
+        }
+        return orderedUnique
+    }
+
+    // MARK: - Scan by SSID (Single or Range with Cached SSID Skipping)
+    func runSSIDScan(
+        ssids: [Int],
+        skipCached: Bool = true,
+        fallbackDate: String,
+        onComplete: @escaping (String?) -> Void
+    ) {
+        guard !isScanning, !ssids.isEmpty else { return }
+        isScanning = true
+        logs.removeAll()
+        statusBanner = "⏳ SSID Scan: Initializing QFX session..."
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        scanTask = Task {
+            let tStart = Date()
+            defer {
+                UIApplication.shared.isIdleTimerDisabled = false
+                isScanning = false
+            }
+
+            let storage = QFXStorage.shared
+            await storage.refreshCache()
+
+            // Build lookup of already cached SSIDs (both seat layout JSONs and state JSON records)
+            var allExistingLayoutPaths = storage.allCachedSeatLayoutIDs()
+            var cachedShowBySSID: [String: ShowRecord] = [:]
+            for rec in storage.cachedShowsList {
+                cachedShowBySSID[rec.ss_id] = rec
+            }
+
+            var toFetch: [String] = []
+            var skippedCount = 0
+
+            for idInt in ssids {
+                let sidKey = String(idInt)
+                let isAlreadyCached = (allExistingLayoutPaths[sidKey] != nil) || (cachedShowBySSID[sidKey]?.has_seat_snapshot == true)
+                if skipCached && isAlreadyCached {
+                    skippedCount += 1
+                } else {
+                    toFetch.append(sidKey)
+                }
+            }
+
+            let rangeDesc = ssids.count == 1 ? "SSID \(ssids[0])" : "\(ssids.count) SSIDs (\(ssids.first!) → \(ssids.last!))"
+            appendLog("[SSID-SCAN] Starting scan for \(rangeDesc) | To fetch: \(toFetch.count) | Cached skipped: \(skippedCount)")
+
+            if toFetch.isEmpty {
+                statusBanner = "✅ All \(skippedCount) SSIDs are already cached!"
+                appendLog("✅ [SSID-SCAN] Nothing new to fetch — all \(skippedCount) SSIDs already exist in local cache.")
+                AudioServicesPlaySystemSound(1104)
+                let latestCachedDate = ssids.reversed().compactMap { cachedShowBySSID[String($0)]?.date }.first
+                onComplete(latestCachedDate)
+                return
+            }
+
+            await webSession.ensureSessionReady()
+            let token = await webSession.extractToken()
+
+            // Fetch cinemas map so cinema_id -> cinema_name & city_name can be resolved if needed
+            var cinemaLookup: [String: (name: String, city: String)] = [:]
+            if let cinemasPayload = try? await webSession.fetchJSON(url: QFXConfig.cinemasURL, token: token),
+               let cinemaRecords = cinemasPayload["Records"] as? [[String: Any]] {
+                for c in cinemaRecords {
+                    let cid = c["cinema_id"] != nil ? "\(c["cinema_id"]!)" : ""
+                    let cname = extractEnglishName(c, key: "cinema_name", fallback: (c["cine_name"] as? String) ?? "")
+                    let city = (c["city_name"] as? String) ?? ""
+                    if !cid.isEmpty {
+                        cinemaLookup[cid] = (cname, city)
+                    }
+                }
+            }
+
+            var fetchedCount = 0
+            var emptyOrMissingCount = 0
+            var touchedDates = Set<String>()
+            var stateCacheByDate: [String: [String: ShowRecord]] = [:]
+
+            let batchSize = QFXConfig.batchConcurrency
+            var completedCount = 0
+
+            for chunkStart in stride(from: 0, to: toFetch.count, by: batchSize) {
+                if Task.isCancelled { return }
+                let chunk = Array(toFetch[chunkStart..<min(chunkStart + batchSize, toFetch.count)])
+                statusBanner = "🎯 SSID \(chunk.first ?? "") • \(completedCount + 1)–\(min(completedCount + chunk.count, toFetch.count))/\(toFetch.count) (\(skippedCount) cached)"
+
+                await withTaskGroup(of: (String, [String: Any]?, [String: Any]?).self) { group in
+                    for (offset, sidKey) in chunk.enumerated() {
+                        group.addTask {
+                            try? await Task.sleep(nanoseconds: UInt64(offset) * 120_000_000)
+                            let layoutURL = "\(QFXConfig.seatLayoutURL)/\(sidKey)"
+                            let detailsURL = "\(QFXConfig.scheduleDetailsURL)/\(sidKey)"
+                            async let layoutTask = try? self.webSession.fetchJSON(url: layoutURL, token: token)
+                            async let detailsTask = try? self.webSession.fetchJSON(url: detailsURL, token: token)
+                            let (layoutPayload, detailsPayload) = await (layoutTask, detailsTask)
+                            return (sidKey, layoutPayload, detailsPayload)
+                        }
+                    }
+
+                    for await (sidKey, rawLayout, rawDetails) in group {
+                        completedCount += 1
+
+                        guard let layoutObj = unwrapPayload(rawLayout),
+                              let records = layoutObj["Records"] as? [[String: Any]],
+                              !records.isEmpty else {
+                            emptyOrMissingCount += 1
+                            appendLog("⚪ [\(completedCount)/\(toFetch.count)] SSID \(sidKey): No seat records (empty / inactive)")
+                            continue
+                        }
+
+                        let detailsObj = unwrapPayload(rawDetails)
+                        let prev = cachedShowBySSID[sidKey]
+
+                        var record = buildShowRecordFromSSID(
+                            ssId: sidKey,
+                            layoutPayload: layoutObj,
+                            detailsPayload: detailsObj,
+                            existingRecord: prev,
+                            cinemaLookup: cinemaLookup,
+                            fallbackDate: fallbackDate
+                        )
+
+                        if applySeatPlan(layoutObj, to: &record) {
+                            fetchedCount += 1
+                            let showDate = record.date.isEmpty ? fallbackDate : record.date
+                            record.date = showDate
+                            touchedDates.insert(showDate)
+
+                            // Save seat layout/<date>/<city>/<cinema>/<hall>/<time>(<ss_id>)_<movie>.json
+                            if let snap = record.transient_snapshot, !snap.isEmpty {
+                                let targetFile = storage.seatLayoutURL(for: record)
+                                if let old = allExistingLayoutPaths[sidKey], old.path != targetFile.path {
+                                    try? FileManager.default.removeItem(at: old)
+                                }
+                                let filePayload = SeatLayoutFile(
+                                    ss_id: record.ss_id,
+                                    cinema_id: record.cinema_id,
+                                    screen_id: record.screen_id,
+                                    date: record.date,
+                                    city: record.city,
+                                    cinema: record.cinema,
+                                    hall: record.hall,
+                                    movie: record.movie,
+                                    format: record.format,
+                                    show_time: record.show_time,
+                                    capacity: record.capacity,
+                                    sold: record.sold,
+                                    boxoffice_sold: record.boxoffice_sold,
+                                    online_sold: record.online_sold,
+                                    gross_npr: record.gross_npr,
+                                    net_npr: record.net_npr,
+                                    channel_counts: record.channel_counts,
+                                    channel_breakdown: record.channel_breakdown,
+                                    snapshot_saved_at: record.snapshot_saved_at,
+                                    seat_snapshot: snap
+                                )
+                                try? storage.atomicWriteJSON(filePayload, to: targetFile)
+                                allExistingLayoutPaths[sidKey] = targetFile
+                            }
+
+                            // Stage into daily state dictionary
+                            if stateCacheByDate[showDate] == nil {
+                                stateCacheByDate[showDate] = storage.loadDailyState(date: showDate)
+                            }
+                            stateCacheByDate[showDate]?[sidKey] = record
+
+                            appendLog("✅ [\(completedCount)/\(toFetch.count)] SSID \(sidKey) • [\(showDate)] \(record.cinema) • \(record.hall) • \(record.show_time) — \(record.movie) (\(record.sold)/\(record.capacity), NPR \(QFXHelpers.fmtNp(record.gross_npr)))")
+                        } else {
+                            emptyOrMissingCount += 1
+                            appendLog("⚪ [\(completedCount)/\(toFetch.count)] SSID \(sidKey): No valid seats")
+                        }
+                    }
+                }
+            }
+
+            // Persist all touched dates' state JSONs and daily CSVs
+            if !touchedDates.isEmpty {
+                statusBanner = "💾 Saving \(touchedDates.count) date(s) to state & CSVs..."
+                for d in touchedDates.sorted() {
+                    if let dayDict = stateCacheByDate[d] {
+                        let stateURL = storage.exportURL(category: "state", filename: "qfxb_state_\(d).json")
+                        try? storage.atomicWriteJSON(dayDict, to: stateURL)
+                        storage.regenerateDailyCSVs(targetDate: d, showsDict: dayDict)
+                    }
+                }
+                storage.invalidateLocalIndex()
+                await storage.refreshCache(force: true)
+            }
+
+            let elapsed = String(format: "%.1f", Date().timeIntervalSince(tStart))
+            appendLog("🏁 [SSID-SCAN] Done in \(elapsed)s! Saved: \(fetchedCount) • Cached skipped: \(skippedCount) • Empty/Missing: \(emptyOrMissingCount)")
+
+            AudioServicesPlaySystemSound(1104)
+            let targetNavDate = touchedDates.sorted(by: >).first
+                ?? ssids.reversed().compactMap { cachedShowBySSID[String($0)]?.date }.first
+            if let navDate = targetNavDate {
+                lastCompletedDate = navDate
+            }
+            onComplete(targetNavDate)
+        }
+    }
+
+    private func unwrapPayload(_ raw: [String: Any]?) -> [String: Any]? {
+        guard let raw else { return nil }
+        if let inner = raw["data"] as? [String: Any] {
+            return inner
+        }
+        if let recDict = raw["Records"] as? [String: Any] {
+            return recDict
+        }
+        return raw
+    }
+
+    private func firstString(in dicts: [[String: Any]?], keys: [String]) -> String {
+        for dict in dicts {
+            guard let dict else { continue }
+            for key in keys {
+                if let val = dict[key] {
+                    let s = "\(val)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !s.isEmpty && s != "<null>" && s != "null" {
+                        return s
+                    }
+                }
+            }
+        }
+        return ""
+    }
+
+    private func buildShowRecordFromSSID(
+        ssId: String,
+        layoutPayload: [String: Any],
+        detailsPayload: [String: Any]?,
+        existingRecord: ShowRecord?,
+        cinemaLookup: [String: (name: String, city: String)],
+        fallbackDate: String
+    ) -> ShowRecord {
+        let records = layoutPayload["Records"] as? [[String: Any]] ?? []
+        let firstSeat = records.first
+        let detailRecs = detailsPayload?["Records"] as? [[String: Any]]
+        let firstDetail = detailRecs?.first
+        let sources: [[String: Any]?] = [detailsPayload, firstDetail, layoutPayload, firstSeat]
+
+        let rawDate = firstString(in: sources, keys: ["ss_start_date", "show_date", "date", "ss_date"])
+        let parsedDate = rawDate.count >= 10 ? String(rawDate.prefix(10)) : (existingRecord?.date ?? fallbackDate)
+
+        let cinemaId = firstString(in: sources, keys: ["cinema_id", "sl_cinema_id", "cine_id"]).isEmpty
+            ? (existingRecord?.cinema_id ?? "")
+            : firstString(in: sources, keys: ["cinema_id", "sl_cinema_id", "cine_id"])
+
+        let screenId = firstString(in: sources, keys: ["screen_id", "sl_screen_id"]).isEmpty
+            ? (existingRecord?.screen_id ?? "")
+            : firstString(in: sources, keys: ["screen_id", "sl_screen_id"])
+
+        var city = firstString(in: sources, keys: ["city_name", "city"])
+        if city.isEmpty, let mapped = cinemaLookup[cinemaId], !mapped.city.isEmpty {
+            city = mapped.city
+        }
+        if city.isEmpty { city = existingRecord?.city ?? "Unknown" }
+
+        var cinema = firstString(in: sources, keys: ["cinema_name", "cine_name", "cinema"])
+        if cinema.isEmpty, let mapped = cinemaLookup[cinemaId], !mapped.name.isEmpty {
+            cinema = mapped.name
+        }
+        if cinema.isEmpty { cinema = existingRecord?.cinema ?? "Unknown" }
+
+        let rawHall = firstString(in: sources, keys: ["screen_name", "hall_name", "hall"])
+        let hall = !rawHall.isEmpty
+            ? QFXHelpers.normalizeHall(rawHall)
+            : (existingRecord?.hall.isEmpty == false ? existingRecord!.hall : (screenId.isEmpty ? "Hall" : "SCREEN \(screenId)"))
+
+        let rawMovie = firstString(in: sources, keys: ["movie_title", "movie_name", "movie", "title"])
+        let movie = !rawMovie.isEmpty ? rawMovie : (existingRecord?.movie ?? "SSID_\(ssId)")
+
+        let rawFormat = firstString(in: sources, keys: ["mf_name", "format", "movie_format"])
+        let format = !rawFormat.isEmpty ? rawFormat : (existingRecord?.format ?? "")
+
+        let rawTime = firstString(in: sources, keys: ["ss_start_show_time", "show_time", "start_time", "time"])
+        let showTime = !rawTime.isEmpty ? rawTime : (existingRecord?.show_time ?? "")
+
+        return ShowRecord(
+            date: parsedDate,
+            ss_id: ssId,
+            cinema_id: cinemaId,
+            screen_id: screenId,
+            is_new: existingRecord == nil,
+            city: city,
+            cinema: cinema,
+            hall: hall,
+            movie: movie,
+            format: format,
+            show_time: showTime,
+            capacity: existingRecord?.capacity ?? 0,
+            sold: existingRecord?.sold ?? 0,
+            boxoffice_sold: existingRecord?.boxoffice_sold ?? 0,
+            online_sold: existingRecord?.online_sold ?? 0,
+            other_sold: existingRecord?.other_sold ?? 0,
+            boxoffice_gross: existingRecord?.boxoffice_gross ?? 0,
+            online_gross: existingRecord?.online_gross ?? 0,
+            channel_counts: existingRecord?.channel_counts ?? [:],
+            channel_gross: existingRecord?.channel_gross ?? [:],
+            channel_breakdown: existingRecord?.channel_breakdown ?? "",
+            has_seat_snapshot: true,
+            snapshot_saved_at: existingRecord?.snapshot_saved_at ?? "",
+            ticket_prices: existingRecord?.ticket_prices ?? "",
+            gross_npr: existingRecord?.gross_npr ?? 0,
+            net_npr: existingRecord?.net_npr ?? 0,
+            occupancy_pct: existingRecord?.occupancy_pct ?? 0,
+            discovery_url: "\(QFXConfig.seatLayoutURL)/\(ssId)"
+        )
+    }
+
     func runScan(targetDate: String, optimized: Bool, onComplete: @escaping (String) -> Void) {
         guard !isScanning else { return }
         isScanning = true
@@ -226,6 +577,8 @@ final class QFXScraperEngine: ObservableObject {
                             let reserved = (s["reserved_seats"] as? Int) ?? 0
                             let apiSold = booked + reserved
 
+                            let cinemaId = s["cinema_id"] != nil ? "\(s["cinema_id"]!)" : (prev?.cinema_id ?? "")
+                            let screenId = s["screen_id"] != nil ? "\(s["screen_id"]!)" : (prev?.screen_id ?? "")
                             let cinemaName = extractEnglishName(s, key: "cinema_name", fallback: (s["cine_name"] as? String) ?? prev?.cinema ?? "")
                             let hallName = QFXHelpers.normalizeHall((s["screen_name"] as? String) ?? prev?.hall ?? "Screen_\(s["screen_id"] ?? "")")
                             let movieTitle = ((s["movie_title"] as? String) ?? prev?.movie ?? "Movie_\(movieId)").trimmingCharacters(in: .whitespaces)
@@ -241,6 +594,8 @@ final class QFXScraperEngine: ObservableObject {
                             discoveredShows[sidKey] = ShowRecord(
                                 date: targetDate,
                                 ss_id: sidKey,
+                                cinema_id: cinemaId,
+                                screen_id: screenId,
                                 is_new: isNew,
                                 city: cityName,
                                 cinema: cinemaName,
@@ -418,6 +773,17 @@ final class QFXScraperEngine: ObservableObject {
             ))
         }
 
+        if let firstSeat = realSeats.first {
+            if info.cinema_id.isEmpty, let cid = firstSeat["cinema_id"] ?? firstSeat["sl_cinema_id"] {
+                let s = "\(cid)".trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty && s != "<null>" { info.cinema_id = s }
+            }
+            if info.screen_id.isEmpty, let sid = firstSeat["screen_id"] ?? firstSeat["sl_screen_id"] {
+                let s = "\(sid)".trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty && s != "<null>" { info.screen_id = s }
+            }
+        }
+
         info.capacity = realSeats.count
         if soldSeats >= info.sold {
             info.sold = soldSeats
@@ -454,7 +820,8 @@ final class QFXScraperEngine: ObservableObject {
                     try? FileManager.default.removeItem(at: old)
                 }
                 let filePayload = SeatLayoutFile(
-                    ss_id: show.ss_id, date: show.date, city: show.city, cinema: show.cinema,
+                    ss_id: show.ss_id, cinema_id: show.cinema_id, screen_id: show.screen_id,
+                    date: show.date, city: show.city, cinema: show.cinema,
                     hall: show.hall, movie: show.movie, format: show.format, show_time: show.show_time,
                     capacity: show.capacity, sold: show.sold, boxoffice_sold: show.boxoffice_sold,
                     online_sold: show.online_sold, gross_npr: show.gross_npr, net_npr: show.net_npr,
@@ -472,84 +839,7 @@ final class QFXScraperEngine: ObservableObject {
         let linksURL = storage.exportURL(category: "links", filename: "qfxb_links_\(targetDate).txt")
         try? storage.atomicWriteText(linkLines.joined(separator: "\n"), to: linksURL)
 
-        let sortedShows = showsDict.values.sorted { ($0.city, $0.cinema, $0.hall, $0.show_time) < ($1.city, $1.cinema, $1.hall, $1.show_time) }
-        var showsCSV = "date,ss_id,is_new,city,cinema,hall,movie,format,show_time,ticket_prices,sold,boxoffice_sold,online_sold,channel_breakdown,capacity,occupancy_pct,gross_npr,net_npr\n"
-        for r in sortedShows {
-            let row = [
-                r.date, r.ss_id, "\(r.is_new)", csvEsc(r.city), csvEsc(r.cinema), csvEsc(r.hall),
-                csvEsc(r.movie), csvEsc(r.format), csvEsc(r.show_time), csvEsc(r.ticket_prices),
-                "\(r.sold)", "\(r.boxoffice_sold)", "\(r.online_sold)", csvEsc(r.channel_breakdown),
-                "\(r.capacity)", "\(r.occupancy_pct)", "\(r.gross_npr)", "\(r.net_npr)"
-            ].joined(separator: ",")
-            showsCSV += row + "\n"
-        }
-        try? storage.atomicWriteText(showsCSV, to: storage.exportURL(category: "shows", filename: "qfxb_shows_\(targetDate).csv"))
-
-        struct HallAgg { var shows = 0, sold = 0, bo = 0, onl = 0, cap = 0; var gross = 0.0, net = 0.0 }
-        var hallStats: [String: (city: String, cinema: String, hall: String, st: HallAgg)] = [:]
-        for r in sortedShows {
-            let k = "\(r.city)|\(r.cinema)|\(r.hall)"
-            var entry = hallStats[k, default: (r.city, r.cinema, r.hall, HallAgg())]
-            entry.st.shows += 1; entry.st.sold += r.sold; entry.st.bo += r.boxoffice_sold
-            entry.st.onl += r.online_sold; entry.st.cap += r.capacity; entry.st.gross += r.gross_npr; entry.st.net += r.net_npr
-            hallStats[k] = entry
-        }
-        var summaryCSV = "Date,City,Cinema,Hall,Shows,Tickets_Sold,BoxOffice_Sold,Online_Sold,Total_Capacity,Occupancy_Pct,Gross_NPR,Net_NPR\n"
-        for k in hallStats.keys.sorted() {
-            let e = hallStats[k]!
-            let occ = e.st.cap > 0 ? String(format: "%.2f", Double(e.st.sold) / Double(e.st.cap) * 100) : "0.0"
-            summaryCSV += [targetDate, csvEsc(e.city), csvEsc(e.cinema), csvEsc(e.hall), "\(e.st.shows)", "\(e.st.sold)", "\(e.st.bo)", "\(e.st.onl)", "\(e.st.cap)", occ, String(format: "%.2f", e.st.gross), String(format: "%.2f", e.st.net)].joined(separator: ",") + "\n"
-        }
-        try? storage.atomicWriteText(summaryCSV, to: storage.exportURL(category: "summary", filename: "qfxb_summary_\(targetDate).csv"))
-
-        var movieStats: [String: HallAgg] = [:]
-        for r in sortedShows {
-            var st = movieStats[r.movie, default: HallAgg()]
-            st.shows += 1; st.sold += r.sold; st.bo += r.boxoffice_sold; st.onl += r.online_sold
-            st.cap += r.capacity; st.gross += r.gross_npr; st.net += r.net_npr
-            movieStats[r.movie] = st
-        }
-        let rankedMovies = movieStats.sorted { $0.value.gross != $1.value.gross ? $0.value.gross > $1.value.gross : $0.value.sold > $1.value.sold }
-        var moviesCSV = "Date,Rank,Movie,Shows,Tickets_Sold,BoxOffice_Sold,Online_Sold,Total_Capacity,Occupancy_Pct,Gross_NPR,Net_NPR\n"
-        for (idx, (title, mv)) in rankedMovies.enumerated() {
-            let occ = mv.cap > 0 ? String(format: "%.2f", Double(mv.sold) / Double(mv.cap) * 100) : "0.0"
-            moviesCSV += [targetDate, "\(idx + 1)", csvEsc(title), "\(mv.shows)", "\(mv.sold)", "\(mv.bo)", "\(mv.onl)", "\(mv.cap)", occ, String(format: "%.2f", mv.gross), String(format: "%.2f", mv.net)].joined(separator: ",") + "\n"
-        }
-        try? storage.atomicWriteText(moviesCSV, to: storage.exportURL(category: "movies", filename: "qfxb_movies_\(targetDate).csv"))
-
-        var cmcCSV = "Date,City,City_Total_Tickets,City_Total_Gross_NPR,Movie,Movie_City_Tickets,Movie_City_Gross_NPR,Cinema,Shows,Tickets_Sold,BoxOffice_Sold,Online_Sold,Total_Capacity,Occupancy_Pct,Gross_NPR,Net_NPR\n"
-        let byCity = Dictionary(grouping: sortedShows) { $0.city }
-        for (cityName, cityRows) in byCity.sorted(by: { $0.value.reduce(0) { $0 + $1.gross_npr } > $1.value.reduce(0) { $0 + $1.gross_npr } }) {
-            let cSold = cityRows.reduce(0) { $0 + $1.sold }
-            let cGross = cityRows.reduce(0.0) { $0 + $1.gross_npr }
-            let byMovie = Dictionary(grouping: cityRows) { $0.movie }
-            for (movieName, movieRows) in byMovie.sorted(by: { $0.value.reduce(0) { $0 + $1.gross_npr } > $1.value.reduce(0) { $0 + $1.gross_npr } }) {
-                let mSold = movieRows.reduce(0) { $0 + $1.sold }
-                let mGross = movieRows.reduce(0.0) { $0 + $1.gross_npr }
-                let byCinema = Dictionary(grouping: movieRows) { $0.cinema }
-                for (cinemaName, cinRows) in byCinema.sorted(by: { $0.value.reduce(0) { $0 + $1.gross_npr } > $1.value.reduce(0) { $0 + $1.gross_npr } }) {
-                    let cinSold = cinRows.reduce(0) { $0 + $1.sold }
-                    let cinBO = cinRows.reduce(0) { $0 + $1.boxoffice_sold }
-                    let cinONL = cinRows.reduce(0) { $0 + $1.online_sold }
-                    let cinCap = cinRows.reduce(0) { $0 + $1.capacity }
-                    let cinGross = cinRows.reduce(0.0) { $0 + $1.gross_npr }
-                    let cinNet = cinRows.reduce(0.0) { $0 + $1.net_npr }
-                    let occ = cinCap > 0 ? String(format: "%.2f", Double(cinSold) / Double(cinCap) * 100) : "0.0"
-                    cmcCSV += [
-                        targetDate, csvEsc(cityName), "\(cSold)", String(format: "%.2f", cGross),
-                        csvEsc(movieName), "\(mSold)", String(format: "%.2f", mGross),
-                        csvEsc(cinemaName), "\(cinRows.count)", "\(cinSold)", "\(cinBO)", "\(cinONL)",
-                        "\(cinCap)", occ, String(format: "%.2f", cinGross), String(format: "%.2f", cinNet)
-                    ].joined(separator: ",") + "\n"
-                }
-            }
-        }
-        try? storage.atomicWriteText(cmcCSV, to: storage.exportURL(category: "city_movie_cinema", filename: "qfxb_city_movie_cinema_\(targetDate).csv"))
-    }
-
-    private func csvEsc(_ s: String) -> String {
-        let escaped = s.replacingOccurrences(of: "\"", with: "\"\"")
-        return "\"\(escaped)\""
+        storage.regenerateDailyCSVs(targetDate: targetDate, showsDict: showsDict)
     }
 
     private func appendLog(_ line: String) {
