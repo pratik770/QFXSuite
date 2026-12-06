@@ -130,6 +130,34 @@ final class QFXScraperEngine: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
+    // MARK: - Date Range Expander (YYYY-MM-DD start..end)
+    static func expandDateRange(start: String, end: String) -> [String] {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+
+        guard let d1 = df.date(from: String(start.prefix(10))) else {
+            return start.count == 10 ? [start] : [QFXHelpers.todayString()]
+        }
+        guard let d2 = df.date(from: String(end.prefix(10))) else {
+            return [df.string(from: d1)]
+        }
+
+        let low = min(d1, d2)
+        let high = max(d1, d2)
+        let cal = Calendar.current
+        var dates: [String] = []
+        var cursor = low
+        var safety = 0
+        while cursor <= high && safety < 366 {
+            dates.append(df.string(from: cursor))
+            guard let next = cal.date(byAdding: .day, value: 1, to: cursor) else { break }
+            cursor = next
+            safety += 1
+        }
+        return dates.isEmpty ? [df.string(from: low)] : dates
+    }
+
     // MARK: - SSID Input Parser (Single, Ascending/Descending Ranges, Comma-Separated)
     static func parseSSIDInput(_ raw: String) -> [Int] {
         var orderedUnique: [Int] = []
@@ -194,7 +222,6 @@ final class QFXScraperEngine: ObservableObject {
             let storage = QFXStorage.shared
             await storage.refreshCache()
 
-            // Build lookup of already cached SSIDs (both seat layout JSONs and state JSON records)
             var allExistingLayoutPaths = storage.allCachedSeatLayoutIDs()
             var cachedShowBySSID: [String: ShowRecord] = [:]
             for rec in storage.cachedShowsList {
@@ -248,7 +275,6 @@ final class QFXScraperEngine: ObservableObject {
             await webSession.ensureSessionReady()
             let token = await webSession.extractToken()
 
-            // Fetch cinemas map so cinema_id -> cinema_name & city_name can be resolved if needed
             var cinemaLookup: [String: (name: String, city: String)] = [:]
             if let cinemasPayload = try? await webSession.fetchJSON(url: QFXConfig.cinemasURL, token: token),
                let cinemaRecords = cinemasPayload["Records"] as? [[String: Any]] {
@@ -326,7 +352,6 @@ final class QFXScraperEngine: ObservableObject {
                                 newSavedCount += 1
                             }
 
-                            // Save seat layout/<date>/<city>/<cinema>/<hall>/<time>(<ss_id>)_<movie>.json
                             if let snap = record.transient_snapshot, !snap.isEmpty {
                                 let targetFile = storage.seatLayoutURL(for: record)
                                 if let old = allExistingLayoutPaths[sidKey], old.path != targetFile.path {
@@ -358,7 +383,6 @@ final class QFXScraperEngine: ObservableObject {
                                 allExistingLayoutPaths[sidKey] = targetFile
                             }
 
-                            // Stage into daily state dictionary
                             if stateCacheByDate[showDate] == nil {
                                 stateCacheByDate[showDate] = storage.loadDailyState(date: showDate)
                             }
@@ -374,7 +398,6 @@ final class QFXScraperEngine: ObservableObject {
                 }
             }
 
-            // Persist all touched dates' state JSONs and daily CSVs
             if !touchedDates.isEmpty {
                 statusBanner = "💾 Saving \(touchedDates.count) date(s) to state & CSVs..."
                 for d in touchedDates.sorted() {
@@ -399,6 +422,247 @@ final class QFXScraperEngine: ObservableObject {
                 lastCompletedDate = navDate
             }
             onComplete(targetNavDate)
+        }
+    }
+
+    // MARK: - Single Date Full/Optimized Scan
+    func runScan(targetDate: String, optimized: Bool, onComplete: @escaping (String) -> Void) {
+        runDateRangeScan(dates: [targetDate], optimized: optimized) { completedDates in
+            onComplete(completedDates.last ?? targetDate)
+        }
+    }
+
+    // MARK: - Multi-Date Full/Optimized Scan (Supports Single Date or Calendar Date Range)
+    func runDateRangeScan(dates: [String], optimized: Bool, onComplete: @escaping ([String]) -> Void) {
+        let validDates = dates.filter { $0.count == 10 }
+        guard !isScanning, !validDates.isEmpty else { return }
+        isScanning = true
+        logs.removeAll()
+        let modeLabel = optimized ? "Optimized Scan" : "Full Scan"
+        statusBanner = "⏳ \(modeLabel): Initializing QFX session..."
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        scanTask = Task {
+            let tStart = Date()
+            defer {
+                UIApplication.shared.isIdleTimerDisabled = false
+                isScanning = false
+            }
+
+            let storage = QFXStorage.shared
+            await webSession.ensureSessionReady()
+            let token = await webSession.extractToken()
+
+            if validDates.count > 1 {
+                appendLog("📅 [QFXB] Multi-day \(modeLabel): \(validDates.first!) → \(validDates.last!) (\(validDates.count) days)")
+            }
+
+            do {
+                statusBanner = "📡 Fetching QFX cities & cinemas..."
+                let cinemasPayload = try await webSession.fetchJSON(url: QFXConfig.cinemasURL, token: token)
+                let cinemaRecords = cinemasPayload["Records"] as? [[String: Any]] ?? []
+
+                var cities: [Int: String] = [:]
+                for c in cinemaRecords {
+                    if let cid = c["city_id"] as? Int {
+                        cities[cid] = (c["city_name"] as? String) ?? "City_\(cid)"
+                    }
+                }
+                let sortedCities = cities.sorted { $0.value < $1.value }
+
+                var completedDates: [String] = []
+                var grandTotalSold = 0
+                var grandTotalCap = 0
+                var grandLiveCount = 0
+
+                for (dayIdx, targetDate) in validDates.enumerated() {
+                    if Task.isCancelled { return }
+                    let dayPrefix = validDates.count > 1 ? "[Day \(dayIdx + 1)/\(validDates.count) • \(targetDate)] " : ""
+
+                    let savedShows = storage.loadDailyState(date: targetDate)
+                    var existingLayoutPaths = storage.indexSeatLayoutIDs(for: targetDate)
+                    var discoveredShows = savedShows
+                    var linkLogLines: [String] = []
+                    var fetchedLiveCount = 0
+
+                    appendLog("\(dayPrefix)[QFXB] Initializing \(modeLabel) for \(targetDate) (cached: \(savedShows.count), seat files: \(existingLayoutPaths.count))...")
+                    appendLog("\(dayPrefix)[QFXB] Scanning \(sortedCities.count) cities across \(cinemaRecords.count) cinemas...")
+
+                    var sn = 0
+                    for (idx, (cityId, cityName)) in sortedCities.enumerated() {
+                        if Task.isCancelled { return }
+                        statusBanner = "🔎 \(dayPrefix)City \(idx + 1)/\(sortedCities.count) (\(cityName))..."
+                        try? await Task.sleep(nanoseconds: optimized ? 250_000_000 : 350_000_000)
+
+                        let nsURL = "\(QFXConfig.nowShowingURL)?city_id=\(cityId)"
+                        guard let nsPayload = try? await webSession.fetchJSON(url: nsURL, token: token) else {
+                            continue
+                        }
+
+                        var movieList: [[String: Any]] = []
+                        if let recDict = nsPayload["Records"] as? [String: Any], let dataArr = recDict["data"] as? [[String: Any]] {
+                            movieList = dataArr
+                        } else if let recArr = nsPayload["Records"] as? [[String: Any]] {
+                            movieList = recArr
+                        }
+
+                        let movieIds = Array(Set(movieList.compactMap { $0["movie_id"] as? Int })).sorted()
+
+                        for movieId in movieIds {
+                            if Task.isCancelled { return }
+                            try? await Task.sleep(nanoseconds: optimized ? 200_000_000 : 300_000_000)
+
+                            let showsURL = "\(QFXConfig.movieShowsURL)/\(movieId)?fromDate=\(targetDate)&city_id=\(cityId)"
+                            guard let showsPayload = try? await webSession.fetchJSON(url: showsURL, token: token) else {
+                                continue
+                            }
+
+                            var showList: [[String: Any]] = []
+                            if let recDict = showsPayload["Records"] as? [String: Any], let dataArr = recDict["data"] as? [[String: Any]] {
+                                showList = dataArr
+                            } else if let recArr = showsPayload["Records"] as? [[String: Any]] {
+                                showList = recArr
+                            }
+
+                            for s in showList {
+                                guard let ssIdVal = s["ss_id"] else { continue }
+                                let sidKey = "\(ssIdVal)"
+                                let startDate = String(((s["ss_start_date"] as? String) ?? targetDate).prefix(10))
+                                guard startDate == targetDate else { continue }
+
+                                let isNew = savedShows[sidKey] == nil
+                                let prev = discoveredShows[sidKey]
+
+                                let booked = (s["booked_seats"] as? Int) ?? 0
+                                let reserved = (s["reserved_seats"] as? Int) ?? 0
+                                let apiSold = booked + reserved
+
+                                let cinemaId = s["cinema_id"] != nil ? "\(s["cinema_id"]!)" : (prev?.cinema_id ?? "")
+                                let screenId = s["screen_id"] != nil ? "\(s["screen_id"]!)" : (prev?.screen_id ?? "")
+                                let cinemaName = extractEnglishName(s, key: "cinema_name", fallback: (s["cine_name"] as? String) ?? prev?.cinema ?? "")
+                                let hallName = QFXHelpers.normalizeHall((s["screen_name"] as? String) ?? prev?.hall ?? "Screen_\(s["screen_id"] ?? "")")
+                                let movieTitle = ((s["movie_title"] as? String) ?? prev?.movie ?? "Movie_\(movieId)").trimmingCharacters(in: .whitespaces)
+                                let showTime = (s["ss_start_show_time"] as? String) ?? prev?.show_time ?? ""
+                                let cap = max((s["screen_total_seats"] as? Int) ?? 0, prev?.capacity ?? 0)
+                                let sold = max(apiSold, prev?.sold ?? 0)
+
+                                sn += 1
+                                let entry = "(\(sn).)\(isNew ? " [NEW]" : "") (\(cityName)) (\(movieTitle)) (\(cinemaName)) (\(showTime)) (\(hallName)) (\(showsURL))"
+                                linkLogLines.append(entry)
+                                appendLog(entry)
+
+                                discoveredShows[sidKey] = ShowRecord(
+                                    date: targetDate,
+                                    ss_id: sidKey,
+                                    cinema_id: cinemaId,
+                                    screen_id: screenId,
+                                    is_new: isNew,
+                                    city: cityName,
+                                    cinema: cinemaName,
+                                    hall: hallName,
+                                    movie: movieTitle,
+                                    format: (s["mf_name"] as? String) ?? prev?.format ?? "",
+                                    show_time: showTime,
+                                    capacity: cap,
+                                    sold: sold,
+                                    boxoffice_sold: prev?.boxoffice_sold ?? 0,
+                                    online_sold: prev?.online_sold ?? 0,
+                                    other_sold: prev?.other_sold ?? 0,
+                                    boxoffice_gross: prev?.boxoffice_gross ?? 0,
+                                    online_gross: prev?.online_gross ?? 0,
+                                    channel_counts: prev?.channel_counts ?? [:],
+                                    channel_gross: prev?.channel_gross ?? [:],
+                                    channel_breakdown: prev?.channel_breakdown ?? "",
+                                    has_seat_snapshot: (existingLayoutPaths[sidKey] != nil) || (prev?.has_seat_snapshot ?? false),
+                                    snapshot_saved_at: prev?.snapshot_saved_at ?? "",
+                                    ticket_prices: prev?.ticket_prices ?? "",
+                                    gross_npr: prev?.gross_npr ?? 0,
+                                    net_npr: prev?.net_npr ?? 0,
+                                    occupancy_pct: cap > 0 ? (Double(sold) / Double(cap) * 1000).rounded() / 10 : 0,
+                                    discovery_url: showsURL
+                                )
+                            }
+                        }
+                    }
+
+                    let orderedKeys = discoveredShows.keys.sorted { k1, k2 in
+                        let a = discoveredShows[k1]!, b = discoveredShows[k2]!
+                        return (a.city, a.cinema, a.hall, a.show_time) < (b.city, b.cinema, b.hall, b.show_time)
+                    }
+
+                    let scanNow = Date()
+                    var toFetch: [String] = []
+                    var skippedCount = 0
+
+                    for sidKey in orderedKeys {
+                        let info = discoveredShows[sidKey]!
+                        let hasValidCache = (existingLayoutPaths[sidKey] != nil) || info.has_seat_snapshot
+                        if optimized && hasValidCache && QFXHelpers.isShowFinalized(dateStr: targetDate, timeStr: info.show_time, now: scanNow) {
+                            skippedCount += 1
+                        } else {
+                            toFetch.append(sidKey)
+                        }
+                    }
+
+                    appendLog("\(dayPrefix)[QFXB] Batched fetch for \(toFetch.count)/\(orderedKeys.count) shows (\(skippedCount) cached skipped)...")
+
+                    let batchSize = QFXConfig.batchConcurrency
+                    var completedCount = 0
+                    for chunkStart in stride(from: 0, to: toFetch.count, by: batchSize) {
+                        if Task.isCancelled { return }
+                        let chunk = Array(toFetch[chunkStart..<min(chunkStart + batchSize, toFetch.count)])
+                        let sampleCinema = discoveredShows[chunk[0]]?.cinema ?? ""
+                        statusBanner = optimized
+                            ? "⚡ \(dayPrefix)\(completedCount + 1)–\(min(completedCount + chunk.count, toFetch.count))/\(toFetch.count) (\(skippedCount) cached) • \(sampleCinema)"
+                            : "🎟️ \(dayPrefix)\(completedCount + 1)–\(min(completedCount + chunk.count, toFetch.count))/\(toFetch.count) • \(sampleCinema)"
+
+                        await withTaskGroup(of: (String, [String: Any]?).self) { group in
+                            for (offset, sidKey) in chunk.enumerated() {
+                                group.addTask {
+                                    try? await Task.sleep(nanoseconds: UInt64(offset) * 120_000_000)
+                                    let url = "\(QFXConfig.seatLayoutURL)/\(sidKey)"
+                                    let payload = try? await self.webSession.fetchJSON(url: url, token: token)
+                                    return (sidKey, payload)
+                                }
+                            }
+
+                            for await (sidKey, payload) in group {
+                                completedCount += 1
+                                guard var info = discoveredShows[sidKey] else { continue }
+                                if let layoutPayload = payload, applySeatPlan(layoutPayload, to: &info) {
+                                    fetchedLiveCount += 1
+                                }
+                                discoveredShows[sidKey] = info
+                            }
+                        }
+                    }
+
+                    statusBanner = "💾 \(dayPrefix)Saving reports..."
+                    saveAllExports(targetDate: targetDate, showsDict: discoveredShows, linkLines: linkLogLines, existingPaths: &existingLayoutPaths)
+
+                    let daySold = discoveredShows.values.reduce(0) { $0 + $1.sold }
+                    let dayCap = discoveredShows.values.reduce(0) { $0 + $1.capacity }
+                    grandTotalSold += daySold
+                    grandTotalCap += dayCap
+                    grandLiveCount += fetchedLiveCount
+                    completedDates.append(targetDate)
+                    lastCompletedDate = targetDate
+
+                    appendLog("✅ \(dayPrefix)\(targetDate) saved (\(daySold)/\(dayCap) tix, \(fetchedLiveCount) live)")
+                }
+
+                storage.invalidateLocalIndex()
+                await storage.refreshCache(force: true)
+
+                let elapsed = String(format: "%.1f", Date().timeIntervalSince(tStart))
+                appendLog("🏁 [QFXB] \(modeLabel) complete for \(completedDates.count) day(s) in \(elapsed)s! (\(grandTotalSold)/\(grandTotalCap) tix, \(grandLiveCount) live)")
+
+                AudioServicesPlaySystemSound(1104)
+                onComplete(completedDates)
+
+            } catch {
+                appendLog("❌ Scan failed: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -510,225 +774,6 @@ final class QFXScraperEngine: ObservableObject {
             occupancy_pct: existingRecord?.occupancy_pct ?? 0,
             discovery_url: "\(QFXConfig.seatLayoutURL)/\(ssId)"
         )
-    }
-
-    func runScan(targetDate: String, optimized: Bool, onComplete: @escaping (String) -> Void) {
-        guard !isScanning else { return }
-        isScanning = true
-        logs.removeAll()
-        let modeLabel = optimized ? "Optimized Scan" : "Full Scan"
-        statusBanner = "⏳ \(modeLabel): Initializing QFX session..."
-        UIApplication.shared.isIdleTimerDisabled = true
-
-        scanTask = Task {
-            let tStart = Date()
-            defer {
-                UIApplication.shared.isIdleTimerDisabled = false
-                isScanning = false
-            }
-
-            let storage = QFXStorage.shared
-            let savedShows = storage.loadDailyState(date: targetDate)
-            var existingLayoutPaths = storage.indexSeatLayoutIDs(for: targetDate)
-            var discoveredShows = savedShows
-            var failedFetches: [String] = []
-            var linkLogLines: [String] = []
-            var newShowsCount = 0
-            var fetchedLiveCount = 0
-
-            appendLog("[QFXB] Initializing \(modeLabel) for \(targetDate) (cached: \(savedShows.count), seat files: \(existingLayoutPaths.count))...")
-
-            await webSession.ensureSessionReady()
-            let token = await webSession.extractToken()
-
-            do {
-                statusBanner = "📡 Fetching QFX cities & cinemas..."
-                let cinemasPayload = try await webSession.fetchJSON(url: QFXConfig.cinemasURL, token: token)
-                let cinemaRecords = cinemasPayload["Records"] as? [[String: Any]] ?? []
-
-                var cities: [Int: String] = [:]
-                for c in cinemaRecords {
-                    if let cid = c["city_id"] as? Int {
-                        cities[cid] = (c["city_name"] as? String) ?? "City_\(cid)"
-                    }
-                }
-
-                let sortedCities = cities.sorted { $0.value < $1.value }
-                appendLog("[QFXB] Scanning \(sortedCities.count) cities across \(cinemaRecords.count) cinemas (\(modeLabel))...")
-
-                var sn = 0
-                for (idx, (cityId, cityName)) in sortedCities.enumerated() {
-                    if Task.isCancelled { return }
-                    statusBanner = "🔎 [\(modeLabel)] City \(idx + 1)/\(sortedCities.count) (\(cityName))..."
-                    try? await Task.sleep(nanoseconds: optimized ? 250_000_000 : 350_000_000)
-
-                    let nsURL = "\(QFXConfig.nowShowingURL)?city_id=\(cityId)"
-                    guard let nsPayload = try? await webSession.fetchJSON(url: nsURL, token: token) else {
-                        failedFetches.append("now-showing city=\(cityName)")
-                        continue
-                    }
-
-                    var movieList: [[String: Any]] = []
-                    if let recDict = nsPayload["Records"] as? [String: Any], let dataArr = recDict["data"] as? [[String: Any]] {
-                        movieList = dataArr
-                    } else if let recArr = nsPayload["Records"] as? [[String: Any]] {
-                        movieList = recArr
-                    }
-
-                    let movieIds = Array(Set(movieList.compactMap { $0["movie_id"] as? Int })).sorted()
-
-                    for movieId in movieIds {
-                        if Task.isCancelled { return }
-                        try? await Task.sleep(nanoseconds: optimized ? 200_000_000 : 300_000_000)
-
-                        let showsURL = "\(QFXConfig.movieShowsURL)/\(movieId)?fromDate=\(targetDate)&city_id=\(cityId)"
-                        guard let showsPayload = try? await webSession.fetchJSON(url: showsURL, token: token) else {
-                            failedFetches.append("movie-shows movie=\(movieId) city=\(cityName)")
-                            continue
-                        }
-
-                        var showList: [[String: Any]] = []
-                        if let recDict = showsPayload["Records"] as? [String: Any], let dataArr = recDict["data"] as? [[String: Any]] {
-                            showList = dataArr
-                        } else if let recArr = showsPayload["Records"] as? [[String: Any]] {
-                            showList = recArr
-                        }
-
-                        for s in showList {
-                            guard let ssIdVal = s["ss_id"] else { continue }
-                            let sidKey = "\(ssIdVal)"
-                            let startDate = String(((s["ss_start_date"] as? String) ?? targetDate).prefix(10))
-                            guard startDate == targetDate else { continue }
-
-                            let isNew = savedShows[sidKey] == nil
-                            if isNew { newShowsCount += 1 }
-                            let prev = discoveredShows[sidKey]
-
-                            let booked = (s["booked_seats"] as? Int) ?? 0
-                            let reserved = (s["reserved_seats"] as? Int) ?? 0
-                            let apiSold = booked + reserved
-
-                            let cinemaId = s["cinema_id"] != nil ? "\(s["cinema_id"]!)" : (prev?.cinema_id ?? "")
-                            let screenId = s["screen_id"] != nil ? "\(s["screen_id"]!)" : (prev?.screen_id ?? "")
-                            let cinemaName = extractEnglishName(s, key: "cinema_name", fallback: (s["cine_name"] as? String) ?? prev?.cinema ?? "")
-                            let hallName = QFXHelpers.normalizeHall((s["screen_name"] as? String) ?? prev?.hall ?? "Screen_\(s["screen_id"] ?? "")")
-                            let movieTitle = ((s["movie_title"] as? String) ?? prev?.movie ?? "Movie_\(movieId)").trimmingCharacters(in: .whitespaces)
-                            let showTime = (s["ss_start_show_time"] as? String) ?? prev?.show_time ?? ""
-                            let cap = max((s["screen_total_seats"] as? Int) ?? 0, prev?.capacity ?? 0)
-                            let sold = max(apiSold, prev?.sold ?? 0)
-
-                            sn += 1
-                            let entry = "(\(sn).)\(isNew ? " [NEW]" : "") (\(cityName)) (\(movieTitle)) (\(cinemaName)) (\(showTime)) (\(hallName)) (\(showsURL))"
-                            linkLogLines.append(entry)
-                            appendLog(entry)
-
-                            discoveredShows[sidKey] = ShowRecord(
-                                date: targetDate,
-                                ss_id: sidKey,
-                                cinema_id: cinemaId,
-                                screen_id: screenId,
-                                is_new: isNew,
-                                city: cityName,
-                                cinema: cinemaName,
-                                hall: hallName,
-                                movie: movieTitle,
-                                format: (s["mf_name"] as? String) ?? prev?.format ?? "",
-                                show_time: showTime,
-                                capacity: cap,
-                                sold: sold,
-                                boxoffice_sold: prev?.boxoffice_sold ?? 0,
-                                online_sold: prev?.online_sold ?? 0,
-                                other_sold: prev?.other_sold ?? 0,
-                                boxoffice_gross: prev?.boxoffice_gross ?? 0,
-                                online_gross: prev?.online_gross ?? 0,
-                                channel_counts: prev?.channel_counts ?? [:],
-                                channel_gross: prev?.channel_gross ?? [:],
-                                channel_breakdown: prev?.channel_breakdown ?? "",
-                                has_seat_snapshot: (existingLayoutPaths[sidKey] != nil) || (prev?.has_seat_snapshot ?? false),
-                                snapshot_saved_at: prev?.snapshot_saved_at ?? "",
-                                ticket_prices: prev?.ticket_prices ?? "",
-                                gross_npr: prev?.gross_npr ?? 0,
-                                net_npr: prev?.net_npr ?? 0,
-                                occupancy_pct: cap > 0 ? (Double(sold) / Double(cap) * 1000).rounded() / 10 : 0,
-                                discovery_url: showsURL
-                            )
-                        }
-                    }
-                }
-
-                let orderedKeys = discoveredShows.keys.sorted { k1, k2 in
-                    let a = discoveredShows[k1]!, b = discoveredShows[k2]!
-                    return (a.city, a.cinema, a.hall, a.show_time) < (b.city, b.cinema, b.hall, b.show_time)
-                }
-
-                let scanNow = Date()
-                var toFetch: [String] = []
-                var skippedCount = 0
-
-                for sidKey in orderedKeys {
-                    let info = discoveredShows[sidKey]!
-                    let hasValidCache = (existingLayoutPaths[sidKey] != nil) || info.has_seat_snapshot
-                    if optimized && hasValidCache && QFXHelpers.isShowFinalized(dateStr: targetDate, timeStr: info.show_time, now: scanNow) {
-                        skippedCount += 1
-                    } else {
-                        toFetch.append(sidKey)
-                    }
-                }
-
-                appendLog("[QFXB] \(modeLabel): Batched fetch for \(toFetch.count)/\(orderedKeys.count) shows (\(skippedCount) cached skipped)...")
-
-                let batchSize = QFXConfig.batchConcurrency
-                var completedCount = 0
-                for chunkStart in stride(from: 0, to: toFetch.count, by: batchSize) {
-                    if Task.isCancelled { return }
-                    let chunk = Array(toFetch[chunkStart..<min(chunkStart + batchSize, toFetch.count)])
-                    let sampleCinema = discoveredShows[chunk[0]]?.cinema ?? ""
-                    statusBanner = optimized
-                        ? "⚡ Fetching \(completedCount + 1)–\(min(completedCount + chunk.count, toFetch.count))/\(toFetch.count) (\(skippedCount) cached) • \(sampleCinema)"
-                        : "🎟️ Seat plans \(completedCount + 1)–\(min(completedCount + chunk.count, toFetch.count))/\(toFetch.count) • \(sampleCinema)"
-
-                    await withTaskGroup(of: (String, [String: Any]?).self) { group in
-                        for (offset, sidKey) in chunk.enumerated() {
-                            group.addTask {
-                                try? await Task.sleep(nanoseconds: UInt64(offset) * 120_000_000)
-                                let url = "\(QFXConfig.seatLayoutURL)/\(sidKey)"
-                                let payload = try? await self.webSession.fetchJSON(url: url, token: token)
-                                return (sidKey, payload)
-                            }
-                        }
-
-                        for await (sidKey, payload) in group {
-                            completedCount += 1
-                            guard var info = discoveredShows[sidKey] else { continue }
-                            if let layoutPayload = payload {
-                                if applySeatPlan(layoutPayload, to: &info) {
-                                    fetchedLiveCount += 1
-                                }
-                            } else {
-                                failedFetches.append("seat-layout ss_id=\(info.ss_id) (\(info.cinema) \(info.show_time))")
-                            }
-                            discoveredShows[sidKey] = info
-                        }
-                    }
-                }
-
-                statusBanner = "💾 Saving \(modeLabel) reports..."
-                saveAllExports(targetDate: targetDate, showsDict: discoveredShows, linkLines: linkLogLines, existingPaths: &existingLayoutPaths)
-                await storage.refreshCache(force: true)
-
-                let elapsed = String(format: "%.1f", Date().timeIntervalSince(tStart))
-                let totalSold = discoveredShows.values.reduce(0) { $0 + $1.sold }
-                let totalCap = discoveredShows.values.reduce(0) { $0 + $1.capacity }
-                appendLog("✅ [QFXB] \(modeLabel) complete in \(elapsed)s! (\(totalSold)/\(totalCap) tix, \(fetchedLiveCount) live, \(skippedCount) cached)")
-
-                AudioServicesPlaySystemSound(1104)
-                lastCompletedDate = targetDate
-                onComplete(targetDate)
-
-            } catch {
-                appendLog("❌ Scan failed: \(error.localizedDescription)")
-            }
-        }
     }
 
     private func extractEnglishName(_ item: [String: Any], key: String, fallback: String) -> String {
