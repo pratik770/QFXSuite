@@ -2,6 +2,7 @@ import SwiftUI
 
 struct LauncherView: View {
     @Binding var targetDate: String
+    @Binding var rangeEndDate: String?
     let cachedShowCount: Int
     let cachedDateCount: Int
     let lastFullScanTimestamp: TimeInterval
@@ -16,8 +17,19 @@ struct LauncherView: View {
 
     @FocusState private var isDateFieldFocused: Bool
 
+    private var activeRangeDates: [String] {
+        let start = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
+        if let end = rangeEndDate, end.count == 10, end != start {
+            return QFXScraperEngine.expandDateRange(start: start, end: end)
+        }
+        return [start]
+    }
+
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
+            let spanDates = activeRangeDates
+            let isMultiDay = spanDates.count > 1
+
             ScrollView {
                 VStack(spacing: 15) {
                     Spacer(minLength: 16)
@@ -25,55 +37,80 @@ struct LauncherView: View {
                         .font(.system(size: 24, weight: .bold))
                         .foregroundColor(Color(hex: "#F9FAFB"))
 
-                    Text("Select target date via calendar, run scan, or open dashboard & analytics")
+                    Text("Select target date or range via calendar, run scan, or open dashboard & analytics")
                         .font(.system(size: 13))
                         .foregroundColor(Color(hex: "#9CA3AF"))
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 16)
 
-                    HStack(spacing: 10) {
-                        Text("Target Date:")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(Color(hex: "#D1D5DB"))
+                    VStack(spacing: 8) {
+                        HStack(spacing: 10) {
+                            Text(isMultiDay ? "Start Date:" : "Target Date:")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(Color(hex: "#D1D5DB"))
 
-                        HStack(spacing: 4) {
-                            TextField("YYYY-MM-DD", text: $targetDate)
-                                .font(.system(size: 15, weight: .bold, design: .monospaced))
-                                .foregroundColor(.white)
-                                .keyboardType(.numberPad)
-                                .multilineTextAlignment(.center)
-                                .focused($isDateFieldFocused)
-                                .onChange(of: targetDate) { _, newValue in
-                                    let formatted = Self.formatDateInput(newValue)
-                                    if formatted != newValue {
-                                        targetDate = formatted
+                            HStack(spacing: 4) {
+                                TextField("YYYY-MM-DD", text: $targetDate)
+                                    .font(.system(size: 15, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .keyboardType(.numberPad)
+                                    .multilineTextAlignment(.center)
+                                    .focused($isDateFieldFocused)
+                                    .onChange(of: targetDate) { _, newValue in
+                                        let formatted = Self.formatDateInput(newValue)
+                                        if formatted != newValue {
+                                            targetDate = formatted
+                                        }
+                                    }
+
+                                if !targetDate.isEmpty {
+                                    Button {
+                                        targetDate = ""
+                                        rangeEndDate = nil
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 15))
+                                            .foregroundColor(Color(hex: "#9CA3AF"))
                                     }
                                 }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 8)
+                            .background(Color(hex: "#1F2937"))
+                            .cornerRadius(8)
 
-                            if !targetDate.isEmpty {
-                                Button {
-                                    targetDate = ""
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 15))
-                                        .foregroundColor(Color(hex: "#9CA3AF"))
-                                }
+                            Button {
+                                isDateFieldFocused = false
+                                onOpenCalendar()
+                            } label: {
+                                Text("📅")
+                                    .font(.system(size: 18))
+                                    .frame(width: 44, height: 38)
+                                    .background(Color(hex: "#2563EB"))
+                                    .cornerRadius(8)
                             }
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 8)
-                        .background(Color(hex: "#1F2937"))
-                        .cornerRadius(8)
 
-                        Button {
-                            isDateFieldFocused = false
-                            onOpenCalendar()
-                        } label: {
-                            Text("📅")
-                                .font(.system(size: 18))
-                                .frame(width: 44, height: 38)
-                                .background(Color(hex: "#2563EB"))
-                                .cornerRadius(8)
+                        if isMultiDay {
+                            HStack(spacing: 6) {
+                                Text("📆 Range: \(spanDates.first!) → \(spanDates.last!) (\(spanDates.count) days)")
+                                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(Color(hex: "#34D399"))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+
+                                Spacer()
+
+                                Button("Clear Range") {
+                                    rangeEndDate = nil
+                                }
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(Color(hex: "#FBBF24"))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color(hex: "#064E3B").opacity(0.45))
+                            .cornerRadius(7)
                         }
                     }
                     .padding(12)
@@ -81,9 +118,11 @@ struct LauncherView: View {
                     .cornerRadius(12)
 
                     ActionCardButton(
-                        title: "🔍 Run Full Scan",
+                        title: isMultiDay ? "🔍 Run Full Scan (\(spanDates.count) Days)" : "🔍 Run Full Scan",
                         trailingBadge: Self.formatLastDoneBadge(timestamp: lastFullScanTimestamp, now: context.date),
-                        subtitle: "Re-fetches all QFX shows, channels & seat plans from scratch for Target Date",
+                        subtitle: isMultiDay
+                            ? "Fetches all shows, channels & seat plans from \(spanDates.first!) to \(spanDates.last!)"
+                            : "Re-fetches all QFX shows, channels & seat plans from scratch for Target Date",
                         color: Color(hex: "#0F766E"),
                         action: {
                             isDateFieldFocused = false
@@ -806,16 +845,75 @@ struct MoviePickerModalView: View {
 
 struct CalendarModalView: View {
     @Binding var selectedDate: String
+    var rangeEndDate: Binding<String?>? = nil
     let cachedDates: Set<String>
     var allowAllOption: Bool = false
+    var allowRangeOption: Bool = false
     @Environment(\.dismiss) private var dismiss
 
     @State private var displayYear: Int = Calendar.current.component(.year, from: Date())
     @State private var displayMonth: Int = Calendar.current.component(.month, from: Date())
+    @State private var isRangeMode: Bool = false
+    @State private var tempStart: String = ""
+    @State private var tempEnd: String? = nil
+
     private let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 
+    private var computedRangeList: [String] {
+        guard !tempStart.isEmpty else { return [] }
+        if let end = tempEnd, !end.isEmpty {
+            return QFXScraperEngine.expandDateRange(start: tempStart, end: end)
+        }
+        return [tempStart]
+    }
+
     var body: some View {
-        VStack(spacing: 12) {
+        let rangeList = computedRangeList
+        let normalizedStart = rangeList.first ?? tempStart
+        let normalizedEnd = rangeList.count > 1 ? rangeList.last : nil
+
+        VStack(spacing: 10) {
+            if allowRangeOption {
+                Picker("Selection Mode", selection: $isRangeMode) {
+                    Text("Single Date").tag(false)
+                    Text("Date Range").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: isRangeMode) { _, enabled in
+                    if enabled {
+                        if tempStart.isEmpty || tempStart == "ALL" {
+                            tempStart = selectedDate.count == 10 ? selectedDate : QFXHelpers.todayString()
+                        }
+                        tempEnd = rangeEndDate?.wrappedValue
+                    } else {
+                        tempEnd = nil
+                    }
+                }
+            }
+
+            if isRangeMode {
+                HStack(spacing: 6) {
+                    if let endStr = normalizedEnd {
+                        Text("Range: \(normalizedStart) → \(endStr) (\(rangeList.count) days)")
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(Color(hex: "#34D399"))
+                    } else if !normalizedStart.isEmpty {
+                        Text("Start: \(normalizedStart) • Tap end date")
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(Color(hex: "#60A5FA"))
+                    } else {
+                        Text("Tap start date on calendar")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color(hex: "#1F2937"))
+                .cornerRadius(8)
+            }
+
             HStack {
                 Button("◀") { shiftMonth(-1) }
                     .frame(width: 38, height: 32)
@@ -843,20 +941,43 @@ struct CalendarModalView: View {
                         Color.clear.frame(height: 36)
                     } else {
                         let dStr = String(format: "%04d-%02d-%02d", displayYear, displayMonth, day)
-                        let isSel = dStr == selectedDate
                         let isCached = cachedDates.contains(dStr)
                         let isToday = dStr == QFXHelpers.todayString()
 
+                        let isEndpoint: Bool = {
+                            if isRangeMode {
+                                return dStr == normalizedStart || dStr == normalizedEnd
+                            }
+                            return dStr == selectedDate
+                        }()
+
+                        let isInMiddle: Bool = {
+                            guard isRangeMode, let endStr = normalizedEnd else { return false }
+                            return dStr > normalizedStart && dStr < endStr
+                        }()
+
+                        let cellBg: Color = {
+                            if isEndpoint { return Color(hex: "#2563EB") }
+                            if isInMiddle { return Color(hex: "#1D4ED8").opacity(0.55) }
+                            if isCached { return Color(hex: "#065F46") }
+                            return Color(hex: "#1F2937")
+                        }()
+
                         Button {
-                            selectedDate = dStr
-                            dismiss()
+                            if isRangeMode {
+                                handleRangeTap(dStr)
+                            } else {
+                                rangeEndDate?.wrappedValue = nil
+                                selectedDate = dStr
+                                dismiss()
+                            }
                         } label: {
                             Text(isCached ? "\(day)•" : "\(day)")
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundColor(.white)
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 36)
-                                .background(isSel ? Color(hex: "#2563EB") : (isCached ? Color(hex: "#065F46") : Color(hex: "#1F2937")))
+                                .background(cellBg)
                                 .cornerRadius(7)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 7)
@@ -872,29 +993,46 @@ struct CalendarModalView: View {
                 .foregroundColor(Color(hex: "#9CA3AF"))
 
             HStack(spacing: 8) {
-                if allowAllOption {
-                    Button("All Dates") {
-                        selectedDate = "ALL"
+                if isRangeMode {
+                    Button(rangeList.count > 1 ? "Apply Range (\(rangeList.count)d)" : "Apply Date") {
+                        let finalStart = normalizedStart.isEmpty ? QFXHelpers.todayString() : normalizedStart
+                        selectedDate = finalStart
+                        rangeEndDate?.wrappedValue = (normalizedEnd != nil && normalizedEnd != finalStart) ? normalizedEnd : nil
                         dismiss()
                     }
                     .font(.system(size: 13, weight: .bold))
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
                     .frame(height: 36)
-                    .background(selectedDate == "ALL" ? Color(hex: "#2563EB") : Color(hex: "#374151"))
+                    .background(Color(hex: "#2563EB"))
+                    .cornerRadius(8)
+                } else {
+                    if allowAllOption {
+                        Button("All Dates") {
+                            rangeEndDate?.wrappedValue = nil
+                            selectedDate = "ALL"
+                            dismiss()
+                        }
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
+                        .background(selectedDate == "ALL" ? Color(hex: "#2563EB") : Color(hex: "#374151"))
+                        .cornerRadius(8)
+                    }
+
+                    Button("Today") {
+                        rangeEndDate?.wrappedValue = nil
+                        selectedDate = QFXHelpers.todayString()
+                        dismiss()
+                    }
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background(Color(hex: "#059669"))
                     .cornerRadius(8)
                 }
-
-                Button("Today") {
-                    selectedDate = QFXHelpers.todayString()
-                    dismiss()
-                }
-                .font(.system(size: 13, weight: .bold))
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .frame(height: 36)
-                .background(Color(hex: "#059669"))
-                .cornerRadius(8)
 
                 Button("Close") { dismiss() }
                     .font(.system(size: 13, weight: .bold))
@@ -907,6 +1045,16 @@ struct CalendarModalView: View {
         .padding(16)
         .background(Color(hex: "#131926").ignoresSafeArea())
         .onAppear {
+            if allowRangeOption, let existingEnd = rangeEndDate?.wrappedValue, !existingEnd.isEmpty {
+                isRangeMode = true
+                tempStart = selectedDate.count == 10 ? selectedDate : QFXHelpers.todayString()
+                tempEnd = existingEnd
+            } else {
+                isRangeMode = false
+                tempStart = selectedDate.count == 10 ? selectedDate : QFXHelpers.todayString()
+                tempEnd = nil
+            }
+
             let anchorDate = (selectedDate == "ALL" || selectedDate.isEmpty)
                 ? (cachedDates.sorted(by: >).first ?? QFXHelpers.todayString())
                 : selectedDate
@@ -915,6 +1063,17 @@ struct CalendarModalView: View {
                 displayYear = y
                 displayMonth = m
             }
+        }
+    }
+
+    private func handleRangeTap(_ dStr: String) {
+        if tempStart.isEmpty || tempEnd != nil {
+            tempStart = dStr
+            tempEnd = nil
+        } else if dStr == tempStart {
+            tempEnd = nil
+        } else {
+            tempEnd = dStr
         }
     }
 
