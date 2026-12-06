@@ -116,6 +116,32 @@ final class QFXStorage: ObservableObject {
         return map
     }
 
+    /// Indexes all cached seat layout JSON files across all dates by `ss_id`
+    func allCachedSeatLayoutIDs() -> [String: URL] {
+        let baseDir = suiteRootURL
+            .appendingPathComponent(QFXConfig.exportSubdirs["seat_layout"] ?? "seat layout", isDirectory: true)
+
+        var map: [String: URL] = [:]
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: baseDir.path),
+              let enumerator = fm.enumerator(at: baseDir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
+            return map
+        }
+
+        for case let fileURL as URL in enumerator {
+            guard fileURL.pathExtension.lowercased() == "json" else { continue }
+            let name = fileURL.deletingPathExtension().lastPathComponent
+            if let openParen = name.firstIndex(of: "("),
+               let closeParen = name[openParen...].firstIndex(of: ")") {
+                let sid = String(name[name.index(after: openParen)..<closeParen]).trimmingCharacters(in: .whitespaces)
+                if !sid.isEmpty {
+                    map[sid] = fileURL
+                }
+            }
+        }
+        return map
+    }
+
     func loadSeatLayoutSnapshot(for show: ShowRecord) -> SeatLayoutFile? {
         let directURL = seatLayoutURL(for: show)
         if let data = try? Data(contentsOf: directURL),
@@ -193,7 +219,7 @@ final class QFXStorage: ObservableObject {
         return updated
     }
 
-    private func regenerateDailyCSVs(targetDate: String, showsDict: [String: ShowRecord]) {
+    func regenerateDailyCSVs(targetDate: String, showsDict: [String: ShowRecord]) {
         let sortedShows = showsDict.values.sorted {
             ($0.city, $0.cinema, $0.hall, $0.show_time) < ($1.city, $1.cinema, $1.hall, $1.show_time)
         }
