@@ -432,7 +432,7 @@ final class QFXScraperEngine: ObservableObject {
         }
     }
 
-    // MARK: - Multi-Date Full/Optimized Scan (Supports Single Date or Calendar Date Range)
+    // MARK: - Multi-Date Full/Optimized Scan (Uses State File Directly for Past Dates)
     func runDateRangeScan(dates: [String], optimized: Bool, onComplete: @escaping ([String]) -> Void) {
         let validDates = dates.filter { $0.count == 10 }
         guard !isScanning, !validDates.isEmpty else { return }
@@ -450,6 +450,7 @@ final class QFXScraperEngine: ObservableObject {
             }
 
             let storage = QFXStorage.shared
+            let todayStr = QFXHelpers.todayString()
             await webSession.ensureSessionReady()
             let token = await webSession.extractToken()
 
@@ -457,36 +458,60 @@ final class QFXScraperEngine: ObservableObject {
                 appendLog("📅 [QFXB] Multi-day \(modeLabel): \(validDates.first!) → \(validDates.last!) (\(validDates.count) days)")
             }
 
-            do {
+            // Only fetch cities/cinemas when at least one date in the scan is today or future
+            var sortedCities: [(key: Int, value: String)] = []
+            var cinemaCount = 0
+            let hasActiveOrFutureDates = validDates.contains { $0 >= todayStr }
+
+            if hasActiveOrFutureDates {
                 statusBanner = "📡 Fetching QFX cities & cinemas..."
-                let cinemasPayload = try await webSession.fetchJSON(url: QFXConfig.cinemasURL, token: token)
-                let cinemaRecords = cinemasPayload["Records"] as? [[String: Any]] ?? []
-
-                var cities: [Int: String] = [:]
-                for c in cinemaRecords {
-                    if let cid = c["city_id"] as? Int {
-                        cities[cid] = (c["city_name"] as? String) ?? "City_\(cid)"
+                if let cinemasPayload = try? await webSession.fetchJSON(url: QFXConfig.cinemasURL, token: token) {
+                    let cinemaRecords = cinemasPayload["Records"] as? [[String: Any]] ?? []
+                    cinemaCount = cinemaRecords.count
+                    var cities: [Int: String] = [:]
+                    for c in cinemaRecords {
+                        if let cid = c["city_id"] as? Int {
+                            cities[cid] = (c["city_name"] as? String) ?? "City_\(cid)"
+                        }
                     }
+                    sortedCities = cities.sorted { $0.value < $1.value }
                 }
-                let sortedCities = cities.sorted { $0.value < $1.value }
+            }
 
-                var completedDates: [String] = []
-                var grandTotalSold = 0
-                var grandTotalCap = 0
-                var grandLiveCount = 0
+            var completedDates: [String] = []
+            var grandTotalSold = 0
+            var grandTotalCap = 0
+            var grandLiveCount = 0
 
-                for (dayIdx, targetDate) in validDates.enumerated() {
-                    if Task.isCancelled { return }
-                    let dayPrefix = validDates.count > 1 ? "[Day \(dayIdx + 1)/\(validDates.count) • \(targetDate)] " : ""
+            for (dayIdx, targetDate) in validDates.enumerated() {
+                if Task.isCancelled { return }
+                let dayPrefix = validDates.count > 1 ? "[Day \(dayIdx + 1)/\(validDates.count) • \(targetDate)] " : ""
+                let isPastDate = targetDate < todayStr
 
-                    let savedShows = storage.loadDailyState(date: targetDate)
-                    var existingLayoutPaths = storage.indexSeatLayoutIDs(for: targetDate)
-                    var discoveredShows = savedShows
-                    var linkLogLines: [String] = []
-                    var fetchedLiveCount = 0
+                let savedShows = storage.loadDailyState(date: targetDate)
+                var existingLayoutPaths = storage.indexSeatLayoutIDs(for: targetDate)
+                var discoveredShows = savedShows
+                var linkLogLines: [String] = []
+                var fetchedLiveCount = 0
 
+                if isPastDate {
+                    appendLog("\(dayPrefix)📂 [PAST DATE] Skipping city/website discovery for \(targetDate); loading \(savedShows.count) show(s) from state/qfxb_state_\(targetDate).json...")
+
+                    if discoveredShows.isEmpty {
+                        appendLog("\(dayPrefix)⚠️ No state file found (qfxb_state_\(targetDate).json) for past date \(targetDate). Import state JSON or use 'Scan by SSID'.")
+                        continue
+                    }
+
+                    let orderedStateShows = discoveredShows.values.sorted {
+                        ($0.city, $0.cinema, $0.hall, $0.show_time) < ($1.city, $1.cinema, $1.hall, $1.show_time)
+                    }
+                    for (idx, s) in orderedStateShows.enumerated() {
+                        let url = s.discovery_url.isEmpty ? "\(QFXConfig.seatLayoutURL)/\(s.ss_id)" : s.discovery_url
+                        linkLogLines.append("(\(idx + 1).) [STATE] (\(s.city)) (\(s.movie)) (\(s.cinema)) (\(s.show_time)) (\(s.hall)) (\(url))")
+                    }
+                } else {
                     appendLog("\(dayPrefix)[QFXB] Initializing \(modeLabel) for \(targetDate) (cached: \(savedShows.count), seat files: \(existingLayoutPaths.count))...")
-                    appendLog("\(dayPrefix)[QFXB] Scanning \(sortedCities.count) cities across \(cinemaRecords.count) cinemas...")
+                    appendLog("\(dayPrefix)[QFXB] Scanning \(sortedCities.count) cities across \(cinemaCount) cinemas...")
 
                     var sn = 0
                     for (idx, (cityId, cityName)) in sortedCities.enumerated() {
@@ -584,85 +609,84 @@ final class QFXScraperEngine: ObservableObject {
                             }
                         }
                     }
-
-                    let orderedKeys = discoveredShows.keys.sorted { k1, k2 in
-                        let a = discoveredShows[k1]!, b = discoveredShows[k2]!
-                        return (a.city, a.cinema, a.hall, a.show_time) < (b.city, b.cinema, b.hall, b.show_time)
-                    }
-
-                    let scanNow = Date()
-                    var toFetch: [String] = []
-                    var skippedCount = 0
-
-                    for sidKey in orderedKeys {
-                        let info = discoveredShows[sidKey]!
-                        let hasValidCache = (existingLayoutPaths[sidKey] != nil) || info.has_seat_snapshot
-                        if optimized && hasValidCache && QFXHelpers.isShowFinalized(dateStr: targetDate, timeStr: info.show_time, now: scanNow) {
-                            skippedCount += 1
-                        } else {
-                            toFetch.append(sidKey)
-                        }
-                    }
-
-                    appendLog("\(dayPrefix)[QFXB] Batched fetch for \(toFetch.count)/\(orderedKeys.count) shows (\(skippedCount) cached skipped)...")
-
-                    let batchSize = QFXConfig.batchConcurrency
-                    var completedCount = 0
-                    for chunkStart in stride(from: 0, to: toFetch.count, by: batchSize) {
-                        if Task.isCancelled { return }
-                        let chunk = Array(toFetch[chunkStart..<min(chunkStart + batchSize, toFetch.count)])
-                        let sampleCinema = discoveredShows[chunk[0]]?.cinema ?? ""
-                        statusBanner = optimized
-                            ? "⚡ \(dayPrefix)\(completedCount + 1)–\(min(completedCount + chunk.count, toFetch.count))/\(toFetch.count) (\(skippedCount) cached) • \(sampleCinema)"
-                            : "🎟️ \(dayPrefix)\(completedCount + 1)–\(min(completedCount + chunk.count, toFetch.count))/\(toFetch.count) • \(sampleCinema)"
-
-                        await withTaskGroup(of: (String, [String: Any]?).self) { group in
-                            for (offset, sidKey) in chunk.enumerated() {
-                                group.addTask {
-                                    try? await Task.sleep(nanoseconds: UInt64(offset) * 120_000_000)
-                                    let url = "\(QFXConfig.seatLayoutURL)/\(sidKey)"
-                                    let payload = try? await self.webSession.fetchJSON(url: url, token: token)
-                                    return (sidKey, payload)
-                                }
-                            }
-
-                            for await (sidKey, payload) in group {
-                                completedCount += 1
-                                guard var info = discoveredShows[sidKey] else { continue }
-                                if let layoutPayload = payload, applySeatPlan(layoutPayload, to: &info) {
-                                    fetchedLiveCount += 1
-                                }
-                                discoveredShows[sidKey] = info
-                            }
-                        }
-                    }
-
-                    statusBanner = "💾 \(dayPrefix)Saving reports..."
-                    saveAllExports(targetDate: targetDate, showsDict: discoveredShows, linkLines: linkLogLines, existingPaths: &existingLayoutPaths)
-
-                    let daySold = discoveredShows.values.reduce(0) { $0 + $1.sold }
-                    let dayCap = discoveredShows.values.reduce(0) { $0 + $1.capacity }
-                    grandTotalSold += daySold
-                    grandTotalCap += dayCap
-                    grandLiveCount += fetchedLiveCount
-                    completedDates.append(targetDate)
-                    lastCompletedDate = targetDate
-
-                    appendLog("✅ \(dayPrefix)\(targetDate) saved (\(daySold)/\(dayCap) tix, \(fetchedLiveCount) live)")
                 }
 
-                storage.invalidateLocalIndex()
-                await storage.refreshCache(force: true)
+                let orderedKeys = discoveredShows.keys.sorted { k1, k2 in
+                    let a = discoveredShows[k1]!, b = discoveredShows[k2]!
+                    return (a.city, a.cinema, a.hall, a.show_time) < (b.city, b.cinema, b.hall, b.show_time)
+                }
 
-                let elapsed = String(format: "%.1f", Date().timeIntervalSince(tStart))
-                appendLog("🏁 [QFXB] \(modeLabel) complete for \(completedDates.count) day(s) in \(elapsed)s! (\(grandTotalSold)/\(grandTotalCap) tix, \(grandLiveCount) live)")
+                let scanNow = Date()
+                var toFetch: [String] = []
+                var skippedCount = 0
 
-                AudioServicesPlaySystemSound(1104)
-                onComplete(completedDates)
+                for sidKey in orderedKeys {
+                    let info = discoveredShows[sidKey]!
+                    let hasValidCache = (existingLayoutPaths[sidKey] != nil) || info.has_seat_snapshot
+                    if optimized && hasValidCache && QFXHelpers.isShowFinalized(dateStr: targetDate, timeStr: info.show_time, now: scanNow) {
+                        skippedCount += 1
+                    } else {
+                        toFetch.append(sidKey)
+                    }
+                }
 
-            } catch {
-                appendLog("❌ Scan failed: \(error.localizedDescription)")
+                appendLog("\(dayPrefix)[QFXB] Batched seat-layout fetch for \(toFetch.count)/\(orderedKeys.count) shows (\(skippedCount) cached skipped)...")
+
+                let batchSize = QFXConfig.batchConcurrency
+                var completedCount = 0
+                for chunkStart in stride(from: 0, to: toFetch.count, by: batchSize) {
+                    if Task.isCancelled { return }
+                    let chunk = Array(toFetch[chunkStart..<min(chunkStart + batchSize, toFetch.count)])
+                    let sampleCinema = discoveredShows[chunk[0]]?.cinema ?? ""
+                    statusBanner = isPastDate
+                        ? "📂 \(dayPrefix)State SSIDs \(completedCount + 1)–\(min(completedCount + chunk.count, toFetch.count))/\(toFetch.count) • \(sampleCinema)"
+                        : (optimized
+                            ? "⚡ \(dayPrefix)\(completedCount + 1)–\(min(completedCount + chunk.count, toFetch.count))/\(toFetch.count) (\(skippedCount) cached) • \(sampleCinema)"
+                            : "🎟️ \(dayPrefix)\(completedCount + 1)–\(min(completedCount + chunk.count, toFetch.count))/\(toFetch.count) • \(sampleCinema)")
+
+                    await withTaskGroup(of: (String, [String: Any]?).self) { group in
+                        for (offset, sidKey) in chunk.enumerated() {
+                            group.addTask {
+                                try? await Task.sleep(nanoseconds: UInt64(offset) * 120_000_000)
+                                let url = "\(QFXConfig.seatLayoutURL)/\(sidKey)"
+                                let payload = try? await self.webSession.fetchJSON(url: url, token: token)
+                                return (sidKey, payload)
+                            }
+                        }
+
+                        for await (sidKey, payload) in group {
+                            completedCount += 1
+                            guard var info = discoveredShows[sidKey] else { continue }
+                            if let layoutPayload = payload, applySeatPlan(layoutPayload, to: &info) {
+                                fetchedLiveCount += 1
+                            }
+                            discoveredShows[sidKey] = info
+                        }
+                    }
+                }
+
+                statusBanner = "💾 \(dayPrefix)Saving reports..."
+                saveAllExports(targetDate: targetDate, showsDict: discoveredShows, linkLines: linkLogLines, existingPaths: &existingLayoutPaths)
+
+                let daySold = discoveredShows.values.reduce(0) { $0 + $1.sold }
+                let dayCap = discoveredShows.values.reduce(0) { $0 + $1.capacity }
+                grandTotalSold += daySold
+                grandTotalCap += dayCap
+                grandLiveCount += fetchedLiveCount
+                completedDates.append(targetDate)
+                lastCompletedDate = targetDate
+
+                appendLog("✅ \(dayPrefix)\(targetDate) saved (\(daySold)/\(dayCap) tix, \(fetchedLiveCount) fetched)")
             }
+
+            storage.invalidateLocalIndex()
+            await storage.refreshCache(force: true)
+
+            let elapsed = String(format: "%.1f", Date().timeIntervalSince(tStart))
+            appendLog("🏁 [QFXB] \(modeLabel) complete for \(completedDates.count) day(s) in \(elapsed)s! (\(grandTotalSold)/\(grandTotalCap) tix, \(grandLiveCount) fetched)")
+
+            AudioServicesPlaySystemSound(1104)
+            onComplete(completedDates)
         }
     }
 
