@@ -21,10 +21,12 @@ struct DashboardView: View {
     @State private var showCalendar = false
     @State private var showMoviePicker = false
     @State private var showCopyPicker = false
+    @State private var showPortModal = false
     @State private var shareItems: [Any] = []
     @State private var showShareSheet = false
     @State private var copiedBanner = false
     @State private var isImporting = false
+    @State private var busyMessage = "Importing QFX data..."
     @State private var importAlertMsg: String?
 
     @FocusState private var isSearchFocused: Bool
@@ -173,6 +175,16 @@ struct DashboardView: View {
                             .font(.system(size: 13))
                             .foregroundColor(Color(hex: "#9CA3AF"))
 
+                        Button("📦 Port Historical Archive") {
+                            showPortModal = true
+                        }
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .frame(height: 40)
+                        .background(Color(hex: "#059669"))
+                        .cornerRadius(9)
+
                         Button("📄 Pick JSON/ZIP Files to Import") {
                             showCopyPicker = true
                         }
@@ -206,7 +218,7 @@ struct DashboardView: View {
 
             if isImporting {
                 Color.black.opacity(0.65).ignoresSafeArea()
-                ProgressView("Importing QFX data...")
+                ProgressView(busyMessage)
                     .padding(22)
                     .background(Color(hex: "#131926"))
                     .cornerRadius(12)
@@ -245,7 +257,21 @@ struct DashboardView: View {
 
                     Section("Data") {
                         Button {
-                            Task { await storage.refreshCache(force: true) }
+                            showPortModal = true
+                        } label: {
+                            Label("Port Historical Archive", systemImage: "shippingbox")
+                        }
+
+                        Button {
+                            isSearchFocused = false
+                            busyMessage = "Rebuilding SQLite cache..."
+                            isImporting = true
+                            Task {
+                                await storage.refreshCache(force: true)
+                                isImporting = false
+                                let totalShows = storage.totalIndexedShowCount > 0 ? storage.totalIndexedShowCount : storage.cachedShowsList.count
+                                importAlertMsg = "Cache refreshed: \(QFXHelpers.fmtNp(totalShows)) total shows across \(QFXHelpers.fmtNp(storage.availableDates.count)) days indexed (\(QFXHelpers.fmtNp(storage.cachedShowsList.count)) recent shows active in RAM)."
+                            }
                         } label: {
                             Label("Reload Cache", systemImage: "arrow.clockwise")
                         }
@@ -275,6 +301,9 @@ struct DashboardView: View {
                 }
                 .font(.system(size: 15, weight: .bold))
             }
+        }
+        .sheet(isPresented: $showPortModal) {
+            PortArchiveModalView()
         }
         .sheet(isPresented: $showCalendar) {
             CalendarModalView(
@@ -306,6 +335,7 @@ struct DashboardView: View {
             CopyDocumentPicker { urls in
                 showCopyPicker = false
                 guard !urls.isEmpty else { return }
+                busyMessage = "Importing QFX data..."
                 isImporting = true
                 Task {
                     let msg = await storage.importPickedURLs(urls)
@@ -335,7 +365,7 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: - Canonical Cinema Grouping Key (Normalizes via QFXStorage so empty-ID legacy records merge with ID records)
+    // MARK: - Canonical Cinema Grouping Key
     private func cinemaGroupKey(for s: ShowRecord) -> String {
         let resolved = storage.canonicalCinema(
             cinemaId: s.cinema_id,
@@ -705,10 +735,15 @@ struct DashboardView: View {
     }
 
     private func baseDateShows() -> [ShowRecord] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         if selectedDate == "ALL" {
+            if storage.totalIndexedShowCount > storage.cachedShowsList.count &&
+               (!q.isEmpty || selectedCity != "ALL" || selectedMovie != "ALL") {
+                return storage.searchShowsOnDemand(query: q, city: selectedCity, movie: selectedMovie, limit: 3000)
+            }
             return storage.cachedShowsList
         }
-        return storage.cachedShowsList.filter { $0.date == selectedDate }
+        return storage.showsForDateOnDemand(selectedDate)
     }
 
     private func moviePickerScopedShows() -> [ShowRecord] {
