@@ -130,7 +130,6 @@ final class QFXScraperEngine: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
-    // MARK: - Date Range Expander (YYYY-MM-DD start..end)
     static func expandDateRange(start: String, end: String) -> [String] {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
@@ -158,7 +157,6 @@ final class QFXScraperEngine: ObservableObject {
         return dates.isEmpty ? [df.string(from: low)] : dates
     }
 
-    // MARK: - SSID Input Parser (Single, Ascending/Descending Ranges, Comma-Separated)
     static func parseSSIDInput(_ raw: String) -> [Int] {
         var orderedUnique: [Int] = []
         var seen = Set<Int>()
@@ -199,7 +197,28 @@ final class QFXScraperEngine: ObservableObject {
         return orderedUnique
     }
 
-    // MARK: - Scan by SSID (Marks [NEW], [CACHED], and [CACHED • UPDATED])
+    private func fetchAndSyncCinemaDirectory(token: String) async -> (records: [[String: Any]], lookup: [String: (name: String, city: String)]) {
+        var cinemaLookup: [String: (name: String, city: String)] = [:]
+        var canonicalEntries: [CanonicalCinema] = []
+        var rawRecords: [[String: Any]] = []
+
+        if let cinemasPayload = try? await webSession.fetchJSON(url: QFXConfig.cinemasURL, token: token),
+           let cinemaRecords = cinemasPayload["Records"] as? [[String: Any]] {
+            rawRecords = cinemaRecords
+            for c in cinemaRecords {
+                let cid = c["cinema_id"] != nil ? "\(c["cinema_id"]!)".trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                let cname = extractEnglishName(c, key: "cinema_name", fallback: (c["cine_name"] as? String) ?? "")
+                let city = ((c["city_name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cid.isEmpty && !cname.isEmpty {
+                    cinemaLookup[cid] = (cname, city)
+                    canonicalEntries.append(CanonicalCinema(cinema_id: cid, name: cname, city: city))
+                }
+            }
+            QFXStorage.shared.updateCinemaDirectory(canonicalEntries)
+        }
+        return (rawRecords, cinemaLookup)
+    }
+
     func runSSIDScan(
         ssids: [Int],
         skipCached: Bool = true,
@@ -275,18 +294,7 @@ final class QFXScraperEngine: ObservableObject {
             await webSession.ensureSessionReady()
             let token = await webSession.extractToken()
 
-            var cinemaLookup: [String: (name: String, city: String)] = [:]
-            if let cinemasPayload = try? await webSession.fetchJSON(url: QFXConfig.cinemasURL, token: token),
-               let cinemaRecords = cinemasPayload["Records"] as? [[String: Any]] {
-                for c in cinemaRecords {
-                    let cid = c["cinema_id"] != nil ? "\(c["cinema_id"]!)" : ""
-                    let cname = extractEnglishName(c, key: "cinema_name", fallback: (c["cine_name"] as? String) ?? "")
-                    let city = (c["city_name"] as? String) ?? ""
-                    if !cid.isEmpty {
-                        cinemaLookup[cid] = (cname, city)
-                    }
-                }
-            }
+            let (_, cinemaLookup) = await fetchAndSyncCinemaDirectory(token: token)
 
             var newSavedCount = 0
             var updatedCachedCount = 0
@@ -342,6 +350,7 @@ final class QFXScraperEngine: ObservableObject {
                         )
 
                         if applySeatPlan(layoutObj, to: &record) {
+                            record = storage.normalizeShowRecord(record)
                             let showDate = record.date.isEmpty ? fallbackDate : record.date
                             record.date = showDate
                             touchedDates.insert(showDate)
@@ -404,14 +413,12 @@ final class QFXScraperEngine: ObservableObject {
         }
     }
 
-    // MARK: - Single Date Full/Optimized Scan
     func runScan(targetDate: String, optimized: Bool, onComplete: @escaping (String) -> Void) {
         runDateRangeScan(dates: [targetDate], optimized: optimized) { completedDates in
             onComplete(completedDates.last ?? targetDate)
         }
     }
 
-    // MARK: - Multi-Date Full/Optimized Scan (Uses State File Directly for Past Dates)
     func runDateRangeScan(dates: [String], optimized: Bool, onComplete: @escaping ([String]) -> Void) {
         let validDates = dates.filter { $0.count == 10 }
         guard !isScanning, !validDates.isEmpty else { return }
@@ -443,17 +450,15 @@ final class QFXScraperEngine: ObservableObject {
 
             if hasActiveOrFutureDates {
                 statusBanner = "📡 Fetching QFX cities & cinemas..."
-                if let cinemasPayload = try? await webSession.fetchJSON(url: QFXConfig.cinemasURL, token: token) {
-                    let cinemaRecords = cinemasPayload["Records"] as? [[String: Any]] ?? []
-                    cinemaCount = cinemaRecords.count
-                    var cities: [Int: String] = [:]
-                    for c in cinemaRecords {
-                        if let cid = c["city_id"] as? Int {
-                            cities[cid] = (c["city_name"] as? String) ?? "City_\(cid)"
-                        }
+                let (cinemaRecords, _) = await fetchAndSyncCinemaDirectory(token: token)
+                cinemaCount = cinemaRecords.count
+                var cities: [Int: String] = [:]
+                for c in cinemaRecords {
+                    if let cid = c["city_id"] as? Int {
+                        cities[cid] = (c["city_name"] as? String) ?? "City_\(cid)"
                     }
-                    sortedCities = cities.sorted { $0.value < $1.value }
                 }
+                sortedCities = cities.sorted { $0.value < $1.value }
             }
 
             var completedDates: [String] = []
@@ -540,7 +545,7 @@ final class QFXScraperEngine: ObservableObject {
                                 let reserved = (s["reserved_seats"] as? Int) ?? 0
                                 let apiSold = booked + reserved
 
-                                let cinemaId = firstString(in: [s], keys: ["cinema_id", "cine_id"]).isEmpty
+                                let rawCid = firstString(in: [s], keys: ["cinema_id", "cine_id"]).isEmpty
                                     ? (prev?.cinema_id ?? "")
                                     : firstString(in: [s], keys: ["cinema_id", "cine_id"])
                                 let screenId = firstString(in: [s], keys: ["screen_id"]).isEmpty
@@ -550,7 +555,9 @@ final class QFXScraperEngine: ObservableObject {
                                     ? (prev?.seat_layout_id ?? "")
                                     : firstString(in: [s], keys: ["seat_layout_id", "sl_id"])
 
-                                let cinemaName = extractEnglishName(s, key: "cinema_name", fallback: (s["cine_name"] as? String) ?? prev?.cinema ?? "")
+                                let rawCinema = extractEnglishName(s, key: "cinema_name", fallback: (s["cine_name"] as? String) ?? prev?.cinema ?? "")
+                                let resolved = storage.canonicalCinema(cinemaId: rawCid, rawCinema: rawCinema, rawCity: cityName)
+
                                 let hallName = QFXHelpers.normalizeHall((s["screen_name"] as? String) ?? prev?.hall ?? "Screen_\(s["screen_id"] ?? "")")
                                 let movieTitle = ((s["movie_title"] as? String) ?? prev?.movie ?? "Movie_\(movieId)").trimmingCharacters(in: .whitespaces)
                                 let showTime = (s["ss_start_show_time"] as? String) ?? prev?.show_time ?? ""
@@ -558,19 +565,19 @@ final class QFXScraperEngine: ObservableObject {
                                 let sold = max(apiSold, prev?.sold ?? 0)
 
                                 sn += 1
-                                let entry = "(\(sn).)\(isNew ? " [NEW]" : "") (\(cityName)) (\(movieTitle)) (\(cinemaName)) (\(showTime)) (\(hallName)) (\(showsURL))"
+                                let entry = "(\(sn).)\(isNew ? " [NEW]" : "") (\(resolved.city)) (\(movieTitle)) (\(resolved.cinema)) (\(showTime)) (\(hallName)) (\(showsURL))"
                                 linkLogLines.append(entry)
                                 appendLog(entry)
 
                                 discoveredShows[sidKey] = ShowRecord(
                                     date: targetDate,
                                     ss_id: sidKey,
-                                    cinema_id: cinemaId,
+                                    cinema_id: resolved.cinemaId,
                                     screen_id: screenId,
                                     seat_layout_id: seatLayoutId,
                                     is_new: isNew,
-                                    city: cityName,
-                                    cinema: cinemaName,
+                                    city: resolved.city,
+                                    cinema: resolved.cinema,
                                     hall: hallName,
                                     movie: movieTitle,
                                     format: (s["mf_name"] as? String) ?? prev?.format ?? "",
@@ -647,7 +654,7 @@ final class QFXScraperEngine: ObservableObject {
                             if let layoutPayload = payload, applySeatPlan(layoutPayload, to: &info) {
                                 fetchedLiveCount += 1
                             }
-                            discoveredShows[sidKey] = info
+                            discoveredShows[sidKey] = storage.normalizeShowRecord(info)
                         }
                     }
                 }
@@ -742,6 +749,8 @@ final class QFXScraperEngine: ObservableObject {
         }
         if cinema.isEmpty { cinema = existingRecord?.cinema ?? "Unknown" }
 
+        let resolved = QFXStorage.shared.canonicalCinema(cinemaId: cinemaId, rawCinema: cinema, rawCity: city)
+
         let rawHall = firstString(in: sources, keys: ["screen_name", "hall_name", "hall"])
         let hall = !rawHall.isEmpty
             ? QFXHelpers.normalizeHall(rawHall)
@@ -759,12 +768,12 @@ final class QFXScraperEngine: ObservableObject {
         return ShowRecord(
             date: parsedDate,
             ss_id: ssId,
-            cinema_id: cinemaId,
+            cinema_id: resolved.cinemaId,
             screen_id: screenId,
             seat_layout_id: seatLayoutId,
             is_new: !wasCached,
-            city: city,
-            cinema: cinema,
+            city: resolved.city,
+            cinema: resolved.cinema,
             hall: hall,
             movie: movie,
             format: format,
@@ -878,6 +887,11 @@ final class QFXScraperEngine: ObservableObject {
             }
         }
 
+        let resolved = QFXStorage.shared.canonicalCinema(cinemaId: info.cinema_id, rawCinema: info.cinema, rawCity: info.city)
+        info.cinema_id = resolved.cinemaId
+        info.cinema = resolved.cinema
+        info.city = resolved.city
+
         info.capacity = realSeats.count
         if soldSeats >= info.sold {
             info.sold = soldSeats
@@ -906,8 +920,11 @@ final class QFXScraperEngine: ObservableObject {
 
     private func saveAllExports(targetDate: String, showsDict: [String: ShowRecord], linkLines: [String], existingPaths: inout [String: URL]) {
         let storage = QFXStorage.shared
+        var normalizedDict: [String: ShowRecord] = [:]
 
-        for (sidKey, show) in showsDict {
+        for (sidKey, rawShow) in showsDict {
+            let show = storage.normalizeShowRecord(rawShow)
+            normalizedDict[sidKey] = show
             if let snap = show.transient_snapshot, !snap.isEmpty {
                 let targetFile = storage.seatLayoutURL(for: show)
                 if let old = existingPaths[sidKey], old.path != targetFile.path {
@@ -920,12 +937,12 @@ final class QFXScraperEngine: ObservableObject {
         }
 
         let stateURL = storage.exportURL(category: "state", filename: "qfxb_state_\(targetDate).json")
-        try? storage.atomicWriteJSON(showsDict, to: stateURL)
+        try? storage.atomicWriteJSON(normalizedDict, to: stateURL)
 
         let linksURL = storage.exportURL(category: "links", filename: "qfxb_links_\(targetDate).txt")
         try? storage.atomicWriteText(linkLines.joined(separator: "\n"), to: linksURL)
 
-        storage.regenerateDailyCSVs(targetDate: targetDate, showsDict: showsDict)
+        storage.regenerateDailyCSVs(targetDate: targetDate, showsDict: normalizedDict)
     }
 
     private func appendLog(_ line: String) {
