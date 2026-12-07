@@ -11,12 +11,18 @@ struct CanonicalCinema: Codable, Hashable {
 final class QFXStorage: ObservableObject {
     static let shared = QFXStorage()
 
+    /// Number of most-recent days held in RAM at startup so 600+ days never exceed iOS memory limits.
+    static let inMemoryWindowDays = 60
+
     @Published var cachedShowsList: [ShowRecord] = []
     @Published var availableDates: Set<String> = []
+    @Published var totalIndexedShowCount: Int = 0
+    @Published var windowStartDate: String = ""
 
     private var isMemoryLoaded = false
     private var cinemaMasterMap: [String: CanonicalCinema] = [:]
     private var nameToCinemaIdMap: [String: String] = [:]
+    private var onDemandDateCache: [String: [ShowRecord]] = [:]
 
     private init() {
         loadCinemaDirectoryFromDisk()
@@ -46,7 +52,6 @@ final class QFXStorage: ObservableObject {
     }
 
     // MARK: - Authoritative Venue & City Normalization Table
-    // Maps every historical/API cinema name or swapped city-as-cinema string to its single canonical (Cinema, City).
     private static let canonicalVenueRules: [String: (cinema: String, city: String)] = [
         // Kathmandu Valley
         "qfx civil": ("Civil Mall", "Kathmandu"),
@@ -160,7 +165,6 @@ final class QFXStorage: ObservableObject {
             let rawCity = item.city.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cid.isEmpty, !rawName.isEmpty else { continue }
 
-            // Apply canonical venue rules so API variants never pollute cinemas_master.json
             let key = Self.normalizeAliasKey(rawName)
             let canonicalPair = Self.canonicalVenueRules[key]
             let finalName = canonicalPair?.cinema ?? rawName
@@ -186,7 +190,6 @@ final class QFXStorage: ObservableObject {
         let normNameKey = Self.normalizeAliasKey(cleanName)
         let strippedNameKey = normNameKey.replacingOccurrences(of: "qfx ", with: "").trimmingCharacters(in: .whitespaces)
 
-        // 1. Check authoritative venue rules first (fixes Bhaktapur, One Stop, Damauli, Trade Mall, Butwal swaps)
         if let rule = Self.canonicalVenueRules[normNameKey] ?? Self.canonicalVenueRules[strippedNameKey] {
             let ruleKey = Self.normalizeAliasKey(rule.cinema)
             let inferredCid = !cleanCid.isEmpty
@@ -195,7 +198,6 @@ final class QFXStorage: ObservableObject {
             return (inferredCid, rule.cinema, rule.city)
         }
 
-        // 2. Check master cinema_id directory
         if !cleanCid.isEmpty, let master = cinemaMasterMap[cleanCid] {
             let masterKey = Self.normalizeAliasKey(master.name)
             if let rule = Self.canonicalVenueRules[masterKey] {
@@ -207,7 +209,6 @@ final class QFXStorage: ObservableObject {
             return (cleanCid, master.name, cityOut)
         }
 
-        // 3. Reverse lookup by name in master directory
         if let matchedCid = nameToCinemaIdMap[normNameKey] ?? nameToCinemaIdMap[strippedNameKey],
            let master = cinemaMasterMap[matchedCid] {
             let cityOut = (!master.city.isEmpty && master.city != "Unknown")
@@ -520,6 +521,7 @@ final class QFXStorage: ObservableObject {
 
     func invalidateLocalIndex() {
         isMemoryLoaded = false
+        onDemandDateCache.removeAll()
     }
 
     func loadDailyState(date: String) -> [String: ShowRecord] {
@@ -531,6 +533,28 @@ final class QFXStorage: ObservableObject {
         }
         return QFXSQLiteIndex.shared.fetchShows(forDate: date, dbURL: sqliteDBURL)
             .mapValues { normalizeShowRecord($0) }
+    }
+
+    // MARK: - On-Demand SQLite Access for Historical Dates Beyond the 60-Day RAM Window
+    func showsForDateOnDemand(_ date: String) -> [ShowRecord] {
+        if !windowStartDate.isEmpty && date >= windowStartDate {
+            return cachedShowsList.filter { $0.date == date }
+        }
+        if let cached = onDemandDateCache[date] {
+            return cached
+        }
+        let fetched = QFXSQLiteIndex.shared.fetchShowsList(forDate: date, dbURL: sqliteDBURL)
+            .map { normalizeShowRecord($0) }
+        onDemandDateCache[date] = fetched
+        if onDemandDateCache.count > 20, let oldestKey = onDemandDateCache.keys.first(where: { $0 != date }) {
+            onDemandDateCache.removeValue(forKey: oldestKey)
+        }
+        return fetched
+    }
+
+    func searchShowsOnDemand(query: String, city: String, movie: String, limit: Int = 2500) -> [ShowRecord] {
+        QFXSQLiteIndex.shared.searchShows(query: query, city: city, movie: movie, limit: limit, dbURL: sqliteDBURL)
+            .map { normalizeShowRecord($0) }
     }
 
     func indexSeatLayoutIDs(for date: String) -> [String: URL] {
@@ -638,6 +662,7 @@ final class QFXStorage: ObservableObject {
 
         regenerateDailyCSVs(targetDate: targetDate, showsDict: dayShows)
 
+        onDemandDateCache.removeValue(forKey: targetDate)
         isMemoryLoaded = false
         await refreshCache(force: false)
 
@@ -747,8 +772,9 @@ final class QFXStorage: ObservableObject {
         let dbURL = sqliteDBURL
         let stateRoot = root.appendingPathComponent(QFXConfig.exportSubdirs["state"] ?? "state", isDirectory: true)
         let seatRoot = root.appendingPathComponent(QFXConfig.exportSubdirs["seat_layout"] ?? "seat layout", isDirectory: true)
+        let windowDays = Self.inMemoryWindowDays
 
-        let rawList: [ShowRecord] = await Task.detached(priority: .userInitiated) {
+        let result: (windowRecords: [ShowRecord], allDates: Set<String>, totalCount: Int, winStart: String) = await Task.detached(priority: .userInitiated) {
             let sqlEngine = QFXSQLiteIndex.shared
             let existingRows = sqlEngine.rowCount(dbURL: dbURL)
 
@@ -756,12 +782,18 @@ final class QFXStorage: ObservableObject {
                 sqlEngine.rebuildFromStateDirectory(stateRoot: stateRoot, seatRoot: seatRoot, dbURL: dbURL)
             }
 
-            return sqlEngine.fetchAllShows(dbURL: dbURL)
+            let allDates = sqlEngine.fetchDistinctDates(dbURL: dbURL)
+            let totalCount = sqlEngine.rowCount(dbURL: dbURL)
+            let winStart = sqlEngine.fetchRecentWindowStartDate(days: windowDays, dbURL: dbURL) ?? ""
+            let windowRecords = winStart.isEmpty
+                ? sqlEngine.fetchAllShows(dbURL: dbURL)
+                : sqlEngine.fetchShowsSince(minDate: winStart, dbURL: dbURL)
+
+            return (windowRecords, allDates, totalCount, winStart)
         }.value
 
-        // Learn cinema_id -> canonical (cinema, city) pairs from records that have a cinema_id
         var discoveredMasters: [CanonicalCinema] = []
-        for r in rawList where !r.cinema_id.isEmpty {
+        for r in result.windowRecords where !r.cinema_id.isEmpty {
             let cleanName = r.cinema.trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleanName.isEmpty && cleanName != "Unknown" {
                 discoveredMasters.append(CanonicalCinema(cinema_id: r.cinema_id, name: cleanName, city: r.city))
@@ -773,9 +805,9 @@ final class QFXStorage: ObservableObject {
 
         var normalizedList: [ShowRecord] = []
         var changedRecords: [ShowRecord] = []
-        normalizedList.reserveCapacity(rawList.count)
+        normalizedList.reserveCapacity(result.windowRecords.count)
 
-        for item in rawList {
+        for item in result.windowRecords {
             let norm = normalizeShowRecord(item)
             normalizedList.append(norm)
             if norm.cinema != item.cinema || norm.city != item.city || norm.cinema_id != item.cinema_id {
@@ -790,8 +822,11 @@ final class QFXStorage: ObservableObject {
             }
         }
 
+        self.onDemandDateCache.removeAll()
         self.cachedShowsList = normalizedList
-        self.availableDates = Set(normalizedList.map(\.date))
+        self.availableDates = result.allDates
+        self.totalIndexedShowCount = result.totalCount
+        self.windowStartDate = result.winStart
         self.isMemoryLoaded = true
     }
 
