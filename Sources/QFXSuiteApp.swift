@@ -41,7 +41,7 @@ struct QFXSuiteApp: App {
                             cachedDateCount: storage.availableDates.count,
                             lastFullScanTimestamp: lastFullScanTimestamp,
                             lastBackupTimestamp: driveSync.lastBackupTimestamp,
-                            driveLastSync: driveSync.lastSyncText,
+                            driveLastSync: driveSync.statusText,
                             onOpenCalendar: { showLauncherCalendar = true },
                             onFullScan: { startFullScan() },
                             onOpenSSIDScan: { showSSIDModal = true },
@@ -68,7 +68,9 @@ struct QFXSuiteApp: App {
                             navPath.append(AppRoute.seatMap(selectedShow))
                         }
                     case .analytics:
-                        AnalyticsView()
+                        AnalyticsView { selectedShow in
+                            navPath.append(AppRoute.seatMap(selectedShow))
+                        }
                     case .seatMap(let showRecord):
                         SeatMapView(show: showRecord, webSession: scraper.webSession)
                     }
