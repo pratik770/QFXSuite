@@ -241,7 +241,7 @@ final class QFXSQLiteIndex: @unchecked Sendable {
         }
     }
 
-    // MARK: - Fast Indexed Queries
+    // MARK: - Fast Indexed Queries (600+ Day Scale)
     func rowCount(dbURL: URL) -> Int {
         queue.sync {
             guard let handle = openIfNeeded(dbURL: dbURL) else { return 0 }
@@ -274,20 +274,134 @@ final class QFXSQLiteIndex: @unchecked Sendable {
         }
     }
 
-    func fetchCachedSSIDsWithSnapshots(dbURL: URL) -> Set<String> {
+    func fetchRecentWindowStartDate(days: Int, dbURL: URL) -> String? {
         queue.sync {
-            guard let handle = openIfNeeded(dbURL: dbURL) else { return [] }
+            guard let handle = openIfNeeded(dbURL: dbURL) else { return nil }
+            let sql = "SELECT date FROM (SELECT DISTINCT date FROM shows WHERE date != '' ORDER BY date DESC LIMIT ?) ORDER BY date ASC LIMIT 1;"
             var stmt: OpaquePointer?
-            var ids = Set<String>()
-            if sqlite3_prepare_v2(handle, "SELECT DISTINCT ss_id FROM shows WHERE has_seat_snapshot = 1;", -1, &stmt, nil) == SQLITE_OK {
-                while sqlite3_step(stmt) == SQLITE_ROW {
-                    if let txt = sqlite3_column_text(stmt, 0) {
-                        ids.insert(String(cString: txt))
-                    }
+            var result: String?
+            if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_int(stmt, 1, Int32(max(1, days)))
+                if sqlite3_step(stmt) == SQLITE_ROW, let txt = sqlite3_column_text(stmt, 0) {
+                    result = String(cString: txt)
                 }
             }
             sqlite3_finalize(stmt)
-            return ids
+            return result
+        }
+    }
+
+    func fetchShowsSince(minDate: String, dbURL: URL) -> [ShowRecord] {
+        queue.sync {
+            guard let handle = openIfNeeded(dbURL: dbURL) else { return [] }
+            let sql = """
+            SELECT
+                date, ss_id, cinema_id, screen_id, seat_layout_id,
+                is_new, city, cinema, hall, movie, format, show_time,
+                capacity, sold, boxoffice_sold, online_sold, other_sold,
+                boxoffice_gross, online_gross, channel_counts_json, channel_gross_json,
+                channel_breakdown, has_seat_snapshot, snapshot_saved_at,
+                ticket_prices, gross_npr, net_npr, occupancy_pct, discovery_url
+            FROM shows
+            WHERE date >= ?
+            ORDER BY date DESC, cinema ASC, hall ASC, show_time ASC;
+            """
+            var stmt: OpaquePointer?
+            var results: [ShowRecord] = []
+            let decoder = JSONDecoder()
+
+            if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let statement = stmt {
+                bindText(statement, index: 1, value: minDate)
+                while sqlite3_step(statement) == SQLITE_ROW {
+                    results.append(decodeRow(statement, decoder: decoder))
+                }
+                sqlite3_finalize(statement)
+            }
+            return results
+        }
+    }
+
+    func fetchShowsList(forDate date: String, dbURL: URL) -> [ShowRecord] {
+        queue.sync {
+            guard let handle = openIfNeeded(dbURL: dbURL) else { return [] }
+            let sql = """
+            SELECT
+                date, ss_id, cinema_id, screen_id, seat_layout_id,
+                is_new, city, cinema, hall, movie, format, show_time,
+                capacity, sold, boxoffice_sold, online_sold, other_sold,
+                boxoffice_gross, online_gross, channel_counts_json, channel_gross_json,
+                channel_breakdown, has_seat_snapshot, snapshot_saved_at,
+                ticket_prices, gross_npr, net_npr, occupancy_pct, discovery_url
+            FROM shows
+            WHERE date = ?
+            ORDER BY cinema ASC, hall ASC, show_time ASC;
+            """
+            var stmt: OpaquePointer?
+            var results: [ShowRecord] = []
+            let decoder = JSONDecoder()
+
+            if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let statement = stmt {
+                bindText(statement, index: 1, value: date)
+                while sqlite3_step(statement) == SQLITE_ROW {
+                    results.append(decodeRow(statement, decoder: decoder))
+                }
+                sqlite3_finalize(statement)
+            }
+            return results
+        }
+    }
+
+    func searchShows(query: String, city: String, movie: String, limit: Int = 2500, dbURL: URL) -> [ShowRecord] {
+        queue.sync {
+            guard let handle = openIfNeeded(dbURL: dbURL) else { return [] }
+            var clauses: [String] = []
+            var params: [String] = []
+
+            if city != "ALL" && !city.isEmpty {
+                clauses.append("city = ?")
+                params.append(city)
+            }
+            if movie != "ALL" && !movie.isEmpty {
+                clauses.append("movie = ?")
+                params.append(movie)
+            }
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let pat = "%\(trimmed)%"
+                clauses.append("(movie LIKE ? OR cinema LIKE ? OR hall LIKE ? OR city LIKE ? OR ss_id LIKE ? OR cinema_id LIKE ? OR show_time LIKE ? OR channel_breakdown LIKE ?)")
+                for _ in 0..<8 { params.append(pat) }
+            }
+
+            let whereClause = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
+            let sql = """
+            SELECT
+                date, ss_id, cinema_id, screen_id, seat_layout_id,
+                is_new, city, cinema, hall, movie, format, show_time,
+                capacity, sold, boxoffice_sold, online_sold, other_sold,
+                boxoffice_gross, online_gross, channel_counts_json, channel_gross_json,
+                channel_breakdown, has_seat_snapshot, snapshot_saved_at,
+                ticket_prices, gross_npr, net_npr, occupancy_pct, discovery_url
+            FROM shows
+            \(whereClause)
+            ORDER BY date DESC, cinema ASC, hall ASC, show_time ASC
+            LIMIT ?;
+            """
+
+            var stmt: OpaquePointer?
+            var results: [ShowRecord] = []
+            let decoder = JSONDecoder()
+
+            if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let statement = stmt {
+                for (i, val) in params.enumerated() {
+                    bindText(statement, index: Int32(i + 1), value: val)
+                }
+                sqlite3_bind_int(statement, Int32(params.count + 1), Int32(limit))
+                while sqlite3_step(statement) == SQLITE_ROW {
+                    results.append(decodeRow(statement, decoder: decoder))
+                }
+                sqlite3_finalize(statement)
+            }
+            return results
         }
     }
 
@@ -311,43 +425,7 @@ final class QFXSQLiteIndex: @unchecked Sendable {
 
             if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let statement = stmt {
                 while sqlite3_step(statement) == SQLITE_ROW {
-                    let countsStr = colText(statement, 19)
-                    let grossStr = colText(statement, 20)
-                    let chCounts = (try? decoder.decode([String: Int].self, from: Data(countsStr.utf8))) ?? [:]
-                    let chGross = (try? decoder.decode([String: Double].self, from: Data(grossStr.utf8))) ?? [:]
-
-                    let rec = ShowRecord(
-                        date: colText(statement, 0),
-                        ss_id: colText(statement, 1),
-                        cinema_id: colText(statement, 2),
-                        screen_id: colText(statement, 3),
-                        seat_layout_id: colText(statement, 4),
-                        is_new: sqlite3_column_int(statement, 5) != 0,
-                        city: colText(statement, 6),
-                        cinema: colText(statement, 7),
-                        hall: colText(statement, 8),
-                        movie: colText(statement, 9),
-                        format: colText(statement, 10),
-                        show_time: colText(statement, 11),
-                        capacity: Int(sqlite3_column_int(statement, 12)),
-                        sold: Int(sqlite3_column_int(statement, 13)),
-                        boxoffice_sold: Int(sqlite3_column_int(statement, 14)),
-                        online_sold: Int(sqlite3_column_int(statement, 15)),
-                        other_sold: Int(sqlite3_column_int(statement, 16)),
-                        boxoffice_gross: sqlite3_column_double(statement, 17),
-                        online_gross: sqlite3_column_double(statement, 18),
-                        channel_counts: chCounts,
-                        channel_gross: chGross,
-                        channel_breakdown: colText(statement, 21),
-                        has_seat_snapshot: sqlite3_column_int(statement, 22) != 0,
-                        snapshot_saved_at: colText(statement, 23),
-                        ticket_prices: colText(statement, 24),
-                        gross_npr: sqlite3_column_double(statement, 25),
-                        net_npr: sqlite3_column_double(statement, 26),
-                        occupancy_pct: sqlite3_column_double(statement, 27),
-                        discovery_url: colText(statement, 28)
-                    )
-                    results.append(rec)
+                    results.append(decodeRow(statement, decoder: decoder))
                 }
                 sqlite3_finalize(statement)
             }
@@ -356,68 +434,13 @@ final class QFXSQLiteIndex: @unchecked Sendable {
     }
 
     func fetchShows(forDate date: String, dbURL: URL) -> [String: ShowRecord] {
-        queue.sync {
-            guard let handle = openIfNeeded(dbURL: dbURL) else { return [:] }
-            let sql = """
-            SELECT
-                date, ss_id, cinema_id, screen_id, seat_layout_id,
-                is_new, city, cinema, hall, movie, format, show_time,
-                capacity, sold, boxoffice_sold, online_sold, other_sold,
-                boxoffice_gross, online_gross, channel_counts_json, channel_gross_json,
-                channel_breakdown, has_seat_snapshot, snapshot_saved_at,
-                ticket_prices, gross_npr, net_npr, occupancy_pct, discovery_url
-            FROM shows
-            WHERE date = ?;
-            """
-            var stmt: OpaquePointer?
-            var map: [String: ShowRecord] = [:]
-            let decoder = JSONDecoder()
-
-            if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let statement = stmt {
-                bindText(statement, index: 1, value: date)
-                while sqlite3_step(statement) == SQLITE_ROW {
-                    let countsStr = colText(statement, 19)
-                    let grossStr = colText(statement, 20)
-                    let chCounts = (try? decoder.decode([String: Int].self, from: Data(countsStr.utf8))) ?? [:]
-                    let chGross = (try? decoder.decode([String: Double].self, from: Data(grossStr.utf8))) ?? [:]
-
-                    let sid = colText(statement, 1)
-                    map[sid] = ShowRecord(
-                        date: colText(statement, 0),
-                        ss_id: sid,
-                        cinema_id: colText(statement, 2),
-                        screen_id: colText(statement, 3),
-                        seat_layout_id: colText(statement, 4),
-                        is_new: sqlite3_column_int(statement, 5) != 0,
-                        city: colText(statement, 6),
-                        cinema: colText(statement, 7),
-                        hall: colText(statement, 8),
-                        movie: colText(statement, 9),
-                        format: colText(statement, 10),
-                        show_time: colText(statement, 11),
-                        capacity: Int(sqlite3_column_int(statement, 12)),
-                        sold: Int(sqlite3_column_int(statement, 13)),
-                        boxoffice_sold: Int(sqlite3_column_int(statement, 14)),
-                        online_sold: Int(sqlite3_column_int(statement, 15)),
-                        other_sold: Int(sqlite3_column_int(statement, 16)),
-                        boxoffice_gross: sqlite3_column_double(statement, 17),
-                        online_gross: sqlite3_column_double(statement, 18),
-                        channel_counts: chCounts,
-                        channel_gross: chGross,
-                        channel_breakdown: colText(statement, 21),
-                        has_seat_snapshot: sqlite3_column_int(statement, 22) != 0,
-                        snapshot_saved_at: colText(statement, 23),
-                        ticket_prices: colText(statement, 24),
-                        gross_npr: sqlite3_column_double(statement, 25),
-                        net_npr: sqlite3_column_double(statement, 26),
-                        occupancy_pct: sqlite3_column_double(statement, 27),
-                        discovery_url: colText(statement, 28)
-                    )
-                }
-                sqlite3_finalize(statement)
-            }
-            return map
+        let list = fetchShowsList(forDate: date, dbURL: dbURL)
+        var map: [String: ShowRecord] = [:]
+        map.reserveCapacity(list.count)
+        for item in list {
+            map[item.ss_id] = item
         }
+        return map
     }
 
     func rebuildFromStateDirectory(stateRoot: URL, seatRoot: URL, dbURL: URL) {
@@ -459,6 +482,45 @@ final class QFXSQLiteIndex: @unchecked Sendable {
         if !snapshotSSIDs.isEmpty {
             markSnapshotsAvailable(forSSIDs: snapshotSSIDs, dbURL: dbURL)
         }
+    }
+
+    private func decodeRow(_ statement: OpaquePointer, decoder: JSONDecoder) -> ShowRecord {
+        let countsStr = colText(statement, 19)
+        let grossStr = colText(statement, 20)
+        let chCounts = (try? decoder.decode([String: Int].self, from: Data(countsStr.utf8))) ?? [:]
+        let chGross = (try? decoder.decode([String: Double].self, from: Data(grossStr.utf8))) ?? [:]
+
+        return ShowRecord(
+            date: colText(statement, 0),
+            ss_id: colText(statement, 1),
+            cinema_id: colText(statement, 2),
+            screen_id: colText(statement, 3),
+            seat_layout_id: colText(statement, 4),
+            is_new: sqlite3_column_int(statement, 5) != 0,
+            city: colText(statement, 6),
+            cinema: colText(statement, 7),
+            hall: colText(statement, 8),
+            movie: colText(statement, 9),
+            format: colText(statement, 10),
+            show_time: colText(statement, 11),
+            capacity: Int(sqlite3_column_int(statement, 12)),
+            sold: Int(sqlite3_column_int(statement, 13)),
+            boxoffice_sold: Int(sqlite3_column_int(statement, 14)),
+            online_sold: Int(sqlite3_column_int(statement, 15)),
+            other_sold: Int(sqlite3_column_int(statement, 16)),
+            boxoffice_gross: sqlite3_column_double(statement, 17),
+            online_gross: sqlite3_column_double(statement, 18),
+            channel_counts: chCounts,
+            channel_gross: chGross,
+            channel_breakdown: colText(statement, 21),
+            has_seat_snapshot: sqlite3_column_int(statement, 22) != 0,
+            snapshot_saved_at: colText(statement, 23),
+            ticket_prices: colText(statement, 24),
+            gross_npr: sqlite3_column_double(statement, 25),
+            net_npr: sqlite3_column_double(statement, 26),
+            occupancy_pct: sqlite3_column_double(statement, 27),
+            discovery_url: colText(statement, 28)
+        )
     }
 
     private func bindText(_ stmt: OpaquePointer, index: Int32, value: String) {
