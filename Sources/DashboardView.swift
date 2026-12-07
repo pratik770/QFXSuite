@@ -8,10 +8,10 @@ struct DashboardView: View {
     @State private var selectedDate: String
     @State private var selectedCity: String = "ALL"
     @State private var selectedMovie: String = "ALL"
-    @State private var selectedStatus: String = "All Shows" // "All Shows" -> "Started" -> "Upcoming"
+    @State private var selectedStatus: String = "All Shows"
     @State private var searchText: String = ""
-    @State private var sortMode: Int = 0 // 0=Default (Cinema/Hall/Time), 1=Gross, 2=Occ%, 3=Sold, 4=SSID (Asc), 5=SSID (Desc)
-    @State private var selectedTab: Int = 0 // 0=Movies, 1=Cities, 2=Cinemas, 3=Shows
+    @State private var sortMode: Int = 0
+    @State private var selectedTab: Int = 0
 
     @State private var expandedMovie: String? = nil
     @State private var expandedCity: String? = nil
@@ -50,7 +50,6 @@ struct DashboardView: View {
                 let leftCount = max(0, shows.count - startedCount)
                 let channelsLine = aggregatedChannelsText(for: shows)
 
-                // 1. 3-Line KPI Summary Card
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Gross: NPR \(QFXHelpers.fmtNp(totalGross)) (Net: \(QFXHelpers.fmtNp(totalNet)))")
                         .font(.system(size: 16, weight: .bold))
@@ -75,7 +74,6 @@ struct DashboardView: View {
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(hex: "#1F2937"), lineWidth: 1))
                 .cornerRadius(12)
 
-                // 2. 4-Chip Filter Row: [📅 11-26] [City: ALL] [Movie: ALL] [All Shows / Started / Upcoming]
                 HStack(spacing: 6) {
                     Button {
                         isSearchFocused = false
@@ -137,7 +135,6 @@ struct DashboardView: View {
                     }
                 }
 
-                // 3. Full-Width Search Input with Inline Clear (✕) Button
                 HStack(spacing: 6) {
                     TextField("Filter cinema, movie, hall, channel, ss_id, or time...", text: $searchText)
                         .font(.system(size: 13))
@@ -161,7 +158,6 @@ struct DashboardView: View {
                 .background(Color(hex: "#161B26"))
                 .cornerRadius(9)
 
-                // 4. Segmented Tab Bar: Movies | Cities | Cinemas | Shows
                 Picker("View Mode", selection: $selectedTab) {
                     Text("Movies").tag(0)
                     Text("Cities").tag(1)
@@ -170,7 +166,6 @@ struct DashboardView: View {
                 }
                 .pickerStyle(.segmented)
 
-                // 5. Tab Content
                 if shows.isEmpty {
                     Spacer()
                     VStack(spacing: 12) {
@@ -340,7 +335,6 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: - Tab 0, 1, 2: Ranked Group Lists
     @ViewBuilder
     private func groupedMoviesList(shows: [ShowRecord]) -> some View {
         let grouped = Dictionary(grouping: shows) { $0.movie.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -462,7 +456,6 @@ struct DashboardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - Tab 3 (Flat SSID-Only Mode): Un-grouped Strict SSID Order
     @ViewBuilder
     private func flatShowsBySSIDList(shows: [ShowRecord]) -> some View {
         let sortedList = sortShowRecords(shows)
@@ -492,7 +485,6 @@ struct DashboardView: View {
         .scrollDismissesKeyboard(.interactively)
     }
 
-    // MARK: - Tab 3 (Default Mode): Shows Grouped by Cinema
     @ViewBuilder
     private func groupedShowsByCinemaList(shows: [ShowRecord]) -> some View {
         let grouped = Dictionary(grouping: shows) {
@@ -589,7 +581,6 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: - Helpers & Filtering
     private struct GroupedDashboardEntry {
         let key: String
         let gross: Double
