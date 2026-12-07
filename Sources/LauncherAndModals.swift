@@ -33,7 +33,7 @@ struct LauncherView: View {
             ScrollView {
                 VStack(spacing: 15) {
                     Spacer(minLength: 16)
-                    Text("🎬 QFX Box Office Suite")
+                    Text("🎬 Scraper2.0")
                         .font(.system(size: 24, weight: .bold))
                         .foregroundColor(Color(hex: "#F9FAFB"))
 
@@ -141,7 +141,7 @@ struct LauncherView: View {
                     )
 
                     ActionCardButton(
-                        title: "📊 QFX Dashboard (\(QFXHelpers.fmtNp(cachedShowCount)) cached)",
+                        title: "📊 Dashboard (\(QFXHelpers.fmtNp(cachedShowCount)) cached)",
                         subtitle: "Browse cached box office reports, channels & tap shows for live/cached seat map",
                         color: Color(hex: "#2563EB"),
                         action: {
@@ -151,7 +151,7 @@ struct LauncherView: View {
                     )
 
                     ActionCardButton(
-                        title: "📈 QFX Analytics (\(cachedDateCount) days)",
+                        title: "📈 Analytics (\(cachedDateCount) days)",
                         subtitle: "Multi-day trends, calendar heatmap, BO vs Online split, Cinema & City rankings",
                         color: Color(hex: "#7C3AED"),
                         action: {
