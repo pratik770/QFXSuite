@@ -335,23 +335,32 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: - Canonical Cinema Grouping Key (`cinema_id` primary, normalized name fallback)
+    // MARK: - Canonical Cinema Grouping Key (Normalizes via QFXStorage so empty-ID legacy records merge with ID records)
     private func cinemaGroupKey(for s: ShowRecord) -> String {
-        let cid = s.cinema_id.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cid.isEmpty {
-            return "cid:\(cid)"
+        let resolved = storage.canonicalCinema(
+            cinemaId: s.cinema_id,
+            rawCinema: s.cinema,
+            rawCity: s.city
+        )
+        let cname = resolved.cinema.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let city = resolved.city.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !cname.isEmpty && cname != "unknown" {
+            return "venue:\(cname)|\(city)"
         }
-        let cname = s.cinema.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let city = s.city.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return "name:\(cname)|\(city)"
+        if !resolved.cinemaId.isEmpty {
+            return "cid:\(resolved.cinemaId)"
+        }
+        return "venue:unknown|\(city)"
     }
 
     private func cinemaDisplayTitle(for list: [ShowRecord]) -> String {
         guard let first = list.first else { return "Unknown" }
-        let best = list.max { $0.cinema.count < $1.cinema.count } ?? first
-        let cname = best.cinema.trimmingCharacters(in: .whitespacesAndNewlines)
-        let city = best.city.trimmingCharacters(in: .whitespacesAndNewlines)
-        return "\(cname.isEmpty ? "Unknown" : cname) (\(city.isEmpty ? "Unknown" : city))"
+        let resolved = storage.canonicalCinema(
+            cinemaId: first.cinema_id,
+            rawCinema: first.cinema,
+            rawCity: first.city
+        )
+        return "\(resolved.cinema) (\(resolved.city))"
     }
 
     @ViewBuilder
