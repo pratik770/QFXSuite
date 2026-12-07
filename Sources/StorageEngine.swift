@@ -8,8 +8,7 @@ final class QFXStorage: ObservableObject {
     @Published var cachedShowsList: [ShowRecord] = []
     @Published var availableDates: Set<String> = []
 
-    private var cachedIndexMap: [String: ShowRecord]? = nil
-    private var lastIndexLoadTime: Date? = nil
+    private var isMemoryLoaded = false
 
     private init() {}
 
@@ -26,6 +25,10 @@ final class QFXStorage: ObservableObject {
             return docs
         }
         return subSuite
+    }
+
+    var sqliteDBURL: URL {
+        suiteRootURL.appendingPathComponent("qfx_index.sqlite")
     }
 
     func ensureBaseFoldersExist() {
@@ -69,6 +72,15 @@ final class QFXStorage: ObservableObject {
         let data = try encoder.encode(value)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
+
+        // Automatically sync state JSON writes into SQLite index
+        if let dict = value as? [String: ShowRecord] {
+            let dbURL = sqliteDBURL
+            let records = Array(dict.values)
+            Task.detached(priority: .utility) {
+                QFXSQLiteIndex.shared.upsertShows(records, dbURL: dbURL)
+            }
+        }
     }
 
     func atomicWriteText(_ text: String, to url: URL) throws {
@@ -77,17 +89,18 @@ final class QFXStorage: ObservableObject {
     }
 
     func invalidateLocalIndex() {
-        cachedIndexMap = nil
-        lastIndexLoadTime = nil
+        isMemoryLoaded = false
     }
 
     func loadDailyState(date: String) -> [String: ShowRecord] {
         let stateURL = exportURL(category: "state", filename: "qfxb_state_\(date).json")
-        guard let data = try? Data(contentsOf: stateURL),
-              let dict = try? JSONDecoder().decode([String: ShowRecord].self, from: data) else {
-            return [:]
+        if let data = try? Data(contentsOf: stateURL),
+           let dict = try? JSONDecoder().decode([String: ShowRecord].self, from: data),
+           !dict.isEmpty {
+            return dict
         }
-        return dict
+        // Fallback to SQLite index if state JSON is absent
+        return QFXSQLiteIndex.shared.fetchShows(forDate: date, dbURL: sqliteDBURL)
     }
 
     func indexSeatLayoutIDs(for date: String) -> [String: URL] {
@@ -160,7 +173,7 @@ final class QFXStorage: ObservableObject {
         return nil
     }
 
-    // MARK: - Persist Single Show Live Seat Refresh (Snapshot JSON + Daily State + Daily CSVs + Cache)
+    // MARK: - Persist Single Show Live Seat Refresh (Snapshot JSON + Daily State + SQLite + Daily CSVs)
     func persistLiveSeatRefresh(show: ShowRecord, snapshot: [SeatItem]) async -> ShowRecord {
         var updated = show
         updated.transient_snapshot = snapshot
@@ -183,6 +196,7 @@ final class QFXStorage: ObservableObject {
             ss_id: updated.ss_id,
             cinema_id: updated.cinema_id,
             screen_id: updated.screen_id,
+            seat_layout_id: updated.seat_layout_id,
             date: updated.date,
             city: updated.city,
             cinema: updated.cinema,
@@ -203,18 +217,23 @@ final class QFXStorage: ObservableObject {
         )
         try? atomicWriteJSON(layoutPayload, to: targetFile)
 
-        // 2. Merge updated show into state/qfxb_state_<date>.json
+        // 2. Merge updated show into state/qfxb_state_<date>.json & SQLite
         var dayShows = loadDailyState(date: targetDate)
         dayShows[updated.ss_id] = updated
         let stateURL = exportURL(category: "state", filename: "qfxb_state_\(targetDate).json")
         try? atomicWriteJSON(dayShows, to: stateURL)
 
+        let dbURL = sqliteDBURL
+        await Task.detached(priority: .userInitiated) {
+            QFXSQLiteIndex.shared.upsertShows([updated], dbURL: dbURL)
+        }.value
+
         // 3. Regenerate daily CSV exports (shows, summary, movies, city_movie_cinema)
         regenerateDailyCSVs(targetDate: targetDate, showsDict: dayShows)
 
-        // 4. Refresh in-memory index so Dashboard & Analytics reflect new figures immediately
-        invalidateLocalIndex()
-        await refreshCache(force: true)
+        // 4. Refresh in-memory list from SQLite
+        isMemoryLoaded = false
+        await refreshCache(force: false)
 
         return updated
     }
@@ -225,10 +244,10 @@ final class QFXStorage: ObservableObject {
         }
 
         // shows/qfxb_shows_<date>.csv
-        var showsCSV = "date,ss_id,cinema_id,screen_id,is_new,city,cinema,hall,movie,format,show_time,ticket_prices,sold,boxoffice_sold,online_sold,channel_breakdown,capacity,occupancy_pct,gross_npr,net_npr\n"
+        var showsCSV = "date,ss_id,cinema_id,screen_id,seat_layout_id,is_new,city,cinema,hall,movie,format,show_time,ticket_prices,sold,boxoffice_sold,online_sold,channel_breakdown,capacity,occupancy_pct,gross_npr,net_npr\n"
         for r in sortedShows {
             let row = [
-                r.date, r.ss_id, r.cinema_id, r.screen_id, "\(r.is_new)", csvEsc(r.city), csvEsc(r.cinema), csvEsc(r.hall),
+                r.date, r.ss_id, r.cinema_id, r.screen_id, r.seat_layout_id, "\(r.is_new)", csvEsc(r.city), csvEsc(r.cinema), csvEsc(r.hall),
                 csvEsc(r.movie), csvEsc(r.format), csvEsc(r.show_time), csvEsc(r.ticket_prices),
                 "\(r.sold)", "\(r.boxoffice_sold)", "\(r.online_sold)", csvEsc(r.channel_breakdown),
                 "\(r.capacity)", "\(r.occupancy_pct)", "\(r.gross_npr)", "\(r.net_npr)"
@@ -317,62 +336,32 @@ final class QFXStorage: ObservableObject {
         return "\"\(escaped)\""
     }
 
-    // MARK: - Fast Local Index Cache
+    // MARK: - SQLite-Backed Cache Loader (Rebuilds from JSON Only on First Run or `force: true`)
     func refreshCache(force: Bool = false) async {
-        if !force, let cached = cachedIndexMap, !cached.isEmpty {
-            let list = Array(cached.values)
-            self.cachedShowsList = list
-            self.availableDates = Set(list.map(\.date))
+        if !force && isMemoryLoaded && !cachedShowsList.isEmpty {
             return
         }
 
         let root = suiteRootURL
-        let stateSubdir = QFXConfig.exportSubdirs["state"] ?? "state"
-        let seatSubdir = QFXConfig.exportSubdirs["seat_layout"] ?? "seat layout"
+        let dbURL = sqliteDBURL
+        let stateRoot = root.appendingPathComponent(QFXConfig.exportSubdirs["state"] ?? "state", isDirectory: true)
+        let seatRoot = root.appendingPathComponent(QFXConfig.exportSubdirs["seat_layout"] ?? "seat layout", isDirectory: true)
 
-        let loadedMap: [String: ShowRecord] = await Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
-            var merged: [String: ShowRecord] = [:]
+        let loadedList: [ShowRecord] = await Task.detached(priority: .userInitiated) {
+            let sqlEngine = QFXSQLiteIndex.shared
+            let existingRows = sqlEngine.rowCount(dbURL: dbURL)
 
-            var snapshotBySSID: [String: URL] = [:]
-            let seatRoot = root.appendingPathComponent(seatSubdir, isDirectory: true)
-            if fm.fileExists(atPath: seatRoot.path),
-               let seatEnum = fm.enumerator(at: seatRoot, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
-                while let fileURL = seatEnum.nextObject() as? URL {
-                    guard fileURL.pathExtension.lowercased() == "json" else { continue }
-                    let baseName = fileURL.deletingPathExtension().lastPathComponent
-                    if let openP = baseName.firstIndex(of: "("),
-                       let closeP = baseName[openP...].firstIndex(of: ")") {
-                        let sid = String(baseName[baseName.index(after: openP)..<closeP]).trimmingCharacters(in: .whitespaces)
-                        if !sid.isEmpty {
-                            snapshotBySSID[sid] = fileURL
-                        }
-                    }
-                }
+            // Rebuild SQLite index from state/ folder if DB is empty or user tapped "Reload Cache"
+            if force || existingRows == 0 {
+                sqlEngine.rebuildFromStateDirectory(stateRoot: stateRoot, seatRoot: seatRoot, dbURL: dbURL)
             }
 
-            let stateRoot = root.appendingPathComponent(stateSubdir, isDirectory: true)
-            if let files = try? fm.contentsOfDirectory(at: stateRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-                for fileURL in files where fileURL.pathExtension.lowercased() == "json" {
-                    guard let data = try? Data(contentsOf: fileURL),
-                          let dict = try? JSONDecoder().decode([String: ShowRecord].self, from: data) else { continue }
-                    for (sid, var rec) in dict {
-                        if snapshotBySSID[sid] != nil {
-                            rec.has_seat_snapshot = true
-                        }
-                        merged["\(rec.date)_\(sid)"] = rec
-                    }
-                }
-            }
-
-            return merged
+            return sqlEngine.fetchAllShows(dbURL: dbURL)
         }.value
 
-        cachedIndexMap = loadedMap
-        lastIndexLoadTime = Date()
-        let list = Array(loadedMap.values)
-        self.cachedShowsList = list
-        self.availableDates = Set(list.map(\.date))
+        self.cachedShowsList = loadedList
+        self.availableDates = Set(loadedList.map(\.date))
+        self.isMemoryLoaded = true
     }
 
     // MARK: - File Import Helpers
@@ -415,7 +404,7 @@ final class QFXStorage: ObservableObject {
             }
         }
 
-        invalidateLocalIndex()
+        isMemoryLoaded = false
         await refreshCache(force: true)
         return "Imported \(importedCount) file(s) into QFXSuite."
     }
@@ -429,7 +418,7 @@ final class QFXStorage: ObservableObject {
             defer { try? FileManager.default.removeItem(at: tempURL) }
             ensureBaseFoldersExist()
             let count = extractZipArchive(at: tempURL, to: suiteRootURL)
-            invalidateLocalIndex()
+            isMemoryLoaded = false
             await refreshCache(force: true)
             return "Downloaded and imported \(count) file(s)."
         } catch {
