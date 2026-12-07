@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct LauncherView: View {
     @Binding var targetDate: String
@@ -13,6 +14,7 @@ struct LauncherView: View {
     let onOpenSSIDScan: () -> Void
     let onOpenDashboard: () -> Void
     let onOpenAnalytics: () -> Void
+    let onOpenPortArchive: () -> Void
     let onOpenDriveSync: () -> Void
 
     @FocusState private var isDateFieldFocused: Bool
@@ -161,6 +163,16 @@ struct LauncherView: View {
                     )
 
                     ActionCardButton(
+                        title: "📦 Port Historical Archive",
+                        subtitle: "Convert raw SSID range folders, ZIPs & JSONs into deduplicated QFXSuite format",
+                        color: Color(hex: "#059669"),
+                        action: {
+                            isDateFieldFocused = false
+                            onOpenPortArchive()
+                        }
+                    )
+
+                    ActionCardButton(
                         title: "☁️ Google Drive Incremental Sync",
                         trailingBadge: Self.formatLastDoneBadge(timestamp: lastBackupTimestamp, now: context.date),
                         subtitle: "Uploads only new/changed files (SHA-256 diff) • \(driveLastSync)",
@@ -229,6 +241,186 @@ struct LauncherView: View {
             result.append(ch)
         }
         return result
+    }
+}
+
+// MARK: - In-App Historical Archive Port Modal
+struct PortArchiveModalView: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var storage = QFXStorage.shared
+
+    @State private var showFolderPicker = false
+    @State private var showFilesPicker = false
+    @State private var skipExistingSSIDs = true
+    @State private var writeSeatLayouts = true
+    @State private var isPorting = false
+    @State private var statusText = "Select an archive folder (containing SSID subfolders) or ZIP/JSON files to port into Scraper2.0."
+    @State private var lastStats: PortArchiveStats?
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Port Raw Archive into QFXSuite")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(.white)
+
+                    Text("Automatically parses raw QFX API JSONs inside folders or ZIP archives, deduplicates ss_id entries, normalizes swapped cinema/city names, generates compact hall blueprints, and updates SQLite.")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                }
+                .padding(12)
+                .background(Color(hex: "#131926"))
+                .cornerRadius(12)
+
+                VStack(spacing: 10) {
+                    Toggle(isOn: $skipExistingSSIDs) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Skip already-ported SSIDs")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundColor(.white)
+                            Text("Ignores duplicate ss_id entries already present in state/*.json")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(hex: "#9CA3AF"))
+                        }
+                    }
+                    .tint(Color(hex: "#059669"))
+
+                    Divider().background(Color(hex: "#1F2937"))
+
+                    Toggle(isOn: $writeSeatLayouts) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Generate deduplicated seat maps")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundColor(.white)
+                            Text("Writes hall_layouts/ blueprints + compact seat_states (~1–2 KB/show)")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(hex: "#9CA3AF"))
+                        }
+                    }
+                    .tint(Color(hex: "#059669"))
+                }
+                .padding(12)
+                .background(Color(hex: "#131926"))
+                .cornerRadius(12)
+
+                HStack(spacing: 10) {
+                    Button {
+                        showFolderPicker = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder.badge.plus")
+                            Text("Select Folder")
+                        }
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(isPorting ? Color(hex: "#374151") : Color(hex: "#059669"))
+                        .cornerRadius(11)
+                    }
+                    .disabled(isPorting)
+
+                    Button {
+                        showFilesPicker = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc.zipper")
+                            Text("Select ZIP / JSON")
+                        }
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(isPorting ? Color(hex: "#374151") : Color(hex: "#2563EB"))
+                        .cornerRadius(11)
+                    }
+                    .disabled(isPorting)
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        if isPorting {
+                            ProgressView()
+                                .tint(Color(hex: "#34D399"))
+                        }
+                        Text(statusText)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(Color(hex: "#34D399"))
+                    }
+
+                    if let st = lastStats {
+                        Divider().background(Color(hex: "#1F2937"))
+                        Text("• Files scanned: \(QFXHelpers.fmtNp(st.scannedFiles))")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(.white)
+                        Text("• New shows ported: \(QFXHelpers.fmtNp(st.importedShows)) across \(QFXHelpers.fmtNp(st.distinctDates)) day(s)")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(Color(hex: "#34D399"))
+                        Text("• Duplicate SSIDs skipped: \(QFXHelpers.fmtNp(st.skippedDuplicates))")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
+                        Text("• New hall blueprints: \(st.newBlueprints) • Time: \(String(format: "%.1f", st.elapsedSeconds))s")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(Color(hex: "#60A5FA"))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(Color(hex: "#131926"))
+                .cornerRadius(12)
+
+                Spacer()
+            }
+            .padding(16)
+            .background(Color(hex: "#0B0F17").ignoresSafeArea())
+            .navigationTitle("Port Historical Archive")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .disabled(isPorting)
+                }
+            }
+            .fileImporter(
+                isPresented: $showFolderPicker,
+                allowedContentTypes: [.folder],
+                allowsMultipleSelection: true
+            ) { result in
+                if case .success(let urls) = result, !urls.isEmpty {
+                    startPort(urls: urls)
+                }
+            }
+            .fileImporter(
+                isPresented: $showFilesPicker,
+                allowedContentTypes: [.zip, .json],
+                allowsMultipleSelection: true
+            ) { result in
+                if case .success(let urls) = result, !urls.isEmpty {
+                    startPort(urls: urls)
+                }
+            }
+        }
+    }
+
+    private func startPort(urls: [URL]) {
+        isPorting = true
+        lastStats = nil
+        statusText = "Starting archive conversion..."
+        Task {
+            let stats = await storage.portHistoricalArchive(
+                urls: urls,
+                skipExistingSSIDs: skipExistingSSIDs,
+                writeSeatLayouts: writeSeatLayouts
+            ) { msg in
+                Task { @MainActor in
+                    statusText = msg
+                }
+            }
+            lastStats = stats
+            isPorting = false
+            statusText = "✅ Port complete! \(QFXHelpers.fmtNp(stats.importedShows)) shows ready in Scraper2.0."
+        }
     }
 }
 
