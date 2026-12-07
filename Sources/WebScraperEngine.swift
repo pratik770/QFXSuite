@@ -357,28 +357,7 @@ final class QFXScraperEngine: ObservableObject {
                                 if let old = allExistingLayoutPaths[sidKey], old.path != targetFile.path {
                                     try? FileManager.default.removeItem(at: old)
                                 }
-                                let filePayload = SeatLayoutFile(
-                                    ss_id: record.ss_id,
-                                    cinema_id: record.cinema_id,
-                                    screen_id: record.screen_id,
-                                    date: record.date,
-                                    city: record.city,
-                                    cinema: record.cinema,
-                                    hall: record.hall,
-                                    movie: record.movie,
-                                    format: record.format,
-                                    show_time: record.show_time,
-                                    capacity: record.capacity,
-                                    sold: record.sold,
-                                    boxoffice_sold: record.boxoffice_sold,
-                                    online_sold: record.online_sold,
-                                    gross_npr: record.gross_npr,
-                                    net_npr: record.net_npr,
-                                    channel_counts: record.channel_counts,
-                                    channel_breakdown: record.channel_breakdown,
-                                    snapshot_saved_at: record.snapshot_saved_at,
-                                    seat_snapshot: snap
-                                )
+                                let filePayload = storage.buildDeduplicatedSeatLayoutFile(for: record, snapshot: snap)
                                 try? storage.atomicWriteJSON(filePayload, to: targetFile)
                                 allExistingLayoutPaths[sidKey] = targetFile
                             }
@@ -458,7 +437,6 @@ final class QFXScraperEngine: ObservableObject {
                 appendLog("📅 [QFXB] Multi-day \(modeLabel): \(validDates.first!) → \(validDates.last!) (\(validDates.count) days)")
             }
 
-            // Only fetch cities/cinemas when at least one date in the scan is today or future
             var sortedCities: [(key: Int, value: String)] = []
             var cinemaCount = 0
             let hasActiveOrFutureDates = validDates.contains { $0 >= todayStr }
@@ -562,8 +540,16 @@ final class QFXScraperEngine: ObservableObject {
                                 let reserved = (s["reserved_seats"] as? Int) ?? 0
                                 let apiSold = booked + reserved
 
-                                let cinemaId = s["cinema_id"] != nil ? "\(s["cinema_id"]!)" : (prev?.cinema_id ?? "")
-                                let screenId = s["screen_id"] != nil ? "\(s["screen_id"]!)" : (prev?.screen_id ?? "")
+                                let cinemaId = firstString(in: [s], keys: ["cinema_id", "cine_id"]).isEmpty
+                                    ? (prev?.cinema_id ?? "")
+                                    : firstString(in: [s], keys: ["cinema_id", "cine_id"])
+                                let screenId = firstString(in: [s], keys: ["screen_id"]).isEmpty
+                                    ? (prev?.screen_id ?? "")
+                                    : firstString(in: [s], keys: ["screen_id"])
+                                let seatLayoutId = firstString(in: [s], keys: ["seat_layout_id", "sl_id"]).isEmpty
+                                    ? (prev?.seat_layout_id ?? "")
+                                    : firstString(in: [s], keys: ["seat_layout_id", "sl_id"])
+
                                 let cinemaName = extractEnglishName(s, key: "cinema_name", fallback: (s["cine_name"] as? String) ?? prev?.cinema ?? "")
                                 let hallName = QFXHelpers.normalizeHall((s["screen_name"] as? String) ?? prev?.hall ?? "Screen_\(s["screen_id"] ?? "")")
                                 let movieTitle = ((s["movie_title"] as? String) ?? prev?.movie ?? "Movie_\(movieId)").trimmingCharacters(in: .whitespaces)
@@ -581,6 +567,7 @@ final class QFXScraperEngine: ObservableObject {
                                     ss_id: sidKey,
                                     cinema_id: cinemaId,
                                     screen_id: screenId,
+                                    seat_layout_id: seatLayoutId,
                                     is_new: isNew,
                                     city: cityName,
                                     cinema: cinemaName,
@@ -665,7 +652,7 @@ final class QFXScraperEngine: ObservableObject {
                     }
                 }
 
-                statusBanner = "💾 \(dayPrefix)Saving reports..."
+                statusBanner = "💾 \(dayPrefix)Saving deduplicated reports..."
                 saveAllExports(targetDate: targetDate, showsDict: discoveredShows, linkLines: linkLogLines, existingPaths: &existingLayoutPaths)
 
                 let daySold = discoveredShows.values.reduce(0) { $0 + $1.sold }
@@ -734,13 +721,14 @@ final class QFXScraperEngine: ObservableObject {
         let rawDate = firstString(in: sources, keys: ["ss_start_date", "show_date", "date", "ss_date"])
         let parsedDate = rawDate.count >= 10 ? String(rawDate.prefix(10)) : (existingRecord?.date ?? fallbackDate)
 
-        let cinemaId = firstString(in: sources, keys: ["cinema_id", "sl_cinema_id", "cine_id"]).isEmpty
-            ? (existingRecord?.cinema_id ?? "")
-            : firstString(in: sources, keys: ["cinema_id", "sl_cinema_id", "cine_id"])
+        let extractedCid = firstString(in: sources, keys: ["cinema_id", "sl_cinema_id", "cine_id"])
+        let cinemaId = extractedCid.isEmpty ? (existingRecord?.cinema_id ?? "") : extractedCid
 
-        let screenId = firstString(in: sources, keys: ["screen_id", "sl_screen_id"]).isEmpty
-            ? (existingRecord?.screen_id ?? "")
-            : firstString(in: sources, keys: ["screen_id", "sl_screen_id"])
+        let extractedSid = firstString(in: sources, keys: ["screen_id", "sl_screen_id"])
+        let screenId = extractedSid.isEmpty ? (existingRecord?.screen_id ?? "") : extractedSid
+
+        let extractedSlid = firstString(in: sources, keys: ["seat_layout_id", "sl_seat_layout_id", "sl_id"])
+        let seatLayoutId = extractedSlid.isEmpty ? (existingRecord?.seat_layout_id ?? "") : extractedSlid
 
         var city = firstString(in: sources, keys: ["city_name", "city"])
         if city.isEmpty, let mapped = cinemaLookup[cinemaId], !mapped.city.isEmpty {
@@ -773,6 +761,7 @@ final class QFXScraperEngine: ObservableObject {
             ss_id: ssId,
             cinema_id: cinemaId,
             screen_id: screenId,
+            seat_layout_id: seatLayoutId,
             is_new: !wasCached,
             city: city,
             cinema: cinema,
@@ -882,6 +871,11 @@ final class QFXScraperEngine: ObservableObject {
                 let s = "\(sid)".trimmingCharacters(in: .whitespacesAndNewlines)
                 if !s.isEmpty && s != "<null>" { info.screen_id = s }
             }
+            if info.seat_layout_id.isEmpty,
+               let slid = payload["seat_layout_id"] ?? firstSeat["seat_layout_id"] ?? firstSeat["sl_seat_layout_id"] ?? firstSeat["sl_id"] {
+                let s = "\(slid)".trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty && s != "<null>" { info.seat_layout_id = s }
+            }
         }
 
         info.capacity = realSeats.count
@@ -919,15 +913,7 @@ final class QFXScraperEngine: ObservableObject {
                 if let old = existingPaths[sidKey], old.path != targetFile.path {
                     try? FileManager.default.removeItem(at: old)
                 }
-                let filePayload = SeatLayoutFile(
-                    ss_id: show.ss_id, cinema_id: show.cinema_id, screen_id: show.screen_id,
-                    date: show.date, city: show.city, cinema: show.cinema,
-                    hall: show.hall, movie: show.movie, format: show.format, show_time: show.show_time,
-                    capacity: show.capacity, sold: show.sold, boxoffice_sold: show.boxoffice_sold,
-                    online_sold: show.online_sold, gross_npr: show.gross_npr, net_npr: show.net_npr,
-                    channel_counts: show.channel_counts, channel_breakdown: show.channel_breakdown,
-                    snapshot_saved_at: show.snapshot_saved_at, seat_snapshot: snap
-                )
+                let filePayload = storage.buildDeduplicatedSeatLayoutFile(for: show, snapshot: snap)
                 try? storage.atomicWriteJSON(filePayload, to: targetFile)
                 existingPaths[sidKey] = targetFile
             }
