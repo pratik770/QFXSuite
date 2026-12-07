@@ -78,12 +78,10 @@ final class QFXSQLiteIndex: @unchecked Sendable {
         """
         execSQL(validDB, createTableSQL)
 
-        // Safe column migration in case an older table existed
         ensureColumnExists(validDB, table: "shows", column: "cinema_id", definition: "TEXT NOT NULL DEFAULT ''")
         ensureColumnExists(validDB, table: "shows", column: "screen_id", definition: "TEXT NOT NULL DEFAULT ''")
         ensureColumnExists(validDB, table: "shows", column: "seat_layout_id", definition: "TEXT NOT NULL DEFAULT ''")
 
-        // Composite indexes for fast Dashboard, Analytics, and SSID sorting
         execSQL(validDB, "CREATE INDEX IF NOT EXISTS idx_shows_date_city_cinema ON shows (date, city, cinema);")
         execSQL(validDB, "CREATE INDEX IF NOT EXISTS idx_shows_movie_date ON shows (movie, date);")
         execSQL(validDB, "CREATE INDEX IF NOT EXISTS idx_shows_ssid ON shows (ss_id);")
@@ -443,7 +441,6 @@ final class QFXSQLiteIndex: @unchecked Sendable {
             upsertShows(batch, dbURL: dbURL)
         }
 
-        // One-time snapshot flag sync from seat layout/ folder during full rebuild
         var snapshotSSIDs = Set<String>()
         if fm.fileExists(atPath: seatRoot.path),
            let seatEnum = fm.enumerator(at: seatRoot, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
@@ -464,7 +461,6 @@ final class QFXSQLiteIndex: @unchecked Sendable {
         }
     }
 
-    // MARK: - C String Binding Helpers
     private func bindText(_ stmt: OpaquePointer, index: Int32, value: String) {
         sqlite3_bind_text(stmt, index, value, -1, SQLITE_TRANSIENT)
     }
