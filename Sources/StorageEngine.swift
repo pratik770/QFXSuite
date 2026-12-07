@@ -45,40 +45,84 @@ final class QFXStorage: ObservableObject {
         suiteRootURL.appendingPathComponent("cinemas_master.json")
     }
 
-    // MARK: - Canonical Cinema Name & ID Normalization
-    private static let fallbackAliasToCanonical: [String: String] = [
-        "qfx civil": "QFX Civil Mall",
-        "civil mall": "QFX Civil Mall",
-        "qfx labim": "QFX Labim Mall",
-        "labim mall": "QFX Labim Mall",
-        "qfx chhaya": "QFX Chhaya Center",
-        "chhaya center": "QFX Chhaya Center",
-        "qfx durbar": "QFX Durbar Cinemax",
-        "durbar cinemax": "QFX Durbar Cinemax",
-        "qfx rising": "QFX Rising Mall",
-        "rising mall": "QFX Rising Mall",
-        "qfx city square": "QFX City Square Mall",
-        "city square mall": "QFX City Square Mall",
-        "bhatbhateni bhaktapur": "QFX Bhaktapur",
-        "bhaktapur": "QFX Bhaktapur",
-        "qfx guna": "QFX Guna Cinema",
-        "guna cinema": "QFX Guna Cinema",
-        "jalma": "QFX Jalma",
-        "cg mall": "QFX CG Landmark",
-        "cg landmark": "QFX CG Landmark",
-        "trade mall": "QFX Trade Mall",
-        "bhatbhateni butwal": "QFX Butwal",
-        "butwal": "QFX Butwal",
-        "bageshwori": "QFX Bageshwori",
-        "biratnagar": "QFX Biratnagar",
-        "one stop": "QFX One Stop",
-        "damauli": "QFX Damauli",
-        "skyline mall": "QFX Skyline Mall"
+    // MARK: - Authoritative Venue & City Normalization Table
+    // Maps every historical/API cinema name or swapped city-as-cinema string to its single canonical (Cinema, City).
+    private static let canonicalVenueRules: [String: (cinema: String, city: String)] = [
+        // Kathmandu Valley
+        "qfx civil": ("Civil Mall", "Kathmandu"),
+        "civil mall": ("Civil Mall", "Kathmandu"),
+        "qfx civil mall": ("Civil Mall", "Kathmandu"),
+
+        "qfx labim": ("Labim Mall", "Lalitpur"),
+        "labim mall": ("Labim Mall", "Lalitpur"),
+        "qfx labim mall": ("Labim Mall", "Lalitpur"),
+
+        "qfx chhaya": ("Chhaya Center", "Kathmandu"),
+        "chhaya center": ("Chhaya Center", "Kathmandu"),
+        "qfx chhaya center": ("Chhaya Center", "Kathmandu"),
+
+        "qfx durbar": ("Durbar Cinemax", "Kathmandu"),
+        "durbar cinemax": ("Durbar Cinemax", "Kathmandu"),
+        "qfx durbar cinemax": ("Durbar Cinemax", "Kathmandu"),
+
+        "qfx rising": ("Rising Mall", "Kathmandu"),
+        "rising mall": ("Rising Mall", "Kathmandu"),
+        "qfx rising mall": ("Rising Mall", "Kathmandu"),
+
+        "qfx city square": ("City Square Mall", "Kathmandu"),
+        "city square mall": ("City Square Mall", "Kathmandu"),
+        "qfx city square mall": ("City Square Mall", "Kathmandu"),
+
+        "bhaktapur": ("QFX Bhaktapur", "Bhaktapur"),
+        "qfx bhaktapur": ("QFX Bhaktapur", "Bhaktapur"),
+        "bhatbhateni bhaktapur": ("QFX Bhaktapur", "Bhaktapur"),
+
+        "guna cinema": ("Guna Cinema", "Gwarko Chowk, Lalitpur"),
+        "qfx guna": ("Guna Cinema", "Gwarko Chowk, Lalitpur"),
+        "qfx guna cinema": ("Guna Cinema", "Gwarko Chowk, Lalitpur"),
+
+        // Outside Kathmandu Valley
+        "jalma": ("Jalma", "Narayangarh"),
+        "qfx jalma": ("Jalma", "Narayangarh"),
+
+        "cg mall": ("CG Mall", "Narayangarh"),
+        "cg landmark": ("CG Mall", "Narayangarh"),
+        "qfx cg landmark": ("CG Mall", "Narayangarh"),
+
+        "trade mall": ("Trade Mall", "Birgunj"),
+        "qfx trade mall": ("Trade Mall", "Birgunj"),
+
+        "skyline mall": ("Skyline Mall", "Birgunj"),
+        "qfx skyline mall": ("Skyline Mall", "Birgunj"),
+
+        "butwal": ("Bhatbhateni Butwal", "Butwal"),
+        "qfx butwal": ("Bhatbhateni Butwal", "Butwal"),
+        "bhatbhateni butwal": ("Bhatbhateni Butwal", "Butwal"),
+
+        "bageshwori": ("Bageshwori", "Nepalgunj"),
+        "qfx bageshwori": ("Bageshwori", "Nepalgunj"),
+
+        "one stop": ("One Stop Mall", "Birtamode"),
+        "one stop mall": ("One Stop Mall", "Birtamode"),
+        "qfx one stop": ("One Stop Mall", "Birtamode"),
+
+        "damauli": ("Apex Mall", "Damauli"),
+        "apex mall": ("Apex Mall", "Damauli"),
+        "qfx damauli": ("Apex Mall", "Damauli"),
+
+        "cineflix": ("Cineflix", "Itahari"),
+        "qfx cineflix": ("Cineflix", "Itahari"),
+
+        "biratnagar": ("QFX Biratnagar", "Biratnagar"),
+        "qfx biratnagar": ("QFX Biratnagar", "Biratnagar"),
+
+        "cineplex": ("Cineplex", "Pokhara"),
+        "qfx cineplex": ("Cineplex", "Pokhara")
     ]
 
     private static func normalizeAliasKey(_ text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return trimmed
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
             .replacingOccurrences(of: "  ", with: " ")
             .replacingOccurrences(of: "-", with: " ")
     }
@@ -112,14 +156,18 @@ final class QFXStorage: ObservableObject {
         var changed = false
         for item in entries {
             let cid = item.cinema_id.trimmingCharacters(in: .whitespacesAndNewlines)
-            let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            let city = item.city.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cid.isEmpty, !name.isEmpty else { continue }
+            let rawName = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawCity = item.city.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cid.isEmpty, !rawName.isEmpty else { continue }
 
-            let existing = cinemaMasterMap[cid]
-            let resolvedCity = city.isEmpty ? (existing?.city ?? "Unknown") : city
-            let updated = CanonicalCinema(cinema_id: cid, name: name, city: resolvedCity)
-            if existing != updated {
+            // Apply canonical venue rules so API variants never pollute cinemas_master.json
+            let key = Self.normalizeAliasKey(rawName)
+            let canonicalPair = Self.canonicalVenueRules[key]
+            let finalName = canonicalPair?.cinema ?? rawName
+            let finalCity = canonicalPair?.city ?? (rawCity.isEmpty ? (cinemaMasterMap[cid]?.city ?? "Unknown") : rawCity)
+
+            let updated = CanonicalCinema(cinema_id: cid, name: finalName, city: finalCity)
+            if cinemaMasterMap[cid] != updated {
                 cinemaMasterMap[cid] = updated
                 changed = true
             }
@@ -135,31 +183,37 @@ final class QFXStorage: ObservableObject {
         let cleanName = rawCinema.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanCity = rawCity.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 1. Direct lookup by authoritative cinema_id
+        let normNameKey = Self.normalizeAliasKey(cleanName)
+        let strippedNameKey = normNameKey.replacingOccurrences(of: "qfx ", with: "").trimmingCharacters(in: .whitespaces)
+
+        // 1. Check authoritative venue rules first (fixes Bhaktapur, One Stop, Damauli, Trade Mall, Butwal swaps)
+        if let rule = Self.canonicalVenueRules[normNameKey] ?? Self.canonicalVenueRules[strippedNameKey] {
+            let ruleKey = Self.normalizeAliasKey(rule.cinema)
+            let inferredCid = !cleanCid.isEmpty
+                ? cleanCid
+                : (nameToCinemaIdMap[ruleKey] ?? nameToCinemaIdMap[normNameKey] ?? nameToCinemaIdMap[strippedNameKey] ?? "")
+            return (inferredCid, rule.cinema, rule.city)
+        }
+
+        // 2. Check master cinema_id directory
         if !cleanCid.isEmpty, let master = cinemaMasterMap[cleanCid] {
-            let cityOut = !master.city.isEmpty && master.city != "Unknown"
+            let masterKey = Self.normalizeAliasKey(master.name)
+            if let rule = Self.canonicalVenueRules[masterKey] {
+                return (cleanCid, rule.cinema, rule.city)
+            }
+            let cityOut = (!master.city.isEmpty && master.city != "Unknown")
                 ? master.city
                 : (cleanCity.isEmpty ? "Unknown" : cleanCity)
             return (cleanCid, master.name, cityOut)
         }
 
-        // 2. Reverse lookup by alias/name to recover missing cinema_id and canonical name
-        let normKey = Self.normalizeAliasKey(cleanName)
-        let strippedKey = normKey.replacingOccurrences(of: "qfx ", with: "").trimmingCharacters(in: .whitespaces)
-
-        if let matchedCid = nameToCinemaIdMap[normKey] ?? nameToCinemaIdMap[strippedKey],
+        // 3. Reverse lookup by name in master directory
+        if let matchedCid = nameToCinemaIdMap[normNameKey] ?? nameToCinemaIdMap[strippedNameKey],
            let master = cinemaMasterMap[matchedCid] {
-            let cityOut = !master.city.isEmpty && master.city != "Unknown"
+            let cityOut = (!master.city.isEmpty && master.city != "Unknown")
                 ? master.city
                 : (cleanCity.isEmpty ? "Unknown" : cleanCity)
             return (matchedCid, master.name, cityOut)
-        }
-
-        // 3. Built-in historical alias normalization
-        if let mappedName = Self.fallbackAliasToCanonical[normKey] ?? Self.fallbackAliasToCanonical[strippedKey] {
-            let mappedNorm = Self.normalizeAliasKey(mappedName)
-            let inferredCid = cleanCid.isEmpty ? (nameToCinemaIdMap[mappedNorm] ?? "") : cleanCid
-            return (inferredCid, mappedName, cleanCity.isEmpty ? "Unknown" : cleanCity)
         }
 
         return (
@@ -705,9 +759,9 @@ final class QFXStorage: ObservableObject {
             return sqlEngine.fetchAllShows(dbURL: dbURL)
         }.value
 
-        // Learn any cinema_id -> (cinema, city) pairs present in historical records if not yet in master map
+        // Learn cinema_id -> canonical (cinema, city) pairs from records that have a cinema_id
         var discoveredMasters: [CanonicalCinema] = []
-        for r in rawList where !r.cinema_id.isEmpty && cinemaMasterMap[r.cinema_id] == nil {
+        for r in rawList where !r.cinema_id.isEmpty {
             let cleanName = r.cinema.trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleanName.isEmpty && cleanName != "Unknown" {
                 discoveredMasters.append(CanonicalCinema(cinema_id: r.cinema_id, name: cleanName, city: r.city))
