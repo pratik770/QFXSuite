@@ -1,40 +1,51 @@
-name: Scraper2.0
+name: QFXSuite
 options:
   bundleIdPrefix: com.indradev
   deploymentTarget:
     iOS: "17.0"
-packages:
-  ZIPFoundation:
-    url: https://github.com/weichsel/ZIPFoundation.git
-    from: "0.9.19"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    MARKETING_VERSION: "2.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGNING_ALLOWED: "NO"
+
 targets:
   QFXSuite:
     type: application
     platform: iOS
+    deploymentTarget: "17.0"
     sources:
       - path: Sources
-        excludes:
-          - Info.plist
-    dependencies:
-      - package: ZIPFoundation
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.indradev.qfxsuite
+        PRODUCT_NAME: QFXSuite
+        INFOPLIST_KEY_CFBundleDisplayName: "Scraper2.0"
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: "YES"
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: "YES"
+        INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UIFileSharingEnabled: "YES"
+        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: "YES"
+        GENERATE_INFOPLIST_FILE: "YES"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        OTHER_LDFLAGS:
+          - "-lsqlite3"
     info:
       path: Sources/Info.plist
       properties:
-        CFBundleDisplayName: Scraper2.0
-        CFBundleShortVersionString: "1.3.0"
-        CFBundleVersion: "4"
-        UILaunchScreen: {}
+        CFBundleDisplayName: "Scraper2.0"
+        CFBundleName: "Scraper2.0"
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        UILaunchScreen: {}
         NSAppTransportSecurity:
-          NSAllowsLocalNetworking: true
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
-          - UIInterfaceOrientationLandscapeLeft
-          - UIInterfaceOrientationLandscapeRight
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.indradev.scraper
-        CODE_SIGNING_ALLOWED: "NO"
-        CODE_SIGNING_REQUIRED: "NO"
-        CODE_SIGN_IDENTITY: ""
+          NSAllowsArbitraryLoads: true
