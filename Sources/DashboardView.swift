@@ -213,7 +213,7 @@ struct DashboardView: View {
             }
         }
         .background(Color(hex: "#0B0F17").ignoresSafeArea())
-        .navigationTitle("QFX Box Office")
+        .navigationTitle("Scraper2.0")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -317,7 +317,7 @@ struct DashboardView: View {
         .sheet(isPresented: $showShareSheet) {
             ShareActivitySheet(items: shareItems)
         }
-        .alert("QFX Box Office", isPresented: Binding(
+        .alert("Scraper2.0", isPresented: Binding(
             get: { importAlertMsg != nil },
             set: { if !$0 { importAlertMsg = nil } }
         )) {
@@ -348,7 +348,6 @@ struct DashboardView: View {
 
     private func cinemaDisplayTitle(for list: [ShowRecord]) -> String {
         guard let first = list.first else { return "Unknown" }
-        // Prefer the longest/most complete canonical name in the bucket
         let best = list.max { $0.cinema.count < $1.cinema.count } ?? first
         let cname = best.cinema.trimmingCharacters(in: .whitespacesAndNewlines)
         let city = best.city.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -763,7 +762,7 @@ struct DashboardView: View {
         let totalCap = shows.reduce(0) { $0 + $1.capacity }
         let occ = totalCap > 0 ? Double(totalSold) / Double(totalCap) * 100.0 : 0.0
         var lines = [
-            "🎬 QFX Box Office (\(selectedDate))",
+            "🎬 Scraper2.0 (\(selectedDate))",
             "Shows: \(shows.count) | Sold: \(QFXHelpers.fmtNp(totalSold))/\(QFXHelpers.fmtNp(totalCap)) (\(String(format: "%.1f", occ))%)",
             "Gross: NPR \(QFXHelpers.fmtNp(totalGross))",
             ""
@@ -784,7 +783,7 @@ struct DashboardView: View {
             let safeMovie = "\"\(s.movie.replacingOccurrences(of: "\"", with: "\"\""))\""
             rows.append("\(s.date),\(s.city),\(s.cinema_id),\(s.cinema),\(s.hall),\(safeMovie),\(s.show_time),\(s.ss_id),\(s.sold),\(s.capacity),\(String(format: "%.1f", s.occupancy_pct)),\(Int(s.gross_npr)),\(Int(s.net_npr)),\(s.boxoffice_sold),\(s.online_sold)")
         }
-        let csvURL = FileManager.default.temporaryDirectory.appendingPathComponent("qfx_dashboard_\(selectedDate).csv")
+        let csvURL = FileManager.default.temporaryDirectory.appendingPathComponent("scraper2_dashboard_\(selectedDate).csv")
         try? rows.joined(separator: "\n").data(using: .utf8)?.write(to: csvURL)
         shareItems = [csvURL]
         showShareSheet = true
