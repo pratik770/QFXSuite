@@ -1,6 +1,12 @@
 import Foundation
 import Compression
 
+struct CanonicalCinema: Codable, Hashable {
+    let cinema_id: String
+    let name: String
+    let city: String
+}
+
 @MainActor
 final class QFXStorage: ObservableObject {
     static let shared = QFXStorage()
@@ -9,8 +15,12 @@ final class QFXStorage: ObservableObject {
     @Published var availableDates: Set<String> = []
 
     private var isMemoryLoaded = false
+    private var cinemaMasterMap: [String: CanonicalCinema] = [:]
+    private var nameToCinemaIdMap: [String: String] = [:]
 
-    private init() {}
+    private init() {
+        loadCinemaDirectoryFromDisk()
+    }
 
     var suiteRootURL: URL {
         let fm = FileManager.default
@@ -31,6 +41,147 @@ final class QFXStorage: ObservableObject {
         suiteRootURL.appendingPathComponent("qfx_index.sqlite")
     }
 
+    private var cinemaMasterURL: URL {
+        suiteRootURL.appendingPathComponent("cinemas_master.json")
+    }
+
+    // MARK: - Canonical Cinema Name & ID Normalization
+    private static let fallbackAliasToCanonical: [String: String] = [
+        "qfx civil": "QFX Civil Mall",
+        "civil mall": "QFX Civil Mall",
+        "qfx labim": "QFX Labim Mall",
+        "labim mall": "QFX Labim Mall",
+        "qfx chhaya": "QFX Chhaya Center",
+        "chhaya center": "QFX Chhaya Center",
+        "qfx durbar": "QFX Durbar Cinemax",
+        "durbar cinemax": "QFX Durbar Cinemax",
+        "qfx rising": "QFX Rising Mall",
+        "rising mall": "QFX Rising Mall",
+        "qfx city square": "QFX City Square Mall",
+        "city square mall": "QFX City Square Mall",
+        "bhatbhateni bhaktapur": "QFX Bhaktapur",
+        "bhaktapur": "QFX Bhaktapur",
+        "qfx guna": "QFX Guna Cinema",
+        "guna cinema": "QFX Guna Cinema",
+        "jalma": "QFX Jalma",
+        "cg mall": "QFX CG Landmark",
+        "cg landmark": "QFX CG Landmark",
+        "trade mall": "QFX Trade Mall",
+        "bhatbhateni butwal": "QFX Butwal",
+        "butwal": "QFX Butwal",
+        "bageshwori": "QFX Bageshwori",
+        "biratnagar": "QFX Biratnagar",
+        "one stop": "QFX One Stop",
+        "damauli": "QFX Damauli",
+        "skyline mall": "QFX Skyline Mall"
+    ]
+
+    private static func normalizeAliasKey(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed
+            .replacingOccurrences(of: "  ", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+    }
+
+    private func loadCinemaDirectoryFromDisk() {
+        guard let data = try? Data(contentsOf: cinemaMasterURL),
+              let saved = try? JSONDecoder().decode([String: CanonicalCinema].self, from: data) else {
+            return
+        }
+        cinemaMasterMap = saved
+        rebuildReverseAliasMap()
+    }
+
+    private func rebuildReverseAliasMap() {
+        var rev: [String: String] = [:]
+        for (cid, entry) in cinemaMasterMap {
+            let normFull = Self.normalizeAliasKey(entry.name)
+            if !normFull.isEmpty {
+                rev[normFull] = cid
+            }
+            let stripped = normFull.replacingOccurrences(of: "qfx ", with: "").trimmingCharacters(in: .whitespaces)
+            if !stripped.isEmpty {
+                rev[stripped] = cid
+            }
+        }
+        nameToCinemaIdMap = rev
+    }
+
+    func updateCinemaDirectory(_ entries: [CanonicalCinema]) {
+        guard !entries.isEmpty else { return }
+        var changed = false
+        for item in entries {
+            let cid = item.cinema_id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let city = item.city.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cid.isEmpty, !name.isEmpty else { continue }
+
+            let existing = cinemaMasterMap[cid]
+            let resolvedCity = city.isEmpty ? (existing?.city ?? "Unknown") : city
+            let updated = CanonicalCinema(cinema_id: cid, name: name, city: resolvedCity)
+            if existing != updated {
+                cinemaMasterMap[cid] = updated
+                changed = true
+            }
+        }
+        if changed {
+            rebuildReverseAliasMap()
+            try? atomicWriteJSON(cinemaMasterMap, to: cinemaMasterURL)
+        }
+    }
+
+    func canonicalCinema(cinemaId: String, rawCinema: String, rawCity: String) -> (cinemaId: String, cinema: String, city: String) {
+        let cleanCid = cinemaId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = rawCinema.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCity = rawCity.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. Direct lookup by authoritative cinema_id
+        if !cleanCid.isEmpty, let master = cinemaMasterMap[cleanCid] {
+            let cityOut = !master.city.isEmpty && master.city != "Unknown"
+                ? master.city
+                : (cleanCity.isEmpty ? "Unknown" : cleanCity)
+            return (cleanCid, master.name, cityOut)
+        }
+
+        // 2. Reverse lookup by alias/name to recover missing cinema_id and canonical name
+        let normKey = Self.normalizeAliasKey(cleanName)
+        let strippedKey = normKey.replacingOccurrences(of: "qfx ", with: "").trimmingCharacters(in: .whitespaces)
+
+        if let matchedCid = nameToCinemaIdMap[normKey] ?? nameToCinemaIdMap[strippedKey],
+           let master = cinemaMasterMap[matchedCid] {
+            let cityOut = !master.city.isEmpty && master.city != "Unknown"
+                ? master.city
+                : (cleanCity.isEmpty ? "Unknown" : cleanCity)
+            return (matchedCid, master.name, cityOut)
+        }
+
+        // 3. Built-in historical alias normalization
+        if let mappedName = Self.fallbackAliasToCanonical[normKey] ?? Self.fallbackAliasToCanonical[strippedKey] {
+            let mappedNorm = Self.normalizeAliasKey(mappedName)
+            let inferredCid = cleanCid.isEmpty ? (nameToCinemaIdMap[mappedNorm] ?? "") : cleanCid
+            return (inferredCid, mappedName, cleanCity.isEmpty ? "Unknown" : cleanCity)
+        }
+
+        return (
+            cleanCid,
+            cleanName.isEmpty ? "Unknown" : cleanName,
+            cleanCity.isEmpty ? "Unknown" : cleanCity
+        )
+    }
+
+    func normalizeShowRecord(_ record: ShowRecord) -> ShowRecord {
+        var copy = record
+        let resolved = canonicalCinema(
+            cinemaId: record.cinema_id,
+            rawCinema: record.cinema,
+            rawCity: record.city
+        )
+        copy.cinema_id = resolved.cinemaId
+        copy.cinema = resolved.cinema
+        copy.city = resolved.city
+        return copy
+    }
+
     func ensureBaseFoldersExist() {
         let fm = FileManager.default
         let root = suiteRootURL
@@ -49,13 +200,14 @@ final class QFXStorage: ObservableObject {
     }
 
     func seatLayoutURL(for show: ShowRecord) -> URL {
+        let normalized = normalizeShowRecord(show)
         let baseDir = suiteRootURL.appendingPathComponent(QFXConfig.exportSubdirs["seat_layout"] ?? "seat layout", isDirectory: true)
-        let dateSeg = QFXHelpers.sanitizeSegment(show.date, fallback: QFXHelpers.todayString())
-        let citySeg = QFXHelpers.sanitizeSegment(show.city, fallback: "Unknown")
-        let cinemaSeg = QFXHelpers.sanitizeSegment(show.cinema, fallback: "Unknown")
-        let hallSeg = QFXHelpers.sanitizeSegment(show.hall, fallback: "Hall")
-        let timeSeg = QFXHelpers.sanitizeSegment(show.show_time, fallback: "00-00", isTime: true)
-        let movieSeg = QFXHelpers.sanitizeSegment(show.movie, fallback: "Movie")
+        let dateSeg = QFXHelpers.sanitizeSegment(normalized.date, fallback: QFXHelpers.todayString())
+        let citySeg = QFXHelpers.sanitizeSegment(normalized.city, fallback: "Unknown")
+        let cinemaSeg = QFXHelpers.sanitizeSegment(normalized.cinema, fallback: "Unknown")
+        let hallSeg = QFXHelpers.sanitizeSegment(normalized.hall, fallback: "Hall")
+        let timeSeg = QFXHelpers.sanitizeSegment(normalized.show_time, fallback: "00-00", isTime: true)
+        let movieSeg = QFXHelpers.sanitizeSegment(normalized.movie, fallback: "Movie")
 
         let dir = baseDir
             .appendingPathComponent(dateSeg, isDirectory: true)
@@ -63,7 +215,7 @@ final class QFXStorage: ObservableObject {
             .appendingPathComponent(cinemaSeg, isDirectory: true)
             .appendingPathComponent(hallSeg, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("\(timeSeg)(\(show.ss_id))_\(movieSeg).json")
+        return dir.appendingPathComponent("\(timeSeg)(\(normalized.ss_id))_\(movieSeg).json")
     }
 
     // MARK: - Pure Geometry Hall Blueprint + Tier-Level Show Pricing
@@ -85,6 +237,7 @@ final class QFXStorage: ObservableObject {
     }
 
     func buildDeduplicatedSeatLayoutFile(for show: ShowRecord, snapshot: [SeatItem]) -> SeatLayoutFile {
+        let normShow = normalizeShowRecord(show)
         var priceFreqByTier: [String: [Double: Int]] = [:]
         var netFreqByTier: [String: [Double: Int]] = [:]
 
@@ -111,31 +264,31 @@ final class QFXStorage: ObservableObject {
             }
         }
 
-        guard let layoutKey = resolvedLayoutKey(for: show), !snapshot.isEmpty else {
+        guard let layoutKey = resolvedLayoutKey(for: normShow), !snapshot.isEmpty else {
             return SeatLayoutFile(
-                ss_id: show.ss_id,
-                cinema_id: show.cinema_id,
-                screen_id: show.screen_id,
-                seat_layout_id: show.seat_layout_id,
+                ss_id: normShow.ss_id,
+                cinema_id: normShow.cinema_id,
+                screen_id: normShow.screen_id,
+                seat_layout_id: normShow.seat_layout_id,
                 layout_ref: "",
-                date: show.date,
-                city: show.city,
-                cinema: show.cinema,
-                hall: show.hall,
-                movie: show.movie,
-                format: show.format,
-                show_time: show.show_time,
-                capacity: show.capacity,
-                sold: show.sold,
-                boxoffice_sold: show.boxoffice_sold,
-                online_sold: show.online_sold,
-                gross_npr: show.gross_npr,
-                net_npr: show.net_npr,
+                date: normShow.date,
+                city: normShow.city,
+                cinema: normShow.cinema,
+                hall: normShow.hall,
+                movie: normShow.movie,
+                format: normShow.format,
+                show_time: normShow.show_time,
+                capacity: normShow.capacity,
+                sold: normShow.sold,
+                boxoffice_sold: normShow.boxoffice_sold,
+                online_sold: normShow.online_sold,
+                gross_npr: normShow.gross_npr,
+                net_npr: normShow.net_npr,
                 tier_prices: showTierPrices,
                 tier_nets: showTierNets,
-                channel_counts: show.channel_counts,
-                channel_breakdown: show.channel_breakdown,
-                snapshot_saved_at: show.snapshot_saved_at,
+                channel_counts: normShow.channel_counts,
+                channel_breakdown: normShow.channel_breakdown,
+                snapshot_saved_at: normShow.snapshot_saved_at,
                 seat_states: [],
                 seat_snapshot: snapshot
             )
@@ -160,14 +313,14 @@ final class QFXStorage: ObservableObject {
             }
             let blueprint = HallLayoutBlueprint(
                 layout_key: layoutKey,
-                seat_layout_id: show.seat_layout_id,
-                cinema_id: show.cinema_id,
-                screen_id: show.screen_id,
-                city: show.city,
-                cinema: show.cinema,
-                hall: show.hall,
+                seat_layout_id: normShow.seat_layout_id,
+                cinema_id: normShow.cinema_id,
+                screen_id: normShow.screen_id,
+                city: normShow.city,
+                cinema: normShow.cinema,
+                hall: normShow.hall,
                 capacity: snapshot.count,
-                updated_at: show.snapshot_saved_at.isEmpty ? ISO8601DateFormatter().string(from: Date()) : show.snapshot_saved_at,
+                updated_at: normShow.snapshot_saved_at.isEmpty ? ISO8601DateFormatter().string(from: Date()) : normShow.snapshot_saved_at,
                 seats: templates
             )
             try? atomicWriteJSON(blueprint, to: bpURL)
@@ -196,29 +349,29 @@ final class QFXStorage: ObservableObject {
         }
 
         return SeatLayoutFile(
-            ss_id: show.ss_id,
-            cinema_id: show.cinema_id,
-            screen_id: show.screen_id,
-            seat_layout_id: show.seat_layout_id,
+            ss_id: normShow.ss_id,
+            cinema_id: normShow.cinema_id,
+            screen_id: normShow.screen_id,
+            seat_layout_id: normShow.seat_layout_id,
             layout_ref: layoutKey,
-            date: show.date,
-            city: show.city,
-            cinema: show.cinema,
-            hall: show.hall,
-            movie: show.movie,
-            format: show.format,
-            show_time: show.show_time,
-            capacity: show.capacity,
-            sold: show.sold,
-            boxoffice_sold: show.boxoffice_sold,
-            online_sold: show.online_sold,
-            gross_npr: show.gross_npr,
-            net_npr: show.net_npr,
+            date: normShow.date,
+            city: normShow.city,
+            cinema: normShow.cinema,
+            hall: normShow.hall,
+            movie: normShow.movie,
+            format: normShow.format,
+            show_time: normShow.show_time,
+            capacity: normShow.capacity,
+            sold: normShow.sold,
+            boxoffice_sold: normShow.boxoffice_sold,
+            online_sold: normShow.online_sold,
+            gross_npr: normShow.gross_npr,
+            net_npr: normShow.net_npr,
             tier_prices: showTierPrices,
             tier_nets: showTierNets,
-            channel_counts: show.channel_counts,
-            channel_breakdown: show.channel_breakdown,
-            snapshot_saved_at: show.snapshot_saved_at,
+            channel_counts: normShow.channel_counts,
+            channel_breakdown: normShow.channel_breakdown,
+            snapshot_saved_at: normShow.snapshot_saved_at,
             seat_states: compactStates,
             seat_snapshot: []
         )
@@ -320,9 +473,10 @@ final class QFXStorage: ObservableObject {
         if let data = try? Data(contentsOf: stateURL),
            let dict = try? JSONDecoder().decode([String: ShowRecord].self, from: data),
            !dict.isEmpty {
-            return dict
+            return dict.mapValues { normalizeShowRecord($0) }
         }
         return QFXSQLiteIndex.shared.fetchShows(forDate: date, dbURL: sqliteDBURL)
+            .mapValues { normalizeShowRecord($0) }
     }
 
     func indexSeatLayoutIDs(for date: String) -> [String: URL] {
@@ -399,7 +553,7 @@ final class QFXStorage: ObservableObject {
     }
 
     func persistLiveSeatRefresh(show: ShowRecord, snapshot: [SeatItem]) async -> ShowRecord {
-        var updated = show
+        var updated = normalizeShowRecord(show)
         updated.transient_snapshot = snapshot
         updated.has_seat_snapshot = true
         if updated.snapshot_saved_at.isEmpty {
@@ -437,9 +591,9 @@ final class QFXStorage: ObservableObject {
     }
 
     func regenerateDailyCSVs(targetDate: String, showsDict: [String: ShowRecord]) {
-        let sortedShows = showsDict.values.sorted {
-            ($0.city, $0.cinema, $0.hall, $0.show_time) < ($1.city, $1.cinema, $1.hall, $1.show_time)
-        }
+        let sortedShows = showsDict.values
+            .map { normalizeShowRecord($0) }
+            .sorted { ($0.city, $0.cinema, $0.hall, $0.show_time) < ($1.city, $1.cinema, $1.hall, $1.show_time) }
 
         var showsCSV = "date,ss_id,cinema_id,screen_id,seat_layout_id,is_new,city,cinema,hall,movie,format,show_time,ticket_prices,sold,boxoffice_sold,online_sold,channel_breakdown,capacity,occupancy_pct,gross_npr,net_npr\n"
         for r in sortedShows {
@@ -540,7 +694,7 @@ final class QFXStorage: ObservableObject {
         let stateRoot = root.appendingPathComponent(QFXConfig.exportSubdirs["state"] ?? "state", isDirectory: true)
         let seatRoot = root.appendingPathComponent(QFXConfig.exportSubdirs["seat_layout"] ?? "seat layout", isDirectory: true)
 
-        let loadedList: [ShowRecord] = await Task.detached(priority: .userInitiated) {
+        let rawList: [ShowRecord] = await Task.detached(priority: .userInitiated) {
             let sqlEngine = QFXSQLiteIndex.shared
             let existingRows = sqlEngine.rowCount(dbURL: dbURL)
 
@@ -551,8 +705,39 @@ final class QFXStorage: ObservableObject {
             return sqlEngine.fetchAllShows(dbURL: dbURL)
         }.value
 
-        self.cachedShowsList = loadedList
-        self.availableDates = Set(loadedList.map(\.date))
+        // Learn any cinema_id -> (cinema, city) pairs present in historical records if not yet in master map
+        var discoveredMasters: [CanonicalCinema] = []
+        for r in rawList where !r.cinema_id.isEmpty && cinemaMasterMap[r.cinema_id] == nil {
+            let cleanName = r.cinema.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanName.isEmpty && cleanName != "Unknown" {
+                discoveredMasters.append(CanonicalCinema(cinema_id: r.cinema_id, name: cleanName, city: r.city))
+            }
+        }
+        if !discoveredMasters.isEmpty {
+            updateCinemaDirectory(discoveredMasters)
+        }
+
+        var normalizedList: [ShowRecord] = []
+        var changedRecords: [ShowRecord] = []
+        normalizedList.reserveCapacity(rawList.count)
+
+        for item in rawList {
+            let norm = normalizeShowRecord(item)
+            normalizedList.append(norm)
+            if norm.cinema != item.cinema || norm.city != item.city || norm.cinema_id != item.cinema_id {
+                changedRecords.append(norm)
+            }
+        }
+
+        if !changedRecords.isEmpty {
+            let toUpdate = changedRecords
+            Task.detached(priority: .utility) {
+                QFXSQLiteIndex.shared.upsertShows(toUpdate, dbURL: dbURL)
+            }
+        }
+
+        self.cachedShowsList = normalizedList
+        self.availableDates = Set(normalizedList.map(\.date))
         self.isMemoryLoaded = true
     }
 
