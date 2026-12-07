@@ -24,23 +24,112 @@ struct SeatMapView: View {
         return ["ALL"] + set.sorted()
     }
 
-    private var rowGroups: [(rowNum: Int, rowLabel: String, rowSeats: [SeatItem])] {
-        let grouped = Dictionary(grouping: seats) { $0.row ?? 0 }
-        return grouped.keys.sorted().map { rNum in
-            let rowItems = (grouped[rNum] ?? []).sorted { a, b in
-                let ca = a.col ?? QFXHelpers.naturalSeatNumber(a.seat)
-                let cb = b.col ?? QFXHelpers.naturalSeatNumber(b.seat)
-                if ca != cb { return ca < cb }
-                return a.seat < b.seat
+    private struct GridRowModel: Identifiable {
+        var id: String { "\(rowIndex)_\(rowLabel)" }
+        let rowIndex: Int
+        let rowLabel: String
+        let isWalkwayGap: Bool
+        let slots: [SeatItem?]
+    }
+
+    private var auditoriumGrid: (hasExplicitCoords: Bool, rows: [GridRowModel]) {
+        let validCoordSeats = seats.filter { $0.row != nil && $0.col != nil }
+
+        guard validCoordSeats.count >= max(1, seats.count / 2) else {
+            let grouped = Dictionary(grouping: seats) { $0.row ?? 0 }
+            let rows = grouped.keys.sorted().map { rNum -> GridRowModel in
+                let rowItems = (grouped[rNum] ?? []).sorted { a, b in
+                    let ca = a.col ?? QFXHelpers.naturalSeatNumber(a.seat)
+                    let cb = b.col ?? QFXHelpers.naturalSeatNumber(b.seat)
+                    if ca != cb { return ca < cb }
+                    return a.seat < b.seat
+                }
+                let label = rowItems.first.map { QFXHelpers.extractRowLetter($0.seat) } ?? String(rNum)
+                return GridRowModel(
+                    rowIndex: rNum,
+                    rowLabel: label.isEmpty ? String(rNum) : label,
+                    isWalkwayGap: false,
+                    slots: rowItems.map { Optional($0) }
+                )
             }
-            let label = rowItems.first.map { QFXHelpers.extractRowLetter($0.seat) } ?? String(rNum)
-            return (rowNum: rNum, rowLabel: label.isEmpty ? String(rNum) : label, rowSeats: rowItems)
+            return (false, rows)
         }
+
+        let allRows = validCoordSeats.compactMap(\.row)
+        let allCols = validCoordSeats.compactMap(\.col)
+        guard let minRow = allRows.min(),
+              let maxRow = allRows.max(),
+              let minCol = allCols.min(),
+              let maxCol = allCols.max() else {
+            return (false, [])
+        }
+
+        let rowSpan = maxRow - minRow + 1
+        let colSpan = maxCol - minCol + 1
+        let colRange: [Int] = colSpan <= 80
+            ? Array(minCol...maxCol)
+            : Array(Set(allCols)).sorted()
+
+        var lookup: [Int: [Int: SeatItem]] = [:]
+        var overflowByRow: [Int: [SeatItem]] = [:]
+
+        for seat in seats {
+            if let r = seat.row, let c = seat.col {
+                if lookup[r]?[c] == nil {
+                    lookup[r, default: [:]][c] = seat
+                } else {
+                    overflowByRow[r, default: []].append(seat)
+                }
+            } else {
+                overflowByRow[minRow, default: []].append(seat)
+            }
+        }
+
+        let rowRange: [Int] = rowSpan <= 60
+            ? Array(minRow...maxRow)
+            : Array(Set(allRows)).sorted()
+
+        var builtRows: [GridRowModel] = []
+        for r in rowRange {
+            let rowDict = lookup[r] ?? [:]
+            let extras = (overflowByRow[r] ?? []).sorted {
+                QFXHelpers.naturalSeatNumber($0.seat) < QFXHelpers.naturalSeatNumber($1.seat)
+            }
+
+            if rowDict.isEmpty && extras.isEmpty {
+                builtRows.append(GridRowModel(
+                    rowIndex: r,
+                    rowLabel: "",
+                    isWalkwayGap: true,
+                    slots: []
+                ))
+                continue
+            }
+
+            var slots: [SeatItem?] = colRange.map { c in rowDict[c] }
+            if !extras.isEmpty {
+                slots.append(contentsOf: extras.map { Optional($0) })
+            }
+
+            let firstSeat = slots.compactMap { $0 }.first
+            let extracted = firstSeat.map { QFXHelpers.extractRowLetter($0.seat) } ?? ""
+            let label = extracted.isEmpty ? String(r) : extracted
+
+            builtRows.append(GridRowModel(
+                rowIndex: r,
+                rowLabel: label,
+                isWalkwayGap: false,
+                slots: slots
+            ))
+        }
+
+        return (true, builtRows)
     }
 
     var body: some View {
+        let grid = auditoriumGrid
+
         VStack(spacing: 0) {
-            // Header Summary Card
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -74,6 +163,12 @@ struct SeatMapView: View {
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundColor(Color(hex: "#93C5FD"))
 
+                    if !currentShow.seat_layout_id.isEmpty {
+                        Text("Layout:\(currentShow.seat_layout_id)")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(Color(hex: "#A78BFA"))
+                    }
+
                     Spacer()
 
                     Text("\(QFXHelpers.fmtNp(currentShow.sold))/\(QFXHelpers.fmtNp(currentShow.capacity)) (\(String(format: "%.1f", currentShow.occupancy_pct))%)")
@@ -103,7 +198,6 @@ struct SeatMapView: View {
             .padding(12)
             .background(Color(hex: "#131926"))
 
-            // Legend + Filter Bar
             VStack(spacing: 6) {
                 HStack(spacing: 10) {
                     legendDot(color: Color(hex: "#1F2937"), label: "Open")
@@ -152,7 +246,6 @@ struct SeatMapView: View {
             .padding(.vertical, 8)
             .background(Color(hex: "#0F172A"))
 
-            // Screen Indicator
             VStack(spacing: 3) {
                 RoundedRectangle(cornerRadius: 3)
                     .fill(Color(hex: "#60A5FA").opacity(0.65))
@@ -164,7 +257,6 @@ struct SeatMapView: View {
             }
             .padding(.vertical, 8)
 
-            // Auditorium Seat Grid
             if seats.isEmpty {
                 Spacer()
                 VStack(spacing: 8) {
@@ -188,16 +280,31 @@ struct SeatMapView: View {
                 Spacer()
             } else {
                 ScrollView([.horizontal, .vertical]) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(rowGroups, id: \.rowNum) { group in
-                            HStack(spacing: 5) {
-                                Text(group.rowLabel)
-                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                    .foregroundColor(Color(hex: "#9CA3AF"))
-                                    .frame(width: 22, alignment: .trailing)
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(grid.rows) { group in
+                            if group.isWalkwayGap {
+                                Color.clear
+                                    .frame(height: 12)
+                            } else {
+                                HStack(spacing: 4) {
+                                    Text(group.rowLabel)
+                                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                        .foregroundColor(Color(hex: "#9CA3AF"))
+                                        .frame(width: 24, alignment: .trailing)
 
-                                ForEach(group.rowSeats) { seat in
-                                    seatCell(seat)
+                                    ForEach(Array(group.slots.enumerated()), id: \.offset) { _, seatOpt in
+                                        if let seat = seatOpt {
+                                            seatCell(seat)
+                                        } else {
+                                            Color.clear
+                                                .frame(width: 28, height: 24)
+                                        }
+                                    }
+
+                                    Text(group.rowLabel)
+                                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                        .foregroundColor(Color(hex: "#9CA3AF"))
+                                        .frame(width: 24, alignment: .leading)
                                 }
                             }
                         }
@@ -280,10 +387,12 @@ struct SeatMapView: View {
             statusLine = "CACHED SNAPSHOT"
             return
         }
-        if let savedFile = storage.loadSeatLayoutSnapshot(for: show) {
-            seats = savedFile.seat_snapshot
+        if let loaded = storage.loadSeatLayoutSnapshot(for: show) {
+            let savedFile = loaded.file
+            seats = loaded.seats
             if !savedFile.cinema_id.isEmpty { currentShow.cinema_id = savedFile.cinema_id }
             if !savedFile.screen_id.isEmpty { currentShow.screen_id = savedFile.screen_id }
+            if !savedFile.seat_layout_id.isEmpty { currentShow.seat_layout_id = savedFile.seat_layout_id }
             currentShow.capacity = max(currentShow.capacity, savedFile.capacity)
             currentShow.sold = max(currentShow.sold, savedFile.sold)
             currentShow.boxoffice_sold = max(currentShow.boxoffice_sold, savedFile.boxoffice_sold)
@@ -400,6 +509,11 @@ struct SeatMapView: View {
             if nextShow.screen_id.isEmpty, let sid = firstSeat["screen_id"] ?? firstSeat["sl_screen_id"] {
                 let s = "\(sid)".trimmingCharacters(in: .whitespacesAndNewlines)
                 if !s.isEmpty && s != "<null>" { nextShow.screen_id = s }
+            }
+            if nextShow.seat_layout_id.isEmpty,
+               let slid = payload["seat_layout_id"] ?? firstSeat["seat_layout_id"] ?? firstSeat["sl_seat_layout_id"] ?? firstSeat["sl_id"] {
+                let s = "\(slid)".trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty && s != "<null>" { nextShow.seat_layout_id = s }
             }
         }
         nextShow.capacity = realSeats.count
