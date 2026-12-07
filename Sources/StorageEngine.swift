@@ -66,6 +66,230 @@ final class QFXStorage: ObservableObject {
         return dir.appendingPathComponent("\(timeSeg)(\(show.ss_id))_\(movieSeg).json")
     }
 
+    // MARK: - Pure Geometry Hall Blueprint + Tier-Level Show Pricing
+    func resolvedLayoutKey(for show: ShowRecord) -> String? {
+        let slid = show.seat_layout_id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !slid.isEmpty {
+            return "sl_\(QFXHelpers.sanitizeSegment(slid, fallback: slid))"
+        }
+        let cid = show.cinema_id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sid = show.screen_id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cid.isEmpty && !sid.isEmpty {
+            return "c\(QFXHelpers.sanitizeSegment(cid, fallback: cid))_s\(QFXHelpers.sanitizeSegment(sid, fallback: sid))"
+        }
+        return nil
+    }
+
+    func hallBlueprintURL(layoutKey: String) -> URL {
+        exportURL(category: "hall_layouts", filename: "layout_\(layoutKey).json")
+    }
+
+    func buildDeduplicatedSeatLayoutFile(for show: ShowRecord, snapshot: [SeatItem]) -> SeatLayoutFile {
+        var priceFreqByTier: [String: [Double: Int]] = [:]
+        var netFreqByTier: [String: [Double: Int]] = [:]
+
+        for item in snapshot {
+            if item.price > 0 {
+                priceFreqByTier[item.tier, default: [:]][item.price, default: 0] += 1
+            }
+            if item.net > 0 {
+                netFreqByTier[item.tier, default: [:]][item.net, default: 0] += 1
+            }
+        }
+
+        var showTierPrices: [String: Double] = [:]
+        for (tier, counts) in priceFreqByTier {
+            if let best = counts.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key < $1.key })?.key {
+                showTierPrices[tier] = best
+            }
+        }
+
+        var showTierNets: [String: Double] = [:]
+        for (tier, counts) in netFreqByTier {
+            if let best = counts.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key < $1.key })?.key {
+                showTierNets[tier] = best
+            }
+        }
+
+        guard let layoutKey = resolvedLayoutKey(for: show), !snapshot.isEmpty else {
+            return SeatLayoutFile(
+                ss_id: show.ss_id,
+                cinema_id: show.cinema_id,
+                screen_id: show.screen_id,
+                seat_layout_id: show.seat_layout_id,
+                layout_ref: "",
+                date: show.date,
+                city: show.city,
+                cinema: show.cinema,
+                hall: show.hall,
+                movie: show.movie,
+                format: show.format,
+                show_time: show.show_time,
+                capacity: show.capacity,
+                sold: show.sold,
+                boxoffice_sold: show.boxoffice_sold,
+                online_sold: show.online_sold,
+                gross_npr: show.gross_npr,
+                net_npr: show.net_npr,
+                tier_prices: showTierPrices,
+                tier_nets: showTierNets,
+                channel_counts: show.channel_counts,
+                channel_breakdown: show.channel_breakdown,
+                snapshot_saved_at: show.snapshot_saved_at,
+                seat_states: [],
+                seat_snapshot: snapshot
+            )
+        }
+
+        let bpURL = hallBlueprintURL(layoutKey: layoutKey)
+        var shouldWriteBlueprint = true
+        if let existingData = try? Data(contentsOf: bpURL),
+           let existingBP = try? JSONDecoder().decode(HallLayoutBlueprint.self, from: existingData),
+           existingBP.capacity == snapshot.count {
+            shouldWriteBlueprint = false
+        }
+
+        if shouldWriteBlueprint {
+            let templates = snapshot.map { item in
+                HallSeatTemplate(
+                    seat: item.seat,
+                    row: item.row,
+                    col: item.col,
+                    tier: item.tier
+                )
+            }
+            let blueprint = HallLayoutBlueprint(
+                layout_key: layoutKey,
+                seat_layout_id: show.seat_layout_id,
+                cinema_id: show.cinema_id,
+                screen_id: show.screen_id,
+                city: show.city,
+                cinema: show.cinema,
+                hall: show.hall,
+                capacity: snapshot.count,
+                updated_at: show.snapshot_saved_at.isEmpty ? ISO8601DateFormatter().string(from: Date()) : show.snapshot_saved_at,
+                seats: templates
+            )
+            try? atomicWriteJSON(blueprint, to: bpURL)
+        }
+
+        var compactStates: [CompactSeatState] = []
+        for item in snapshot {
+            let tierDefaultPrice = showTierPrices[item.tier] ?? 0
+            let tierDefaultNet = showTierNets[item.tier] ?? 0
+            let priceDiffers = abs(tierDefaultPrice - item.price) > 0.01
+            let netDiffers = abs(tierDefaultNet - item.net) > 0.01
+
+            if item.sold || item.hold || priceDiffers || netDiffers {
+                compactStates.append(CompactSeatState(
+                    seat: item.seat,
+                    sold: item.sold,
+                    hold: item.hold,
+                    status: item.status,
+                    channel: item.channel,
+                    channel_id: item.channel_id,
+                    group: item.group,
+                    price: priceDiffers ? item.price : nil,
+                    net: netDiffers ? item.net : nil
+                ))
+            }
+        }
+
+        return SeatLayoutFile(
+            ss_id: show.ss_id,
+            cinema_id: show.cinema_id,
+            screen_id: show.screen_id,
+            seat_layout_id: show.seat_layout_id,
+            layout_ref: layoutKey,
+            date: show.date,
+            city: show.city,
+            cinema: show.cinema,
+            hall: show.hall,
+            movie: show.movie,
+            format: show.format,
+            show_time: show.show_time,
+            capacity: show.capacity,
+            sold: show.sold,
+            boxoffice_sold: show.boxoffice_sold,
+            online_sold: show.online_sold,
+            gross_npr: show.gross_npr,
+            net_npr: show.net_npr,
+            tier_prices: showTierPrices,
+            tier_nets: showTierNets,
+            channel_counts: show.channel_counts,
+            channel_breakdown: show.channel_breakdown,
+            snapshot_saved_at: show.snapshot_saved_at,
+            seat_states: compactStates,
+            seat_snapshot: []
+        )
+    }
+
+    func hydrateSeats(from file: SeatLayoutFile) -> [SeatItem] {
+        if !file.seat_snapshot.isEmpty {
+            return file.seat_snapshot
+        }
+
+        let key: String = {
+            if !file.layout_ref.isEmpty { return file.layout_ref }
+            if !file.seat_layout_id.isEmpty {
+                return "sl_\(QFXHelpers.sanitizeSegment(file.seat_layout_id, fallback: file.seat_layout_id))"
+            }
+            if !file.cinema_id.isEmpty && !file.screen_id.isEmpty {
+                return "c\(QFXHelpers.sanitizeSegment(file.cinema_id, fallback: file.cinema_id))_s\(QFXHelpers.sanitizeSegment(file.screen_id, fallback: file.screen_id))"
+            }
+            return ""
+        }()
+
+        guard !key.isEmpty,
+              let bpData = try? Data(contentsOf: hallBlueprintURL(layoutKey: key)),
+              let blueprint = try? JSONDecoder().decode(HallLayoutBlueprint.self, from: bpData) else {
+            return []
+        }
+
+        var stateBySeat: [String: CompactSeatState] = [:]
+        stateBySeat.reserveCapacity(file.seat_states.count)
+        for st in file.seat_states {
+            stateBySeat[st.seat] = st
+        }
+
+        return blueprint.seats.map { tmpl in
+            let basePrice = file.tier_prices[tmpl.tier] ?? 0
+            let baseNet = file.tier_nets[tmpl.tier] ?? 0
+
+            if let st = stateBySeat[tmpl.seat] {
+                return SeatItem(
+                    seat: tmpl.seat,
+                    row: tmpl.row,
+                    col: tmpl.col,
+                    tier: tmpl.tier,
+                    price: st.price ?? basePrice,
+                    net: st.net ?? baseNet,
+                    sold: st.sold,
+                    hold: st.hold,
+                    status: st.status,
+                    channel: st.channel,
+                    channel_id: st.channel_id,
+                    group: st.group
+                )
+            } else {
+                return SeatItem(
+                    seat: tmpl.seat,
+                    row: tmpl.row,
+                    col: tmpl.col,
+                    tier: tmpl.tier,
+                    price: basePrice,
+                    net: baseNet,
+                    sold: false,
+                    hold: false,
+                    status: "0",
+                    channel: "",
+                    channel_id: nil,
+                    group: "AVAILABLE"
+                )
+            }
+        }
+    }
+
     func atomicWriteJSON<T: Encodable>(_ value: T, to url: URL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -73,7 +297,6 @@ final class QFXStorage: ObservableObject {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
 
-        // Automatically sync state JSON writes into SQLite index
         if let dict = value as? [String: ShowRecord] {
             let dbURL = sqliteDBURL
             let records = Array(dict.values)
@@ -99,7 +322,6 @@ final class QFXStorage: ObservableObject {
            !dict.isEmpty {
             return dict
         }
-        // Fallback to SQLite index if state JSON is absent
         return QFXSQLiteIndex.shared.fetchShows(forDate: date, dbURL: sqliteDBURL)
     }
 
@@ -129,7 +351,6 @@ final class QFXStorage: ObservableObject {
         return map
     }
 
-    /// Indexes all cached seat layout JSON files across all dates by `ss_id`
     func allCachedSeatLayoutIDs() -> [String: URL] {
         let baseDir = suiteRootURL
             .appendingPathComponent(QFXConfig.exportSubdirs["seat_layout"] ?? "seat layout", isDirectory: true)
@@ -155,25 +376,28 @@ final class QFXStorage: ObservableObject {
         return map
     }
 
-    func loadSeatLayoutSnapshot(for show: ShowRecord) -> SeatLayoutFile? {
+    func loadSeatLayoutSnapshot(for show: ShowRecord) -> (file: SeatLayoutFile, seats: [SeatItem])? {
         let directURL = seatLayoutURL(for: show)
         if let data = try? Data(contentsOf: directURL),
-           let decoded = try? JSONDecoder().decode(SeatLayoutFile.self, from: data),
-           !decoded.seat_snapshot.isEmpty {
-            return decoded
+           let decoded = try? JSONDecoder().decode(SeatLayoutFile.self, from: data) {
+            let hydrated = hydrateSeats(from: decoded)
+            if !hydrated.isEmpty {
+                return (decoded, hydrated)
+            }
         }
 
         let indexed = indexSeatLayoutIDs(for: show.date)
         if let fallbackURL = indexed[show.ss_id],
            let data = try? Data(contentsOf: fallbackURL),
-           let decoded = try? JSONDecoder().decode(SeatLayoutFile.self, from: data),
-           !decoded.seat_snapshot.isEmpty {
-            return decoded
+           let decoded = try? JSONDecoder().decode(SeatLayoutFile.self, from: data) {
+            let hydrated = hydrateSeats(from: decoded)
+            if !hydrated.isEmpty {
+                return (decoded, hydrated)
+            }
         }
         return nil
     }
 
-    // MARK: - Persist Single Show Live Seat Refresh (Snapshot JSON + Daily State + SQLite + Daily CSVs)
     func persistLiveSeatRefresh(show: ShowRecord, snapshot: [SeatItem]) async -> ShowRecord {
         var updated = show
         updated.transient_snapshot = snapshot
@@ -185,39 +409,15 @@ final class QFXStorage: ObservableObject {
         let targetDate = updated.date.isEmpty ? QFXHelpers.todayString() : updated.date
         updated.date = targetDate
 
-        // 1. Write / overwrite seat layout/<date>/<city>/<cinema>/<hall>/<time>(<ss_id>)_<movie>.json
         let existingPaths = indexSeatLayoutIDs(for: targetDate)
         let targetFile = seatLayoutURL(for: updated)
         if let oldPath = existingPaths[updated.ss_id], oldPath.path != targetFile.path {
             try? FileManager.default.removeItem(at: oldPath)
         }
 
-        let layoutPayload = SeatLayoutFile(
-            ss_id: updated.ss_id,
-            cinema_id: updated.cinema_id,
-            screen_id: updated.screen_id,
-            seat_layout_id: updated.seat_layout_id,
-            date: updated.date,
-            city: updated.city,
-            cinema: updated.cinema,
-            hall: updated.hall,
-            movie: updated.movie,
-            format: updated.format,
-            show_time: updated.show_time,
-            capacity: updated.capacity,
-            sold: updated.sold,
-            boxoffice_sold: updated.boxoffice_sold,
-            online_sold: updated.online_sold,
-            gross_npr: updated.gross_npr,
-            net_npr: updated.net_npr,
-            channel_counts: updated.channel_counts,
-            channel_breakdown: updated.channel_breakdown,
-            snapshot_saved_at: updated.snapshot_saved_at,
-            seat_snapshot: snapshot
-        )
+        let layoutPayload = buildDeduplicatedSeatLayoutFile(for: updated, snapshot: snapshot)
         try? atomicWriteJSON(layoutPayload, to: targetFile)
 
-        // 2. Merge updated show into state/qfxb_state_<date>.json & SQLite
         var dayShows = loadDailyState(date: targetDate)
         dayShows[updated.ss_id] = updated
         let stateURL = exportURL(category: "state", filename: "qfxb_state_\(targetDate).json")
@@ -228,10 +428,8 @@ final class QFXStorage: ObservableObject {
             QFXSQLiteIndex.shared.upsertShows([updated], dbURL: dbURL)
         }.value
 
-        // 3. Regenerate daily CSV exports (shows, summary, movies, city_movie_cinema)
         regenerateDailyCSVs(targetDate: targetDate, showsDict: dayShows)
 
-        // 4. Refresh in-memory list from SQLite
         isMemoryLoaded = false
         await refreshCache(force: false)
 
@@ -243,7 +441,6 @@ final class QFXStorage: ObservableObject {
             ($0.city, $0.cinema, $0.hall, $0.show_time) < ($1.city, $1.cinema, $1.hall, $1.show_time)
         }
 
-        // shows/qfxb_shows_<date>.csv
         var showsCSV = "date,ss_id,cinema_id,screen_id,seat_layout_id,is_new,city,cinema,hall,movie,format,show_time,ticket_prices,sold,boxoffice_sold,online_sold,channel_breakdown,capacity,occupancy_pct,gross_npr,net_npr\n"
         for r in sortedShows {
             let row = [
@@ -256,7 +453,6 @@ final class QFXStorage: ObservableObject {
         }
         try? atomicWriteText(showsCSV, to: exportURL(category: "shows", filename: "qfxb_shows_\(targetDate).csv"))
 
-        // summary/qfxb_summary_<date>.csv
         struct HallAgg { var shows = 0, sold = 0, bo = 0, onl = 0, cap = 0; var gross = 0.0, net = 0.0 }
         var hallStats: [String: (city: String, cinema: String, hall: String, st: HallAgg)] = [:]
         for r in sortedShows {
@@ -278,7 +474,6 @@ final class QFXStorage: ObservableObject {
         }
         try? atomicWriteText(summaryCSV, to: exportURL(category: "summary", filename: "qfxb_summary_\(targetDate).csv"))
 
-        // movies/qfxb_movies_<date>.csv
         var movieStats: [String: HallAgg] = [:]
         for r in sortedShows {
             var st = movieStats[r.movie, default: HallAgg()]
@@ -300,7 +495,6 @@ final class QFXStorage: ObservableObject {
         }
         try? atomicWriteText(moviesCSV, to: exportURL(category: "movies", filename: "qfxb_movies_\(targetDate).csv"))
 
-        // city_movie_cinema/qfxb_city_movie_cinema_<date>.csv
         var cmcCSV = "Date,City,City_Total_Tickets,City_Total_Gross_NPR,Movie,Movie_City_Tickets,Movie_City_Gross_NPR,Cinema,Shows,Tickets_Sold,BoxOffice_Sold,Online_Sold,Total_Capacity,Occupancy_Pct,Gross_NPR,Net_NPR\n"
         let byCity = Dictionary(grouping: sortedShows) { $0.city }
         for (cityName, cityRows) in byCity.sorted(by: { $0.value.reduce(0) { $0 + $1.gross_npr } > $1.value.reduce(0) { $0 + $1.gross_npr } }) {
@@ -336,7 +530,6 @@ final class QFXStorage: ObservableObject {
         return "\"\(escaped)\""
     }
 
-    // MARK: - SQLite-Backed Cache Loader (Rebuilds from JSON Only on First Run or `force: true`)
     func refreshCache(force: Bool = false) async {
         if !force && isMemoryLoaded && !cachedShowsList.isEmpty {
             return
@@ -351,7 +544,6 @@ final class QFXStorage: ObservableObject {
             let sqlEngine = QFXSQLiteIndex.shared
             let existingRows = sqlEngine.rowCount(dbURL: dbURL)
 
-            // Rebuild SQLite index from state/ folder if DB is empty or user tapped "Reload Cache"
             if force || existingRows == 0 {
                 sqlEngine.rebuildFromStateDirectory(stateRoot: stateRoot, seatRoot: seatRoot, dbURL: dbURL)
             }
@@ -364,7 +556,6 @@ final class QFXStorage: ObservableObject {
         self.isMemoryLoaded = true
     }
 
-    // MARK: - File Import Helpers
     func importPickedURLs(_ urls: [URL]) async -> String {
         ensureBaseFoldersExist()
         let fm = FileManager.default
@@ -383,6 +574,8 @@ final class QFXStorage: ObservableObject {
                 let destFolder: String
                 if name.hasPrefix("qfxb_state_") {
                     destFolder = "state"
+                } else if name.hasPrefix("layout_") {
+                    destFolder = "hall_layouts"
                 } else if name.hasPrefix("qfxb_shows_") {
                     destFolder = "shows"
                 } else if name.hasPrefix("qfxb_summary_") {
