@@ -335,10 +335,30 @@ struct DashboardView: View {
         }
     }
 
+    // MARK: - Canonical Cinema Grouping Key (`cinema_id` primary, normalized name fallback)
+    private func cinemaGroupKey(for s: ShowRecord) -> String {
+        let cid = s.cinema_id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cid.isEmpty {
+            return "cid:\(cid)"
+        }
+        let cname = s.cinema.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let city = s.city.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "name:\(cname)|\(city)"
+    }
+
+    private func cinemaDisplayTitle(for list: [ShowRecord]) -> String {
+        guard let first = list.first else { return "Unknown" }
+        // Prefer the longest/most complete canonical name in the bucket
+        let best = list.max { $0.cinema.count < $1.cinema.count } ?? first
+        let cname = best.cinema.trimmingCharacters(in: .whitespacesAndNewlines)
+        let city = best.city.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(cname.isEmpty ? "Unknown" : cname) (\(city.isEmpty ? "Unknown" : city))"
+    }
+
     @ViewBuilder
     private func groupedMoviesList(shows: [ShowRecord]) -> some View {
         let grouped = Dictionary(grouping: shows) { $0.movie.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let entries = buildGroupedStats(grouped: grouped)
+        let entries = buildGroupedStats(grouped: grouped, titleResolver: { key, _ in key })
 
         ScrollView {
             LazyVStack(spacing: 8) {
@@ -371,7 +391,7 @@ struct DashboardView: View {
     @ViewBuilder
     private func groupedCitiesList(shows: [ShowRecord]) -> some View {
         let grouped = Dictionary(grouping: shows) { $0.city.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let entries = buildGroupedStats(grouped: grouped)
+        let entries = buildGroupedStats(grouped: grouped, titleResolver: { key, _ in key })
 
         ScrollView {
             LazyVStack(spacing: 8) {
@@ -403,10 +423,10 @@ struct DashboardView: View {
 
     @ViewBuilder
     private func groupedCinemasList(shows: [ShowRecord]) -> some View {
-        let grouped = Dictionary(grouping: shows) {
-            "\($0.cinema.trimmingCharacters(in: .whitespacesAndNewlines)) (\($0.city.trimmingCharacters(in: .whitespacesAndNewlines)))"
+        let grouped = Dictionary(grouping: shows) { cinemaGroupKey(for: $0) }
+        let entries = buildGroupedStats(grouped: grouped) { _, list in
+            cinemaDisplayTitle(for: list)
         }
-        let entries = buildGroupedStats(grouped: grouped)
 
         ScrollView {
             LazyVStack(spacing: 8) {
@@ -439,7 +459,7 @@ struct DashboardView: View {
     @ViewBuilder
     private func rankedGroupCardLabel(rank: Int, item: GroupedDashboardEntry) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("#\(rank) \(item.key)")
+            Text("#\(rank) \(item.displayTitle)")
                 .font(.system(size: 14.5, weight: .bold))
                 .foregroundColor(.white)
                 .multilineTextAlignment(.leading)
@@ -487,34 +507,35 @@ struct DashboardView: View {
 
     @ViewBuilder
     private func groupedShowsByCinemaList(shows: [ShowRecord]) -> some View {
-        let grouped = Dictionary(grouping: shows) {
-            "\($0.cinema.trimmingCharacters(in: .whitespacesAndNewlines)) (\($0.city.trimmingCharacters(in: .whitespacesAndNewlines)))"
-        }
+        let grouped = Dictionary(grouping: shows) { cinemaGroupKey(for: $0) }
         let sortedCinemaKeys = grouped.keys.sorted { a, b in
+            let listA = grouped[a] ?? []
+            let listB = grouped[b] ?? []
             if sortMode == 1 {
-                let ga = (grouped[a] ?? []).reduce(0.0) { $0 + $1.gross_npr }
-                let gb = (grouped[b] ?? []).reduce(0.0) { $0 + $1.gross_npr }
+                let ga = listA.reduce(0.0) { $0 + $1.gross_npr }
+                let gb = listB.reduce(0.0) { $0 + $1.gross_npr }
                 return ga > gb
             }
-            return a < b
+            return cinemaDisplayTitle(for: listA) < cinemaDisplayTitle(for: listB)
         }
 
         ScrollView {
             LazyVStack(spacing: 10) {
-                ForEach(sortedCinemaKeys, id: \.self) { cinemaHeader in
-                    let list = sortShowRecords(grouped[cinemaHeader] ?? [])
+                ForEach(sortedCinemaKeys, id: \.self) { groupKey in
+                    let list = sortShowRecords(grouped[groupKey] ?? [])
+                    let cinemaHeader = cinemaDisplayTitle(for: list)
                     let cGross = list.reduce(0.0) { $0 + $1.gross_npr }
                     let cSold = list.reduce(0) { $0 + $1.sold }
                     let cCap = list.reduce(0) { $0 + $1.capacity }
                     let cOccInt = cCap > 0 ? Int((Double(cSold) / Double(cCap) * 100.0).rounded()) : 0
-                    let isCollapsed = collapsedShowGroups.contains(cinemaHeader)
+                    let isCollapsed = collapsedShowGroups.contains(groupKey)
 
                     VStack(alignment: .leading, spacing: 6) {
                         Button {
                             if isCollapsed {
-                                collapsedShowGroups.remove(cinemaHeader)
+                                collapsedShowGroups.remove(groupKey)
                             } else {
-                                collapsedShowGroups.insert(cinemaHeader)
+                                collapsedShowGroups.insert(groupKey)
                             }
                         } label: {
                             HStack {
@@ -583,6 +604,7 @@ struct DashboardView: View {
 
     private struct GroupedDashboardEntry {
         let key: String
+        let displayTitle: String
         let gross: Double
         let sold: Int
         let cap: Int
@@ -597,7 +619,10 @@ struct DashboardView: View {
         }
     }
 
-    private func buildGroupedStats(grouped: [String: [ShowRecord]]) -> [GroupedDashboardEntry] {
+    private func buildGroupedStats(
+        grouped: [String: [ShowRecord]],
+        titleResolver: (String, [ShowRecord]) -> String
+    ) -> [GroupedDashboardEntry] {
         grouped.map { key, list in
             let gross = list.reduce(0.0) { $0 + $1.gross_npr }
             let sold = list.reduce(0) { $0 + $1.sold }
@@ -605,8 +630,10 @@ struct DashboardView: View {
             let bo = list.reduce(0) { $0 + $1.boxoffice_sold }
             let onl = list.reduce(0) { $0 + $1.online_sold }
             let occ = cap > 0 ? (Double(sold) / Double(cap)) * 100.0 : 0.0
+            let title = titleResolver(key, list)
             return GroupedDashboardEntry(
                 key: key.isEmpty ? "Unknown" : key,
+                displayTitle: title.isEmpty ? "Unknown" : title,
                 gross: gross,
                 sold: sold,
                 cap: cap,
@@ -696,7 +723,7 @@ struct DashboardView: View {
             if selectedStatus == "Upcoming" && Self.checkShowStarted(dateStr: s.date, timeStr: s.show_time) { return false }
             if !q.isEmpty {
                 let channelsStr = s.channel_counts.keys.joined(separator: " ")
-                let hay = "\(s.movie) \(s.cinema) \(s.hall) \(s.city) \(s.ss_id) \(s.show_time) \(channelsStr)".lowercased()
+                let hay = "\(s.movie) \(s.cinema) \(s.hall) \(s.city) \(s.ss_id) \(s.cinema_id) \(s.show_time) \(channelsStr)".lowercased()
                 if !hay.contains(q) { return false }
             }
             return true
@@ -752,10 +779,10 @@ struct DashboardView: View {
     }
 
     private func exportCSV(shows: [ShowRecord]) {
-        var rows = ["date,city,cinema,hall,movie,show_time,ss_id,sold,capacity,occupancy_pct,gross_npr,net_npr,bo_sold,onl_sold"]
+        var rows = ["date,city,cinema_id,cinema,hall,movie,show_time,ss_id,sold,capacity,occupancy_pct,gross_npr,net_npr,bo_sold,onl_sold"]
         for s in shows {
             let safeMovie = "\"\(s.movie.replacingOccurrences(of: "\"", with: "\"\""))\""
-            rows.append("\(s.date),\(s.city),\(s.cinema),\(s.hall),\(safeMovie),\(s.show_time),\(s.ss_id),\(s.sold),\(s.capacity),\(String(format: "%.1f", s.occupancy_pct)),\(Int(s.gross_npr)),\(Int(s.net_npr)),\(s.boxoffice_sold),\(s.online_sold)")
+            rows.append("\(s.date),\(s.city),\(s.cinema_id),\(s.cinema),\(s.hall),\(safeMovie),\(s.show_time),\(s.ss_id),\(s.sold),\(s.capacity),\(String(format: "%.1f", s.occupancy_pct)),\(Int(s.gross_npr)),\(Int(s.net_npr)),\(s.boxoffice_sold),\(s.online_sold)")
         }
         let csvURL = FileManager.default.temporaryDirectory.appendingPathComponent("qfx_dashboard_\(selectedDate).csv")
         try? rows.joined(separator: "\n").data(using: .utf8)?.write(to: csvURL)
