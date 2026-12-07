@@ -7,6 +7,15 @@ struct CanonicalCinema: Codable, Hashable {
     let city: String
 }
 
+struct PortArchiveStats: Sendable {
+    let scannedFiles: Int
+    let importedShows: Int
+    let skippedDuplicates: Int
+    let distinctDates: Int
+    let newBlueprints: Int
+    let elapsedSeconds: Double
+}
+
 @MainActor
 final class QFXStorage: ObservableObject {
     static let shared = QFXStorage()
@@ -52,7 +61,7 @@ final class QFXStorage: ObservableObject {
     }
 
     // MARK: - Authoritative Venue & City Normalization Table
-    private static let canonicalVenueRules: [String: (cinema: String, city: String)] = [
+    nonisolated static let canonicalVenueRules: [String: (cinema: String, city: String)] = [
         // Kathmandu Valley
         "qfx civil": ("Civil Mall", "Kathmandu"),
         "civil mall": ("Civil Mall", "Kathmandu"),
@@ -125,11 +134,25 @@ final class QFXStorage: ObservableObject {
         "qfx cineplex": ("Cineplex", "Pokhara")
     ]
 
-    private static func normalizeAliasKey(_ text: String) -> String {
+    nonisolated static func normalizeAliasKey(_ text: String) -> String {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .replacingOccurrences(of: "  ", with: " ")
             .replacingOccurrences(of: "-", with: " ")
+    }
+
+    nonisolated static func normalizeVenuePair(rawCinema: String, rawCity: String) -> (cinema: String, city: String) {
+        let cleanName = rawCinema.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCity = rawCity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normKey = normalizeAliasKey(cleanName)
+        let strippedKey = normKey.replacingOccurrences(of: "qfx ", with: "").trimmingCharacters(in: .whitespaces)
+        if let rule = canonicalVenueRules[normKey] ?? canonicalVenueRules[strippedKey] {
+            return rule
+        }
+        return (
+            cleanName.isEmpty ? "Unknown" : cleanName,
+            cleanCity.isEmpty ? "Unknown" : cleanCity
+        )
     }
 
     private func loadCinemaDirectoryFromDisk() {
@@ -828,6 +851,478 @@ final class QFXStorage: ObservableObject {
         self.totalIndexedShowCount = result.totalCount
         self.windowStartDate = result.winStart
         self.isMemoryLoaded = true
+    }
+
+    // MARK: - Built-In Historical Archive Port Engine (Folders, ZIPs & Raw JSONs -> Deduplicated QFXSuite)
+    func portHistoricalArchive(
+        urls: [URL],
+        skipExistingSSIDs: Bool = true,
+        writeSeatLayouts: Bool = true,
+        onProgress: @escaping @Sendable (String) -> Void
+    ) async -> PortArchiveStats {
+        ensureBaseFoldersExist()
+        let root = suiteRootURL
+        let dbURL = sqliteDBURL
+
+        let stats = await Task.detached(priority: .userInitiated) {
+            Self.runBackgroundPortWorker(
+                urls: urls,
+                suiteRoot: root,
+                dbURL: dbURL,
+                skipExistingSSIDs: skipExistingSSIDs,
+                writeSeatLayouts: writeSeatLayouts,
+                onProgress: onProgress
+            )
+        }.value
+
+        isMemoryLoaded = false
+        onDemandDateCache.removeAll()
+        await refreshCache(force: false)
+        return stats
+    }
+
+    nonisolated private static func runBackgroundPortWorker(
+        urls: [URL],
+        suiteRoot: URL,
+        dbURL: URL,
+        skipExistingSSIDs: Bool,
+        writeSeatLayouts: Bool,
+        onProgress: @escaping @Sendable (String) -> Void
+    ) -> PortArchiveStats {
+        let tStart = Date()
+        let fm = FileManager.default
+        let stateDir = suiteRoot.appendingPathComponent(QFXConfig.exportSubdirs["state"] ?? "state", isDirectory: true)
+        let seatRoot = suiteRoot.appendingPathComponent(QFXConfig.exportSubdirs["seat_layout"] ?? "seat layout", isDirectory: true)
+        let hallDir = suiteRoot.appendingPathComponent(QFXConfig.exportSubdirs["hall_layouts"] ?? "hall_layouts", isDirectory: true)
+        try? fm.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: seatRoot, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: hallDir, withIntermediateDirectories: true)
+
+        var seenSSIDs = Set<String>()
+        if skipExistingSSIDs,
+           let stateFiles = try? fm.contentsOfDirectory(at: stateDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            let dec = JSONDecoder()
+            for sf in stateFiles where sf.pathExtension.lowercased() == "json" {
+                if let data = try? Data(contentsOf: sf),
+                   let dict = try? dec.decode([String: ShowRecord].self, from: data) {
+                    seenSSIDs.formUnion(dict.keys)
+                }
+            }
+        }
+
+        var writtenBlueprints = Set<String>()
+        if let bpFiles = try? fm.contentsOfDirectory(at: hallDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for bp in bpFiles where bp.pathExtension.lowercased() == "json" {
+                writtenBlueprints.insert(bp.deletingPathExtension().lastPathComponent)
+            }
+        }
+
+        var dailyShows: [String: [String: ShowRecord]] = [:]
+        var sqlBatch: [ShowRecord] = []
+        var scannedFiles = 0
+        var importedShows = 0
+        var skippedDuplicates = 0
+        var newBlueprints = 0
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+
+        func processJSONData(_ data: Data, filenameHint: String) {
+            scannedFiles += 1
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+
+            let payload = (rawObj["data"] as? [String: Any]) ?? rawObj
+            var records = payload["Records"] as? [[String: Any]]
+            if (records == nil || records!.isEmpty),
+               let legacySnap = rawObj["seat_snapshot"] as? [[String: Any]], !legacySnap.isEmpty {
+                records = legacySnap
+            }
+            guard let seatRecords = records, !seatRecords.isEmpty else { return }
+
+            let firstSeat = seatRecords[0]
+            func firstStr(_ keys: [String], fallback: String = "") -> String {
+                for dict in [payload, firstSeat] {
+                    for k in keys {
+                        if let v = dict[k] {
+                            let s = "\(v)".trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !s.isEmpty && s != "<null>" && s != "null" { return s }
+                        }
+                    }
+                }
+                return fallback
+            }
+
+            var ssId = firstStr(["ss_id", "schedule_id", "show_id"])
+            if ssId.isEmpty,
+               let openP = filenameHint.firstIndex(of: "("),
+               let closeP = filenameHint[openP...].firstIndex(of: ")") {
+                ssId = String(filenameHint[filenameHint.index(after: openP)..<closeP]).trimmingCharacters(in: .whitespaces)
+            }
+            guard !ssId.isEmpty else { return }
+
+            if seenSSIDs.contains(ssId) {
+                skippedDuplicates += 1
+                return
+            }
+
+            let rawDate = firstStr(["ss_start_date", "date", "show_date"])
+            let dateStr = rawDate.count >= 10 ? String(rawDate.prefix(10)) : ""
+            guard dateStr.count == 10, dateStr[dateStr.index(dateStr.startIndex, offsetBy: 4)] == "-" else { return }
+
+            let cinemaId = firstStr(["cinema_id", "sl_cinema_id", "cine_id"])
+            let screenId = firstStr(["screen_id", "sl_screen_id"])
+            let seatLayoutId = firstStr(["seat_layout_id", "sl_seat_layout_id", "sl_id"])
+
+            let rawCinema = firstStr(["cinema_name", "cine_name", "cinema"])
+            let rawCity = firstStr(["city_name", "city"])
+            let normalizedVenue = normalizeVenuePair(rawCinema: rawCinema, rawCity: rawCity)
+
+            let rawHall = firstStr(["screen_name", "hall_name", "hall"], fallback: screenId.isEmpty ? "Hall" : "SCREEN \(screenId)")
+            let hall = QFXHelpers.normalizeHall(rawHall)
+            let movie = firstStr(["movie_title", "movie_name", "movie"], fallback: "SSID_\(ssId)")
+            let format = firstStr(["mf_name", "format"])
+            let showTime = firstStr(["ss_start_show_time", "show_time"])
+
+            var realSeats: [[String: Any]] = []
+            for s in seatRecords {
+                let sname = ((s["sl_seat_name"] as? String) ?? (s["seat"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+                let srt = ((s["srt_name"] as? String) ?? "").lowercased()
+                if !sname.isEmpty && srt != "no seat" {
+                    realSeats.append(s)
+                }
+            }
+            guard !realSeats.isEmpty else { return }
+
+            seenSSIDs.insert(ssId)
+
+            var sold = 0, boSold = 0, onlSold = 0, otherSold = 0
+            var boGross = 0.0, onlGross = 0.0, grossNPR = 0.0, netNPR = 0.0
+            var chCounts: [String: Int] = [:]
+            var chGross: [String: Double] = [:]
+            var tierPriceFreq: [String: [Double: Int]] = [:]
+            var tierNetFreq: [String: [Double: Int]] = [:]
+            var snapshot: [SeatItem] = []
+            snapshot.reserveCapacity(realSeats.count)
+
+            for s in realSeats {
+                let seatName = ((s["sl_seat_name"] as? String) ?? (s["seat"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+                let tier = ((s["sst_seat_type"] as? String) ?? (s["tier"] as? String) ?? "Standard").trimmingCharacters(in: .whitespaces)
+                let pos = s["posSeatPrice"] as? [String: Any]
+                let price = (s["seat_price"] as? Double) ?? (s["price"] as? Double) ?? Double("\(s["seat_price"] ?? "")") ?? (pos?["seat_price"] as? Double) ?? 0
+                let net = (s["seat_net_price"] as? Double) ?? (s["net"] as? Double) ?? Double("\(s["seat_net_price"] ?? "")") ?? (pos?["seat_net_price"] as? Double) ?? 0
+
+                if price > 0 { tierPriceFreq[tier, default: [:]][price, default: 0] += 1 }
+                if net > 0 { tierNetFreq[tier, default: [:]][net, default: 0] += 1 }
+
+                let stVal = s["sl_seat_status"] ?? s["status"] ?? "0"
+                let stStr = "\(stVal)".trimmingCharacters(in: .whitespaces)
+                let isDone = (s["is_booking_done"] as? Bool) ?? (s["sold"] as? Bool) ?? ((s["is_booking_done"] as? Int ?? 0) == 1)
+                let isSold = isDone || ["1", "2", "booked", "sold"].contains(stStr.lowercased())
+                let isHold = !isSold && !["0", "", "available"].contains(stStr.lowercased())
+
+                let rawCh = ((s["booking_channel"] as? String) ?? (s["channel"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+                let chId: String? = {
+                    if let cid = s["booking_channel_id"] ?? s["channel_id"] {
+                        let str = "\(cid)".trimmingCharacters(in: .whitespaces)
+                        return (str.isEmpty || str == "<null>") ? nil : str
+                    }
+                    return nil
+                }()
+                let bCol = ((s["booking_color"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+                let grp = isSold ? QFXHelpers.classifyChannel(channelName: rawCh, channelId: chId, bookingColor: bCol) : "AVAILABLE"
+
+                if isSold {
+                    sold += 1
+                    grossNPR += price
+                    netNPR += net
+                    let lbl = rawCh.isEmpty ? "UNKNOWN" : rawCh
+                    chCounts[lbl, default: 0] += 1
+                    chGross[lbl, default: 0] += price
+                    if grp == "BOXOFFICE" {
+                        boSold += 1; boGross += price
+                    } else if grp == "ONLINE" {
+                        onlSold += 1; onlGross += price
+                    } else {
+                        otherSold += 1
+                    }
+                }
+
+                let rowV = (s["sl_row_num"] as? Int) ?? (s["sl_row_index"] as? Int) ?? (s["row"] as? Int)
+                let colV = (s["sl_col_num"] as? Int) ?? (s["sl_col_index"] as? Int) ?? (s["col"] as? Int)
+                snapshot.append(SeatItem(
+                    seat: seatName, row: rowV, col: colV, tier: tier,
+                    price: price, net: net, sold: isSold, hold: isHold,
+                    status: stStr, channel: rawCh, channel_id: chId, group: grp
+                ))
+            }
+
+            var tierPrices: [String: Double] = [:]
+            for (t, cnt) in tierPriceFreq {
+                if let best = cnt.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key < $1.key })?.key {
+                    tierPrices[t] = best
+                }
+            }
+            var tierNets: [String: Double] = [:]
+            for (t, cnt) in tierNetFreq {
+                if let best = cnt.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key < $1.key })?.key {
+                    tierNets[t] = best
+                }
+            }
+
+            let cap = snapshot.count
+            let occ = cap > 0 ? (Double(sold) / Double(cap) * 1000).rounded() / 10 : 0
+            let isoNow = ISO8601DateFormatter().string(from: Date())
+            let chBreakdown = QFXHelpers.formatChannelBreakdown(chCounts)
+
+            let showRec = ShowRecord(
+                date: dateStr,
+                ss_id: ssId,
+                cinema_id: cinemaId,
+                screen_id: screenId,
+                seat_layout_id: seatLayoutId,
+                is_new: false,
+                city: normalizedVenue.city,
+                cinema: normalizedVenue.cinema,
+                hall: hall,
+                movie: movie,
+                format: format,
+                show_time: showTime,
+                capacity: cap,
+                sold: sold,
+                boxoffice_sold: boSold,
+                online_sold: onlSold,
+                other_sold: otherSold,
+                boxoffice_gross: (boGross * 100).rounded() / 100,
+                online_gross: (onlGross * 100).rounded() / 100,
+                channel_counts: chCounts,
+                channel_gross: chGross,
+                channel_breakdown: chBreakdown,
+                has_seat_snapshot: writeSeatLayouts,
+                snapshot_saved_at: writeSeatLayouts ? isoNow : "",
+                ticket_prices: tierPrices.map { "\($0.key): \(Int($0.value))" }.joined(separator: ", "),
+                gross_npr: (grossNPR * 100).rounded() / 100,
+                net_npr: (netNPR * 100).rounded() / 100,
+                occupancy_pct: occ,
+                discovery_url: "\(QFXConfig.seatLayoutURL)/\(ssId)"
+            )
+
+            if writeSeatLayouts {
+                let layoutKey: String = {
+                    if !seatLayoutId.isEmpty { return "sl_\(QFXHelpers.sanitizeSegment(seatLayoutId, fallback: seatLayoutId))" }
+                    if !cinemaId.isEmpty && !screenId.isEmpty {
+                        return "c\(QFXHelpers.sanitizeSegment(cinemaId, fallback: cinemaId))_s\(QFXHelpers.sanitizeSegment(screenId, fallback: screenId))"
+                    }
+                    return ""
+                }()
+
+                if !layoutKey.isEmpty {
+                    let bpFilename = "layout_\(layoutKey)"
+                    if !writtenBlueprints.contains(bpFilename) {
+                        let bpURL = hallDir.appendingPathComponent("\(bpFilename).json")
+                        let bpObj = HallLayoutBlueprint(
+                            layout_key: layoutKey,
+                            seat_layout_id: seatLayoutId,
+                            cinema_id: cinemaId,
+                            screen_id: screenId,
+                            city: normalizedVenue.city,
+                            cinema: normalizedVenue.cinema,
+                            hall: hall,
+                            capacity: cap,
+                            updated_at: isoNow,
+                            seats: snapshot.map { HallSeatTemplate(seat: $0.seat, row: $0.row, col: $0.col, tier: $0.tier) }
+                        )
+                        if let bpData = try? encoder.encode(bpObj) {
+                            try? bpData.write(to: bpURL, options: .atomic)
+                            writtenBlueprints.insert(bpFilename)
+                            newBlueprints += 1
+                        }
+                    }
+                }
+
+                var compactStates: [CompactSeatState] = []
+                for item in snapshot {
+                    let defP = tierPrices[item.tier] ?? 0
+                    let defN = tierNets[item.tier] ?? 0
+                    let pDiff = abs(defP - item.price) > 0.01
+                    let nDiff = abs(defN - item.net) > 0.01
+                    if item.sold || item.hold || pDiff || nDiff {
+                        compactStates.append(CompactSeatState(
+                            seat: item.seat, sold: item.sold, hold: item.hold,
+                            status: item.status, channel: item.channel, channel_id: item.channel_id,
+                            group: item.group, price: pDiff ? item.price : nil, net: nDiff ? item.net : nil
+                        ))
+                    }
+                }
+
+                let seatFileObj = SeatLayoutFile(
+                    ss_id: ssId, cinema_id: cinemaId, screen_id: screenId,
+                    seat_layout_id: seatLayoutId, layout_ref: layoutKey,
+                    date: dateStr, city: normalizedVenue.city, cinema: normalizedVenue.cinema,
+                    hall: hall, movie: movie, format: format, show_time: showTime,
+                    capacity: cap, sold: sold, boxoffice_sold: boSold, online_sold: onlSold,
+                    gross_npr: showRec.gross_npr, net_npr: showRec.net_npr,
+                    tier_prices: tierPrices, tier_nets: tierNets,
+                    channel_counts: chCounts, channel_breakdown: chBreakdown,
+                    snapshot_saved_at: isoNow,
+                    seat_states: layoutKey.isEmpty ? [] : compactStates,
+                    seat_snapshot: layoutKey.isEmpty ? snapshot : []
+                )
+
+                let targetDir = seatRoot
+                    .appendingPathComponent(QFXHelpers.sanitizeSegment(dateStr, fallback: dateStr), isDirectory: true)
+                    .appendingPathComponent(QFXHelpers.sanitizeSegment(normalizedVenue.city, fallback: "Unknown"), isDirectory: true)
+                    .appendingPathComponent(QFXHelpers.sanitizeSegment(normalizedVenue.cinema, fallback: "Unknown"), isDirectory: true)
+                    .appendingPathComponent(QFXHelpers.sanitizeSegment(hall, fallback: "Hall"), isDirectory: true)
+                try? fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+                let timeSeg = QFXHelpers.sanitizeSegment(showTime, fallback: "00-00", isTime: true)
+                let movieSeg = QFXHelpers.sanitizeSegment(movie, fallback: "Movie")
+                let targetFile = targetDir.appendingPathComponent("\(timeSeg)(\(ssId))_\(movieSeg).json")
+                if let sfData = try? encoder.encode(seatFileObj) {
+                    try? sfData.write(to: targetFile, options: .atomic)
+                }
+            }
+
+            dailyShows[dateStr, default: [:]][ssId] = showRec
+            sqlBatch.append(showRec)
+            importedShows += 1
+
+            if sqlBatch.count >= 2500 {
+                QFXSQLiteIndex.shared.upsertShows(sqlBatch, dbURL: dbURL)
+                sqlBatch.removeAll(keepingCapacity: true)
+            }
+            if importedShows % 500 == 0 {
+                onProgress("Ported \(importedShows) shows (\(dailyShows.count) days)...")
+            }
+        }
+
+        func processZipData(_ data: Data) {
+            guard data.count >= 22 else { return }
+            var eocdOffset: Int? = nil
+            let minScan = max(0, data.count - 65557)
+            for idx in stride(from: data.count - 22, through: minScan, by: -1) {
+                if data[idx] == 0x50 && data[idx + 1] == 0x4b && data[idx + 2] == 0x05 && data[idx + 3] == 0x06 {
+                    eocdOffset = idx
+                    break
+                }
+            }
+            guard let eocd = eocdOffset else { return }
+
+            func readUInt16(_ offset: Int) -> UInt16 {
+                UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+            }
+            func readUInt32(_ offset: Int) -> UInt32 {
+                UInt32(data[offset]) | (UInt32(data[offset + 1]) << 8) | (UInt32(data[offset + 2]) << 16) | (UInt32(data[offset + 3]) << 24)
+            }
+
+            let totalEntries = Int(readUInt16(eocd + 10))
+            var cdOffset = Int(readUInt32(eocd + 16))
+
+            for _ in 0..<totalEntries {
+                guard cdOffset + 46 <= data.count, readUInt32(cdOffset) == 0x02014b50 else { break }
+                let method = readUInt16(cdOffset + 10)
+                let compSize = Int(readUInt32(cdOffset + 20))
+                let uncompSize = Int(readUInt32(cdOffset + 24))
+                let nameLen = Int(readUInt16(cdOffset + 28))
+                let extraLen = Int(readUInt16(cdOffset + 30))
+                let commentLen = Int(readUInt16(cdOffset + 32))
+                let localHeaderOffset = Int(readUInt32(cdOffset + 42))
+
+                guard cdOffset + 46 + nameLen <= data.count else { break }
+                let rawNameData = data.subdata(in: (cdOffset + 46)..<(cdOffset + 46 + nameLen))
+                cdOffset += 46 + nameLen + extraLen + commentLen
+
+                guard let rawPath = String(data: rawNameData, encoding: .utf8),
+                      !rawPath.hasSuffix("/"),
+                      !rawPath.contains("__MACOSX"),
+                      rawPath.lowercased().hasSuffix(".json") else { continue }
+
+                guard localHeaderOffset + 30 <= data.count, readUInt32(localHeaderOffset) == 0x04034b50 else { continue }
+                let localNameLen = Int(readUInt16(localHeaderOffset + 26))
+                let localExtraLen = Int(readUInt16(localHeaderOffset + 28))
+                let dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen
+                guard dataStart + compSize <= data.count else { continue }
+
+                let compressedSlice = data.subdata(in: dataStart..<(dataStart + compSize))
+                let payloadData: Data?
+                if method == 0 {
+                    payloadData = compressedSlice
+                } else if method == 8, uncompSize > 0 {
+                    var dstBuffer = [UInt8](repeating: 0, count: uncompSize)
+                    let decodedCount = compressedSlice.withUnsafeBytes { srcPtr -> Int in
+                        guard let baseAddr = srcPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                        return compression_decode_buffer(&dstBuffer, uncompSize, baseAddr, compSize, nil, COMPRESSION_ZLIB)
+                    }
+                    payloadData = decodedCount > 0 ? Data(dstBuffer.prefix(decodedCount)) : nil
+                } else {
+                    payloadData = nil
+                }
+
+                if let jsonBytes = payloadData {
+                    let fname = (rawPath as NSString).lastPathComponent
+                    processJSONData(jsonBytes, filenameHint: fname)
+                }
+            }
+        }
+
+        for rootURL in urls {
+            let scoped = rootURL.startAccessingSecurityScopedResource()
+            defer { if scoped { rootURL.stopAccessingSecurityScopedResource() } }
+
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: rootURL.path, isDirectory: &isDir) else { continue }
+
+            if isDir.boolValue {
+                onProgress("Scanning folder \(rootURL.lastPathComponent)...")
+                if let enumerator = fm.enumerator(at: rootURL, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+                    while let itemURL = enumerator.nextObject() as? URL {
+                        let ext = itemURL.pathExtension.lowercased()
+                        if ext == "json", let data = try? Data(contentsOf: itemURL) {
+                            processJSONData(data, filenameHint: itemURL.lastPathComponent)
+                        } else if ext == "zip", let data = try? Data(contentsOf: itemURL) {
+                            processZipData(data)
+                        }
+                    }
+                }
+            } else {
+                let ext = rootURL.pathExtension.lowercased()
+                if ext == "json", let data = try? Data(contentsOf: rootURL) {
+                    processJSONData(data, filenameHint: rootURL.lastPathComponent)
+                } else if ext == "zip", let data = try? Data(contentsOf: rootURL) {
+                    onProgress("Extracting \(rootURL.lastPathComponent)...")
+                    processZipData(data)
+                }
+            }
+        }
+
+        if !sqlBatch.isEmpty {
+            QFXSQLiteIndex.shared.upsertShows(sqlBatch, dbURL: dbURL)
+        }
+
+        onProgress("Writing \(dailyShows.count) daily state files...")
+        let dec = JSONDecoder()
+        for (dateStr, newMap) in dailyShows {
+            let stURL = stateDir.appendingPathComponent("qfxb_state_\(dateStr).json")
+            var merged = newMap
+            if let existingData = try? Data(contentsOf: stURL),
+               let existingMap = try? dec.decode([String: ShowRecord].self, from: existingData) {
+                for (k, v) in existingMap where merged[k] == nil {
+                    merged[k] = v
+                }
+            }
+            if let outData = try? encoder.encode(merged) {
+                try? outData.write(to: stURL, options: .atomic)
+            }
+        }
+
+        let elapsed = Date().timeIntervalSince(tStart)
+        return PortArchiveStats(
+            scannedFiles: scannedFiles,
+            importedShows: importedShows,
+            skippedDuplicates: skippedDuplicates,
+            distinctDates: dailyShows.count,
+            newBlueprints: newBlueprints,
+            elapsedSeconds: elapsed
+        )
     }
 
     func importPickedURLs(_ urls: [URL]) async -> String {
