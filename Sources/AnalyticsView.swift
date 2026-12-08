@@ -61,7 +61,6 @@ struct AnalyticsView: View {
             VStack(spacing: 7) {
                 let shows = filteredShows(applyDateRange: true)
                 let dateFilteredOnly = dateOnlyShows()
-                let allDatesFilteredShows = filteredShows(applyDateRange: false)
                 let totalGross = shows.reduce(0.0) { $0 + $1.gross_npr }
                 let totalNet = shows.reduce(0.0) { $0 + $1.net_npr }
                 let totalSold = shows.reduce(0) { $0 + $1.sold }
@@ -131,7 +130,6 @@ struct AnalyticsView: View {
 
                 // 4. Two-Row Filter Chips
                 VStack(spacing: 5) {
-                    // Row 1: Date | City | Cinema | Movie (Searchable Picker Sheet)
                     HStack(spacing: 5) {
                         Button {
                             showDateCalendar = true
@@ -211,7 +209,11 @@ struct AnalyticsView: View {
 
                         Menu {
                             ForEach(AnalyticsSortMetric.allCases) { metric in
-                                Button("Sort: \(metric.rawValue)") { sortMetric = metric }
+                                Button("Sort: \(metric.rawValue)") {
+                                    DispatchQueue.main.async {
+                                        sortMetric = metric
+                                    }
+                                }
                             }
                         } label: {
                             AnalyticsFilterChip(
@@ -264,7 +266,7 @@ struct AnalyticsView: View {
                     }
                 }
 
-                // 7. Tab Content
+                // 7. Tab Content (Only compute heavy tab-specific data for the active tab)
                 Group {
                     switch selectedTab {
                     case 0:
@@ -277,7 +279,7 @@ struct AnalyticsView: View {
                         )
                     case 1:
                         CalendarPanelView(
-                            shows: allDatesFilteredShows,
+                            shows: filteredShows(applyDateRange: false),
                             availableDates: storage.availableDates,
                             sortMetric: sortMetric,
                             pickedCalDate: $pickedCalDate,
