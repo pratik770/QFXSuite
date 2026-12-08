@@ -13,6 +13,7 @@ struct SeatMapView: View {
     @State private var statusLine = "CACHED SNAPSHOT"
     @State private var selectedTierFilter: String = "ALL"
     @State private var selectedChannelFilter: String = "ALL"
+    @State private var inspectedSeat: SeatItem? = nil
 
     init(show: ShowRecord) {
         self.show = show
@@ -128,6 +129,7 @@ struct SeatMapView: View {
 
     var body: some View {
         let grid = auditoriumGrid
+        let holdCount = seats.filter { !$0.sold && $0.hold }.count
 
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
@@ -181,7 +183,7 @@ struct SeatMapView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(Color(hex: "#34D399"))
 
-                    Text("BO: \(QFXHelpers.fmtNp(currentShow.boxoffice_sold)) • ONL: \(QFXHelpers.fmtNp(currentShow.online_sold))")
+                    Text("BO: \(QFXHelpers.fmtNp(currentShow.boxoffice_sold)) • ONL: \(QFXHelpers.fmtNp(currentShow.online_sold))\(holdCount > 0 ? " • Hold: \(holdCount)" : "")")
                         .font(.system(size: 11))
                         .foregroundColor(Color(hex: "#D1D5DB"))
 
@@ -205,12 +207,15 @@ struct SeatMapView: View {
                     legendDot(color: Color(hex: "#2563EB"), label: "Online")
                     legendDot(color: Color(hex: "#F59E0B"), label: "Hold")
                     Spacer()
+                    Text("Tap seat for details")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
                 }
                 .font(.system(size: 10.5, weight: .semibold))
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(["ALL", "BOXOFFICE", "ONLINE", "AVAILABLE"], id: \.self) { ch in
+                        ForEach(["ALL", "BOXOFFICE", "ONLINE", "HOLD", "AVAILABLE"], id: \.self) { ch in
                             Button {
                                 selectedChannelFilter = ch
                             } label: {
@@ -245,6 +250,10 @@ struct SeatMapView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(Color(hex: "#0F172A"))
+
+            if let seat = inspectedSeat {
+                seatInspectorBanner(seat)
+            }
 
             VStack(spacing: 3) {
                 RoundedRectangle(cornerRadius: 3)
@@ -339,6 +348,82 @@ struct SeatMapView: View {
         }
     }
 
+    @ViewBuilder
+    private func seatInspectorBanner(_ seat: SeatItem) -> some View {
+        let stateLabel: String = {
+            if seat.sold { return "SOLD (\(seat.group))" }
+            if seat.hold { return "HOLD / RESERVED" }
+            return "OPEN / AVAILABLE"
+        }()
+
+        let badgeColor: Color = {
+            if seat.sold {
+                return seat.group == "BOXOFFICE" ? Color(hex: "#EF4444") : Color(hex: "#2563EB")
+            }
+            if seat.hold { return Color(hex: "#F59E0B") }
+            return Color(hex: "#059669")
+        }()
+
+        let channelDetail: String = {
+            let ch = seat.channel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cid = (seat.channel_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ch.isEmpty && !cid.isEmpty { return "\(ch) (ID: \(cid))" }
+            if !ch.isEmpty { return ch }
+            if !cid.isEmpty { return "Channel ID: \(cid)" }
+            return seat.sold ? "Unknown Channel" : "—"
+        }()
+
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text("Seat \(seat.seat)")
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+
+                    Text(seat.tier)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(Color(hex: "#93C5FD"))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color(hex: "#1E293B"))
+                        .cornerRadius(4)
+
+                    Text(stateLabel)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(badgeColor)
+                        .cornerRadius(4)
+                }
+
+                Text("Price: NPR \(QFXHelpers.fmtNp(seat.price)) (Net: \(QFXHelpers.fmtNp(seat.net))) • Channel: \(channelDetail) • Status: \(seat.status)")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Color(hex: "#D1D5DB"))
+                    .lineLimit(2)
+            }
+
+            Spacer()
+
+            Button {
+                inspectedSeat = nil
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 18))
+                    .foregroundColor(Color(hex: "#9CA3AF"))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(hex: "#162033"))
+        .overlay(
+            Rectangle()
+                .frame(height: 1)
+                .foregroundColor(Color(hex: "#2563EB")),
+            alignment: .bottom
+        )
+    }
+
     private func legendDot(color: Color, label: String) -> some View {
         HStack(spacing: 4) {
             RoundedRectangle(cornerRadius: 3)
@@ -356,11 +441,13 @@ struct SeatMapView: View {
             switch selectedChannelFilter {
             case "BOXOFFICE": return seat.sold && seat.group == "BOXOFFICE"
             case "ONLINE": return seat.sold && seat.group == "ONLINE"
+            case "HOLD": return !seat.sold && seat.hold
             case "AVAILABLE": return !seat.sold && !seat.hold
             default: return true
             }
         }()
         let isDimmed = !(matchesTier && matchesChannel)
+        let isInspected = inspectedSeat?.seat == seat.seat
 
         let bgColor: Color = {
             if seat.sold {
@@ -372,13 +459,22 @@ struct SeatMapView: View {
             }
         }()
 
-        Text(seat.seat)
-            .font(.system(size: 9, weight: .bold, design: .monospaced))
-            .foregroundColor(.white)
-            .frame(width: 28, height: 24)
-            .background(bgColor)
-            .cornerRadius(4)
-            .opacity(isDimmed ? 0.22 : 1.0)
+        Button {
+            inspectedSeat = (inspectedSeat?.seat == seat.seat) ? nil : seat
+        } label: {
+            Text(seat.seat)
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .foregroundColor(.white)
+                .frame(width: 28, height: 24)
+                .background(bgColor)
+                .cornerRadius(4)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .stroke(isInspected ? Color.white : Color.clear, lineWidth: 2)
+                )
+                .opacity(isDimmed ? 0.22 : 1.0)
+        }
+        .buttonStyle(.plain)
     }
 
     private func loadCachedSnapshotFirst() {
@@ -464,14 +560,17 @@ struct SeatMapView: View {
             if price > 0 { tierPrices[tier] = price }
 
             let stStr = "\(s["sl_seat_status"] ?? "0")".trimmingCharacters(in: .whitespaces)
+            let reserveTypeStr = "\(s["seat_reserve_type_id"] ?? "")".trimmingCharacters(in: .whitespaces)
             let isDone = (s["is_booking_done"] as? Bool) ?? ((s["is_booking_done"] as? Int ?? 0) == 1)
             let isSold = isDone || ["1", "2", "booked", "sold"].contains(stStr.lowercased())
-            let isHold = !isSold && !["0", "", "available"].contains(stStr.lowercased())
+            let isHold = !isSold && (reserveTypeStr == "8" || !["0", "", "available"].contains(stStr.lowercased()))
 
             let rawCh = (s["booking_channel"] as? String ?? "").trimmingCharacters(in: .whitespaces)
             let chId = s["booking_channel_id"] != nil ? "\(s["booking_channel_id"]!)" : nil
             let bCol = (s["booking_color"] as? String ?? "").trimmingCharacters(in: .whitespaces)
-            let grp = isSold ? QFXHelpers.classifyChannel(channelName: rawCh, channelId: chId, bookingColor: bCol) : "AVAILABLE"
+            let grp = isSold
+                ? QFXHelpers.classifyChannel(channelName: rawCh, channelId: chId, bookingColor: bCol)
+                : (isHold ? "HOLD" : "AVAILABLE")
 
             if isSold {
                 soldSeats += 1
@@ -542,6 +641,9 @@ struct SeatMapView: View {
 
         self.seats = parsedSeats
         self.currentShow = persistedShow
+        if let prev = inspectedSeat {
+            self.inspectedSeat = parsedSeats.first(where: { $0.seat == prev.seat })
+        }
         self.isLiveSynced = true
 
         let tf = DateFormatter()
