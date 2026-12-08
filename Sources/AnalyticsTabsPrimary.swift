@@ -15,6 +15,7 @@ struct AnalyticsMoviesTab: View {
     @State private var trajectoryWindowDays: Int = 14 // 7 or 14
     @State private var selectedRunDay: Int? = nil
     @State private var showTrajectorySearchPicker = false
+    @State private var displayLimit: Int = 40
 
     private struct RecentMovieChipItem: Identifiable {
         var id: String { title }
@@ -61,7 +62,6 @@ struct AnalyticsMoviesTab: View {
             return min(max(1, d), trajectoryWindowDays)
         }()
 
-        // Build chip list: 7 most recently released movies + any currently selected movies picked via search
         let chipMovies: [String] = {
             var base = Array(recentMovies.prefix(7).map(\.title))
             for m in activeCompare where !base.contains(m) {
@@ -70,9 +70,11 @@ struct AnalyticsMoviesTab: View {
             return base
         }()
 
+        let visibleRanked = Array(ranked.prefix(displayLimit))
+
         ScrollView {
-            VStack(spacing: 10) {
-                // Phase 2: Touch-Responsive Opening Weekend & Day 1–14 Trajectory Curves (Swift Charts)
+            LazyVStack(spacing: 10) {
+                // Day 1–14 Lifecycle Trajectory (Swift Charts)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
@@ -92,7 +94,6 @@ struct AnalyticsMoviesTab: View {
                         .frame(width: 92)
                     }
 
-                    // Metric mode selector
                     Picker("Trajectory Metric", selection: $trajectoryMetricMode) {
                         Text("Cumulative NPR").tag(0)
                         Text("Daily NPR").tag(1)
@@ -100,7 +101,6 @@ struct AnalyticsMoviesTab: View {
                     }
                     .pickerStyle(.segmented)
 
-                    // Search Picker Button + 7 Most Recently Released Movies Chips
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             Button {
@@ -212,7 +212,6 @@ struct AnalyticsMoviesTab: View {
                         .frame(height: 200)
                         .padding(.top, 4)
 
-                        // Interactive Day Readout Card when touching/scrubbing the chart
                         if let selDay = clampedSelectedDay {
                             let dayPoints = trajectoryPoints.filter { $0.dayNumber == selDay }
                             VStack(alignment: .leading, spacing: 4) {
@@ -247,7 +246,6 @@ struct AnalyticsMoviesTab: View {
                             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(hex: "#2563EB"), lineWidth: 1))
                             .cornerRadius(8)
                         } else {
-                            // Default Day-1 vs Day-3 / Cumulative Milestone Strip
                             VStack(alignment: .leading, spacing: 4) {
                                 ForEach(activeCompare, id: \.self) { mTitle in
                                     let mPts = trajectoryPoints.filter { $0.movie == mTitle }
@@ -275,7 +273,7 @@ struct AnalyticsMoviesTab: View {
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(hex: "#1E3A8A"), lineWidth: 1))
                 .cornerRadius(12)
 
-                // Existing Top Movies Horizontal Bar Chart
+                // Top Movies Horizontal Bar Chart (GeometryReader-free for crash-free sorting)
                 VStack(alignment: .leading, spacing: 8) {
                     Text(sortMetric.chartHeading)
                         .font(.system(size: 14, weight: .bold))
@@ -292,6 +290,7 @@ struct AnalyticsMoviesTab: View {
                     } else {
                         ForEach(ranked.prefix(7)) { item in
                             let val = item.metricNumericValue(for: sortMetric)
+                            let pct = CGFloat(min(1.0, max(0.04, val / maxMetricVal)))
                             Button {
                                 trajectoryMovie = item.key
                             } label: {
@@ -302,16 +301,16 @@ struct AnalyticsMoviesTab: View {
                                         .lineLimit(1)
                                         .frame(width: 96, alignment: .leading)
 
-                                    GeometryReader { geo in
-                                        ZStack(alignment: .leading) {
-                                            RoundedRectangle(cornerRadius: 4)
-                                                .fill(Color(hex: "#1F2937"))
-                                            RoundedRectangle(cornerRadius: 4)
-                                                .fill(Color(hex: "#10B981"))
-                                                .frame(width: max(5, geo.size.width * CGFloat(min(1.0, max(0.0, val / maxMetricVal)))))
-                                        }
+                                    ZStack(alignment: .leading) {
+                                        RoundedRectangle(cornerRadius: 4)
+                                            .fill(Color(hex: "#1F2937"))
+                                            .frame(height: 12)
+                                        RoundedRectangle(cornerRadius: 4)
+                                            .fill(Color(hex: "#10B981"))
+                                            .frame(height: 12)
+                                            .scaleEffect(x: pct, y: 1.0, anchor: .leading)
                                     }
-                                    .frame(height: 12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
 
                                     Text(item.formattedMetricValue(for: sortMetric))
                                         .font(.system(size: 11.5, weight: .semibold))
@@ -328,7 +327,7 @@ struct AnalyticsMoviesTab: View {
                 .background(Color(hex: "#131926"))
                 .cornerRadius(12)
 
-                ForEach(Array(ranked.enumerated()), id: \.element.id) { idx, item in
+                ForEach(Array(visibleRanked.enumerated()), id: \.element.id) { idx, item in
                     let share = totalGross > 0 ? (item.gross / totalGross) * 100.0 : 0.0
                     Button {
                         trajectoryMovie = item.key
@@ -355,8 +354,25 @@ struct AnalyticsMoviesTab: View {
                         .cornerRadius(10)
                     }
                 }
+
+                if ranked.count > displayLimit {
+                    Button {
+                        displayLimit += 50
+                    } label: {
+                        Text("Load More (\(ranked.count - displayLimit) remaining of \(ranked.count) movies)")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 38)
+                            .background(Color(hex: "#1F2937"))
+                            .cornerRadius(10)
+                    }
+                }
             }
             .padding(.bottom, 16)
+        }
+        .onChange(of: sortMetric) { _, _ in
+            displayLimit = 40
         }
         .onAppear {
             if !didSeedCompare {
@@ -704,7 +720,6 @@ struct CalendarPanelView: View {
 
         ScrollView {
             VStack(spacing: 10) {
-                // Single Day vs Date Range Mode Switch
                 VStack(spacing: 6) {
                     Picker("Calendar Selection Mode", selection: $isRangeMode) {
                         Text("Single Day").tag(false)
