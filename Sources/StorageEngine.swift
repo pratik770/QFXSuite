@@ -60,16 +60,16 @@ final class QFXStorage: ObservableObject {
         suiteRootURL.appendingPathComponent("cinemas_master.json")
     }
 
-    // MARK: - Authoritative Venue & City Normalization Table
+    // MARK: - Authoritative Venue & City Normalization Table (Matches QFX Website's 9 Cities)
     nonisolated static let canonicalVenueRules: [String: (cinema: String, city: String)] = [
-        // Kathmandu Valley
+        // Kathmandu Valley -> All grouped under "Kathmandu" to match qfxcinemas.com
         "qfx civil": ("Civil Mall", "Kathmandu"),
         "civil mall": ("Civil Mall", "Kathmandu"),
         "qfx civil mall": ("Civil Mall", "Kathmandu"),
 
-        "qfx labim": ("Labim Mall", "Lalitpur"),
-        "labim mall": ("Labim Mall", "Lalitpur"),
-        "qfx labim mall": ("Labim Mall", "Lalitpur"),
+        "qfx labim": ("Labim Mall", "Kathmandu"),
+        "labim mall": ("Labim Mall", "Kathmandu"),
+        "qfx labim mall": ("Labim Mall", "Kathmandu"),
 
         "qfx chhaya": ("Chhaya Center", "Kathmandu"),
         "chhaya center": ("Chhaya Center", "Kathmandu"),
@@ -87,15 +87,15 @@ final class QFXStorage: ObservableObject {
         "city square mall": ("City Square Mall", "Kathmandu"),
         "qfx city square mall": ("City Square Mall", "Kathmandu"),
 
-        "bhaktapur": ("QFX Bhaktapur", "Bhaktapur"),
-        "qfx bhaktapur": ("QFX Bhaktapur", "Bhaktapur"),
-        "bhatbhateni bhaktapur": ("QFX Bhaktapur", "Bhaktapur"),
+        "bhaktapur": ("QFX Bhaktapur", "Kathmandu"),
+        "qfx bhaktapur": ("QFX Bhaktapur", "Kathmandu"),
+        "bhatbhateni bhaktapur": ("QFX Bhaktapur", "Kathmandu"),
 
-        "guna cinema": ("Guna Cinema", "Gwarko Chowk, Lalitpur"),
-        "qfx guna": ("Guna Cinema", "Gwarko Chowk, Lalitpur"),
-        "qfx guna cinema": ("Guna Cinema", "Gwarko Chowk, Lalitpur"),
+        "guna cinema": ("Guna Cinema", "Kathmandu"),
+        "qfx guna": ("Guna Cinema", "Kathmandu"),
+        "qfx guna cinema": ("Guna Cinema", "Kathmandu"),
 
-        // Outside Kathmandu Valley
+        // Outside Kathmandu Valley (8 Cities)
         "jalma": ("Jalma", "Narayangarh"),
         "qfx jalma": ("Jalma", "Narayangarh"),
 
