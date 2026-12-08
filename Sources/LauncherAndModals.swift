@@ -1288,7 +1288,7 @@ struct CalendarModalView: View {
     }
 }
 
-// MARK: - UIKit Document Picker & Share Sheet Wrappers
+// MARK: - UIKit Document Picker Wrapper
 struct CopyDocumentPicker: UIViewControllerRepresentable {
     let onPick: ([URL]) -> Void
 
@@ -1318,14 +1318,4 @@ struct CopyDocumentPicker: UIViewControllerRepresentable {
             onPick([])
         }
     }
-}
-
-struct ShareActivitySheet: UIViewControllerRepresentable {
-    let items: [Any]
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
