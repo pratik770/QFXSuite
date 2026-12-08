@@ -246,11 +246,16 @@ struct LauncherView: View {
 
 // MARK: - In-App Historical Archive Port Modal
 struct PortArchiveModalView: View {
+    enum PickerTarget: String, Identifiable {
+        case folder
+        case files
+        var id: String { rawValue }
+    }
+
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var storage = QFXStorage.shared
 
-    @State private var showFolderPicker = false
-    @State private var showFilesPicker = false
+    @State private var activePicker: PickerTarget? = nil
     @State private var skipExistingSSIDs = true
     @State private var writeSeatLayouts = true
     @State private var isPorting = false
@@ -265,7 +270,7 @@ struct PortArchiveModalView: View {
                         .font(.system(size: 15, weight: .bold))
                         .foregroundColor(.white)
 
-                    Text("Automatically parses raw QFX API JSONs inside folders or ZIP archives, deduplicates ss_id entries, normalizes swapped cinema/city names, generates compact hall blueprints, and updates SQLite.")
+                    Text("Automatically parses raw QFX API JSONs inside folders or ZIP archives, deduplicates ss_id entries, normalizes cinema/city names, generates compact hall blueprints, and updates SQLite.")
                         .font(.system(size: 11.5))
                         .foregroundColor(Color(hex: "#9CA3AF"))
                 }
@@ -306,7 +311,7 @@ struct PortArchiveModalView: View {
 
                 HStack(spacing: 10) {
                     Button {
-                        showFolderPicker = true
+                        activePicker = .folder
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "folder.badge.plus")
@@ -319,10 +324,11 @@ struct PortArchiveModalView: View {
                         .background(isPorting ? Color(hex: "#374151") : Color(hex: "#059669"))
                         .cornerRadius(11)
                     }
+                    .buttonStyle(.plain)
                     .disabled(isPorting)
 
                     Button {
-                        showFilesPicker = true
+                        activePicker = .files
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "doc.zipper")
@@ -335,6 +341,7 @@ struct PortArchiveModalView: View {
                         .background(isPorting ? Color(hex: "#374151") : Color(hex: "#2563EB"))
                         .cornerRadius(11)
                     }
+                    .buttonStyle(.plain)
                     .disabled(isPorting)
                 }
 
@@ -382,22 +389,22 @@ struct PortArchiveModalView: View {
                         .disabled(isPorting)
                 }
             }
-            .fileImporter(
-                isPresented: $showFolderPicker,
-                allowedContentTypes: [.folder],
-                allowsMultipleSelection: true
-            ) { result in
-                if case .success(let urls) = result, !urls.isEmpty {
-                    startPort(urls: urls)
-                }
-            }
-            .fileImporter(
-                isPresented: $showFilesPicker,
-                allowedContentTypes: [.zip, .json],
-                allowsMultipleSelection: true
-            ) { result in
-                if case .success(let urls) = result, !urls.isEmpty {
-                    startPort(urls: urls)
+            .sheet(item: $activePicker) { mode in
+                switch mode {
+                case .folder:
+                    FolderDocumentPicker { urls in
+                        activePicker = nil
+                        if !urls.isEmpty {
+                            startPort(urls: urls)
+                        }
+                    }
+                case .files:
+                    ArchiveFilesDocumentPicker { urls in
+                        activePicker = nil
+                        if !urls.isEmpty {
+                            startPort(urls: urls)
+                        }
+                    }
                 }
             }
         }
@@ -1288,7 +1295,68 @@ struct CalendarModalView: View {
     }
 }
 
-// MARK: - UIKit Document Picker Wrapper
+// MARK: - UIKit Document Pickers (Folders + Multi-File Import)
+struct FolderDocumentPicker: UIViewControllerRepresentable {
+    let onPick: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.allowsMultipleSelection = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: ([URL]) -> Void
+        init(onPick: @escaping ([URL]) -> Void) { self.onPick = onPick }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onPick(urls)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onPick([])
+        }
+    }
+}
+
+struct ArchiveFilesDocumentPicker: UIViewControllerRepresentable {
+    let onPick: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let types: [UTType] = [.zip, .json, .item]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: ([URL]) -> Void
+        init(onPick: @escaping ([URL]) -> Void) { self.onPick = onPick }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onPick(urls)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onPick([])
+        }
+    }
+}
+
 struct CopyDocumentPicker: UIViewControllerRepresentable {
     let onPick: ([URL]) -> Void
 
