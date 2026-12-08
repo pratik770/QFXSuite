@@ -274,8 +274,8 @@ struct SeatMapView: View {
                         .foregroundColor(Color(hex: "#9CA3AF"))
                         .multilineTextAlignment(.center)
                     if !isLoadingLive {
-                        Button("Retry Live Fetch") {
-                            Task { await refreshLiveAndPersist() }
+                        Button("Force Live Fetch") {
+                            Task { await refreshLiveAndPersist(force: true) }
                         }
                         .font(.system(size: 13, weight: .bold))
                         .foregroundColor(.white)
@@ -328,14 +328,14 @@ struct SeatMapView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    Task { await refreshLiveAndPersist() }
+                    Task { await refreshLiveAndPersist(force: true) }
                 } label: {
                     if isLoadingLive {
                         ProgressView()
                             .tint(.white)
                             .scaleEffect(0.8)
                     } else {
-                        Text("Reload")
+                        Text("Force Live")
                             .font(.system(size: 13, weight: .bold))
                     }
                 }
@@ -344,7 +344,7 @@ struct SeatMapView: View {
         }
         .task {
             loadCachedSnapshotFirst()
-            await refreshLiveAndPersist()
+            await refreshLiveAndPersist(force: false)
         }
     }
 
@@ -477,10 +477,63 @@ struct SeatMapView: View {
         .buttonStyle(.plain)
     }
 
+    private func parseShowStartDate(dateStr: String, timeStr: String) -> Date? {
+        let dParts = dateStr.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "-")
+        guard dParts.count == 3,
+              let year = Int(dParts[0]),
+              let month = Int(dParts[1]),
+              let day = Int(dParts[2]) else { return nil }
+
+        let totalMinutes = QFXHelpers.parseTimeMinutes(timeStr)
+        guard totalMinutes >= 0 && totalMinutes < 24 * 60 else { return nil }
+
+        var comps = DateComponents()
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        comps.hour = totalMinutes / 60
+        comps.minute = totalMinutes % 60
+        comps.second = 0
+        return Calendar.current.date(from: comps)
+    }
+
+    private func parseCachedTimestamp(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = isoFrac.date(from: trimmed) { return d }
+
+        let isoBasic = ISO8601DateFormatter()
+        isoBasic.formatOptions = [.withInternetDateTime]
+        if let d = isoBasic.date(from: trimmed) { return d }
+
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        for fmt in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm"] {
+            df.dateFormat = fmt
+            if let d = df.date(from: trimmed) { return d }
+        }
+        return nil
+    }
+
+    private func shouldSkipAutomaticLiveFetch() -> Bool {
+        guard !seats.isEmpty,
+              let showStart = parseShowStartDate(dateStr: currentShow.date, timeStr: currentShow.show_time),
+              let cachedAt = parseCachedTimestamp(currentShow.snapshot_saved_at) else {
+            return false
+        }
+        let cutoff = showStart.addingTimeInterval(3 * 3600)
+        return cachedAt >= cutoff
+    }
+
     private func loadCachedSnapshotFirst() {
         if let transient = show.transient_snapshot, !transient.isEmpty {
             seats = transient
-            statusLine = "CACHED SNAPSHOT"
+            statusLine = shouldSkipAutomaticLiveFetch()
+                ? "CACHED SNAPSHOT (FINAL • +3H)"
+                : "CACHED SNAPSHOT"
             return
         }
         if let loaded = storage.loadSeatLayoutSnapshot(for: show) {
@@ -501,14 +554,22 @@ struct SeatMapView: View {
             }
             currentShow.has_seat_snapshot = true
             currentShow.snapshot_saved_at = savedFile.snapshot_saved_at
-            statusLine = "CACHED SNAPSHOT"
+            statusLine = shouldSkipAutomaticLiveFetch()
+                ? "CACHED SNAPSHOT (FINAL • +3H)"
+                : "CACHED SNAPSHOT"
         } else {
             statusLine = "NO LOCAL SNAPSHOT"
         }
     }
 
-    private func refreshLiveAndPersist() async {
+    private func refreshLiveAndPersist(force: Bool = false) async {
         guard !isLoadingLive else { return }
+
+        if !force && shouldSkipAutomaticLiveFetch() {
+            statusLine = "CACHED SNAPSHOT (FINAL • +3H)"
+            return
+        }
+
         isLoadingLive = true
         defer { isLoadingLive = false }
 
