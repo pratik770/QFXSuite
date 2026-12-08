@@ -672,21 +672,99 @@ struct CalendarPanelView: View {
     let availableDates: Set<String>
     let sortMetric: AnalyticsSortMetric
     @Binding var pickedCalDate: String?
+    @Binding var rangeStartDate: String
+    @Binding var rangeEndDate: String?
     let onSelectShow: (ShowRecord) -> Void
 
     @State private var calYear: Int = Calendar.current.component(.year, from: Date())
     @State private var calMonth: Int = Calendar.current.component(.month, from: Date())
+    @State private var isRangeMode: Bool = false
+    @State private var tempStart: String = ""
+    @State private var tempEnd: String? = nil
     @State private var didAnchorMonth = false
 
     private let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+    private var computedRangeList: [String] {
+        guard !tempStart.isEmpty, tempStart != "ALL" else { return [] }
+        if let end = tempEnd, !end.isEmpty {
+            return QFXScraperEngine.expandDateRange(start: tempStart, end: end)
+        }
+        return [tempStart]
+    }
 
     var body: some View {
         let dailyMap = AnalyticsAggregator.dailySummaries(shows: shows)
         let maxMetricVal = max(0.001, dailyMap.values.map { $0.metricNumericValue(for: sortMetric) }.max() ?? 1.0)
         let monthName = (1...12).contains(calMonth) ? Calendar.current.monthSymbols[calMonth - 1] : "Month"
 
+        let rangeList = computedRangeList
+        let normalizedStart = rangeList.first ?? tempStart
+        let normalizedEnd = rangeList.count > 1 ? rangeList.last : nil
+
         ScrollView {
             VStack(spacing: 10) {
+                // Single Day vs Date Range Mode Switch
+                VStack(spacing: 6) {
+                    Picker("Calendar Selection Mode", selection: $isRangeMode) {
+                        Text("Single Day").tag(false)
+                        Text("Date Range").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: isRangeMode) { _, enabled in
+                        if enabled {
+                            if tempStart.isEmpty || tempStart == "ALL" {
+                                if let picked = pickedCalDate {
+                                    tempStart = picked
+                                } else if rangeStartDate != "ALL", rangeStartDate.count == 10 {
+                                    tempStart = rangeStartDate
+                                }
+                            }
+                        } else {
+                            tempStart = ""
+                            tempEnd = nil
+                        }
+                    }
+
+                    if isRangeMode {
+                        HStack(spacing: 6) {
+                            if let endStr = normalizedEnd {
+                                Text("📆 \(normalizedStart) → \(endStr) (\(rangeList.count)d)")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(Color(hex: "#34D399"))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                            } else if !normalizedStart.isEmpty && normalizedStart != "ALL" {
+                                Text("Start: \(normalizedStart) • Tap end date")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(Color(hex: "#60A5FA"))
+                                    .lineLimit(1)
+                            } else {
+                                Text("Tap start date on calendar to set range")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(Color(hex: "#9CA3AF"))
+                            }
+
+                            Spacer()
+
+                            if !normalizedStart.isEmpty && normalizedStart != "ALL" {
+                                Button("Clear") {
+                                    tempStart = ""
+                                    tempEnd = nil
+                                    rangeStartDate = "ALL"
+                                    rangeEndDate = nil
+                                }
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(Color(hex: "#F87171"))
+                            }
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(Color(hex: "#161B26"))
+                        .cornerRadius(8)
+                    }
+                }
+
                 HStack {
                     Button("◀") { shiftMonth(-1) }
                         .frame(width: 36, height: 30)
@@ -722,10 +800,33 @@ struct CalendarPanelView: View {
                             let stat = dailyMap[dStr]
                             let ratio = stat != nil ? (stat!.metricNumericValue(for: sortMetric) / maxMetricVal) : 0.0
                             let intensity = stat != nil ? min(1.0, max(0.28, ratio)) : 0.0
-                            let isPicked = pickedCalDate == dStr
+
+                            let isSinglePicked = !isRangeMode && pickedCalDate == dStr
+                            let isRangeEndpoint = isRangeMode && !normalizedStart.isEmpty && (dStr == normalizedStart || dStr == normalizedEnd)
+                            let isInRangeMiddle: Bool = {
+                                guard isRangeMode, !normalizedStart.isEmpty, let endStr = normalizedEnd else { return false }
+                                return dStr > normalizedStart && dStr < endStr
+                            }()
+
+                            let cellBackground: Color = {
+                                if isInRangeMiddle {
+                                    return Color(hex: "#1D4ED8").opacity(0.45)
+                                }
+                                return stat != nil ? Color(hex: "#059669").opacity(intensity) : Color(hex: "#161B26")
+                            }()
+
+                            let strokeColor: Color = {
+                                if isSinglePicked || isRangeEndpoint { return Color(hex: "#60A5FA") }
+                                if isInRangeMiddle { return Color(hex: "#3B82F6").opacity(0.6) }
+                                return Color.clear
+                            }()
 
                             Button {
-                                pickedCalDate = (pickedCalDate == dStr) ? nil : dStr
+                                if isRangeMode {
+                                    handleRangeCellTap(dStr)
+                                } else {
+                                    pickedCalDate = (pickedCalDate == dStr) ? nil : dStr
+                                }
                             } label: {
                                 VStack(spacing: 2) {
                                     Text("\(day)")
@@ -745,18 +846,61 @@ struct CalendarPanelView: View {
                                 }
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 50)
-                                .background(stat != nil ? Color(hex: "#059669").opacity(intensity) : Color(hex: "#161B26"))
+                                .background(cellBackground)
                                 .cornerRadius(7)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 7)
-                                        .stroke(isPicked ? Color(hex: "#60A5FA") : Color.clear, lineWidth: 2)
+                                        .stroke(strokeColor, lineWidth: (isSinglePicked || isRangeEndpoint) ? 2 : 1)
                                 )
                             }
                         }
                     }
                 }
 
-                if let d = pickedCalDate, let st = dailyMap[d] {
+                if isRangeMode && !normalizedStart.isEmpty && normalizedStart != "ALL" {
+                    let activeDates = Set(rangeList)
+                    let rangeShows = shows.filter { activeDates.contains($0.date) }
+                    let rGross = rangeShows.reduce(0.0) { $0 + $1.gross_npr }
+                    let rNet = rangeShows.reduce(0.0) { $0 + $1.net_npr }
+                    let rSold = rangeShows.reduce(0) { $0 + $1.sold }
+                    let rCap = rangeShows.reduce(0) { $0 + $1.capacity }
+                    let rBO = rangeShows.reduce(0) { $0 + $1.boxoffice_sold }
+                    let rONL = rangeShows.reduce(0) { $0 + $1.online_sold }
+                    let rTotCh = rBO + rONL
+                    let rBoPct = rTotCh > 0 ? Int((Double(rBO) / Double(rTotCh) * 100.0).rounded()) : 0
+                    let rOnlPct = rTotCh > 0 ? (100 - rBoPct) : 0
+                    let rOcc = rCap > 0 ? (Double(rSold) / Double(rCap)) * 100.0 : 0.0
+                    let rAtp = rSold > 0 ? Int((rGross / Double(rSold)).rounded()) : 0
+                    let labelSpan = normalizedEnd != nil ? "\(normalizedStart) → \(normalizedEnd!)" : normalizedStart
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("📆 Range Summary: \(labelSpan) (\(rangeList.count) day\(rangeList.count == 1 ? "" : "s"))")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundColor(Color(hex: "#93C5FD"))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                            Spacer()
+                        }
+
+                        Text("Gross: NPR \(QFXHelpers.fmtNp(rGross)) • Net: NPR \(QFXHelpers.fmtNp(rNet)) • ATP NPR \(rAtp)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Color(hex: "#34D399"))
+
+                        Text("Tickets: \(QFXHelpers.fmtNp(rSold))/\(QFXHelpers.fmtNp(rCap)) (\(String(format: "%.1f", rOcc))%) • BO: \(QFXHelpers.fmtNp(rBO)) (\(rBoPct)%) vs ONL: \(QFXHelpers.fmtNp(rONL)) (\(rOnlPct)%) • \(QFXHelpers.fmtNp(rangeShows.count)) shows")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white)
+
+                        Text("Global analytics filters have been synced to this date range.")
+                            .font(.system(size: 10))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(Color(hex: "#131926"))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(hex: "#2563EB"), lineWidth: 1))
+                    .cornerRadius(10)
+                } else if !isRangeMode, let d = pickedCalDate, let st = dailyMap[d] {
                     let dayShows = shows
                         .filter { $0.date == d }
                         .sorted { a, b in
@@ -804,7 +948,9 @@ struct CalendarPanelView: View {
                         }
                     }
                 } else {
-                    Text("Tap any highlighted green day to inspect daily totals & open show seat maps.")
+                    Text(isRangeMode
+                         ? "Tap a start date and an end date on the calendar to compute multi-day range analytics."
+                         : "Tap any highlighted green day to inspect daily totals & open show seat maps.")
                         .font(.system(size: 11))
                         .foregroundColor(Color(hex: "#9CA3AF"))
                         .multilineTextAlignment(.center)
@@ -813,15 +959,41 @@ struct CalendarPanelView: View {
             .padding(.bottom, 12)
         }
         .onAppear {
+            if let existingEnd = rangeEndDate, !existingEnd.isEmpty, rangeStartDate != "ALL", rangeStartDate.count == 10 {
+                isRangeMode = true
+                tempStart = rangeStartDate
+                tempEnd = existingEnd
+            }
+
             guard !didAnchorMonth else { return }
             didAnchorMonth = true
-            if let latest = availableDates.sorted(by: >).first {
-                let parts = latest.split(separator: "-")
-                if parts.count == 3, let y = Int(parts[0]), let m = Int(parts[1]), (1...12).contains(m) {
-                    calYear = y
-                    calMonth = m
-                }
+            let anchor = (rangeStartDate != "ALL" && rangeStartDate.count == 10)
+                ? rangeStartDate
+                : (availableDates.sorted(by: >).first ?? "")
+            let parts = anchor.split(separator: "-")
+            if parts.count == 3, let y = Int(parts[0]), let m = Int(parts[1]), (1...12).contains(m) {
+                calYear = y
+                calMonth = m
             }
+        }
+    }
+
+    private func handleRangeCellTap(_ dStr: String) {
+        if tempStart.isEmpty || tempEnd != nil {
+            tempStart = dStr
+            tempEnd = nil
+            rangeStartDate = dStr
+            rangeEndDate = nil
+        } else if dStr == tempStart {
+            tempEnd = nil
+            rangeStartDate = dStr
+            rangeEndDate = nil
+        } else {
+            let bounds = [tempStart, dStr].sorted()
+            tempStart = bounds[0]
+            tempEnd = bounds[1]
+            rangeStartDate = bounds[0]
+            rangeEndDate = bounds[1]
         }
     }
 
