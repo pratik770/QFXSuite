@@ -6,6 +6,7 @@ struct AnalyticsView: View {
     @ObservedObject private var storage = QFXStorage.shared
     @State private var rangePreset: AnalyticsRangePreset = .all
     @State private var selectedDate: String = "ALL"
+    @State private var selectedEndDate: String? = nil
     @State private var selectedCity: String = "ALL"
     @State private var selectedCinema: String = "ALL"
     @State private var selectedMovie: String = "ALL"
@@ -31,6 +32,28 @@ struct AnalyticsView: View {
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+    }
+
+    private var dateChipLabel: String {
+        if selectedDate == "ALL" {
+            return "Date: ALL"
+        }
+        if let end = selectedEndDate, end.count == 10, end != selectedDate {
+            let bounds = [selectedDate, end].sorted()
+            return "\(bounds[0].suffix(5))→\(bounds[1].suffix(5))"
+        }
+        return "Date: \(selectedDate.suffix(5))"
+    }
+
+    private var activeRangeTitle: String {
+        if selectedDate == "ALL" {
+            return rangePreset.rawValue
+        }
+        if let end = selectedEndDate, end.count == 10, end != selectedDate {
+            let bounds = [selectedDate, end].sorted()
+            return "\(bounds[0]) → \(bounds[1])"
+        }
+        return selectedDate
     }
 
     var body: some View {
@@ -114,7 +137,7 @@ struct AnalyticsView: View {
                             showDateCalendar = true
                         } label: {
                             AnalyticsFilterChip(
-                                title: selectedDate == "ALL" ? "Date: ALL" : "Date: \(selectedDate.suffix(5))",
+                                title: dateChipLabel,
                                 active: selectedDate != "ALL"
                             )
                         }
@@ -206,6 +229,7 @@ struct AnalyticsView: View {
                             Button {
                                 rangePreset = preset
                                 selectedDate = "ALL"
+                                selectedEndDate = nil
                                 pickedCalDate = nil
                             } label: {
                                 Text(preset.rawValue)
@@ -257,6 +281,8 @@ struct AnalyticsView: View {
                             availableDates: storage.availableDates,
                             sortMetric: sortMetric,
                             pickedCalDate: $pickedCalDate,
+                            rangeStartDate: $selectedDate,
+                            rangeEndDate: $selectedEndDate,
                             onSelectShow: onSelectShow
                         )
                     case 2:
@@ -299,8 +325,10 @@ struct AnalyticsView: View {
         .sheet(isPresented: $showDateCalendar) {
             CalendarModalView(
                 selectedDate: $selectedDate,
+                rangeEndDate: $selectedEndDate,
                 cachedDates: storage.availableDates,
-                allowAllOption: true
+                allowAllOption: true,
+                allowRangeOption: true
             )
             .presentationDetents([.medium])
         }
@@ -317,6 +345,7 @@ struct AnalyticsView: View {
                     if !inScope {
                         rangePreset = .all
                         selectedDate = "ALL"
+                        selectedEndDate = nil
                         selectedCity = "ALL"
                         selectedCinema = "ALL"
                     }
@@ -448,6 +477,7 @@ struct AnalyticsView: View {
     private func resetAllFilters() {
         rangePreset = .all
         selectedDate = "ALL"
+        selectedEndDate = nil
         selectedCity = "ALL"
         selectedCinema = "ALL"
         selectedMovie = "ALL"
@@ -480,6 +510,9 @@ struct AnalyticsView: View {
 
     private func allowedDateSet() -> Set<String>? {
         if selectedDate != "ALL" {
+            if let end = selectedEndDate, end.count == 10, end != selectedDate {
+                return Set(QFXScraperEngine.expandDateRange(start: selectedDate, end: end))
+            }
             return [selectedDate]
         }
         let sortedDates = Array(storage.availableDates).sorted(by: >)
@@ -535,7 +568,7 @@ struct AnalyticsView: View {
         let days = Set(shows.map(\.date)).count
 
         var lines = [
-            "📈 QFX Cumulative Analytics (\(selectedDate != "ALL" ? selectedDate : rangePreset.rawValue) | City: \(selectedCity) | Cinema: \(selectedCinema))",
+            "📈 QFX Cumulative Analytics (\(activeRangeTitle) | City: \(selectedCity) | Cinema: \(selectedCinema))",
             "Days: \(days) | Shows: \(shows.count) | Tickets: \(QFXHelpers.fmtNp(totalSold))/\(QFXHelpers.fmtNp(totalCap)) (\(String(format: "%.1f", occ))%)",
             "Cumulative Gross: NPR \(QFXHelpers.fmtNp(totalGross)) (Net: \(QFXHelpers.fmtNp(totalNet)))",
             "BO: \(QFXHelpers.fmtNp(totalBO)) vs Online: \(QFXHelpers.fmtNp(totalONL))",
@@ -559,7 +592,9 @@ struct AnalyticsView: View {
         let totalBO = shows.reduce(0) { $0 + $1.boxoffice_sold }
         let totalONL = shows.reduce(0) { $0 + $1.online_sold }
         let topMovies = AnalyticsAggregator.aggregate(shows: shows, by: \.movie, sortBy: .gross)
-        let titleLabel = selectedDate != "ALL" ? selectedDate : "\(rangePreset.rawValue) • \(selectedCinema != "ALL" ? selectedCinema : selectedCity)"
+        let titleLabel = selectedDate != "ALL"
+            ? activeRangeTitle
+            : "\(rangePreset.rawValue) • \(selectedCinema != "ALL" ? selectedCinema : selectedCity)"
 
         if let url = AnalyticsAggregator.renderExecutiveCard4x5(
             titleRange: titleLabel,
