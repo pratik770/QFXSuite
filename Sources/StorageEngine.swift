@@ -931,17 +931,60 @@ final class QFXStorage: ObservableObject {
             scannedFiles += 1
             guard let rawObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
 
-            let payload = (rawObj["data"] as? [String: Any]) ?? rawObj
-            var records = payload["Records"] as? [[String: Any]]
+            // 1. Extract optional schedule_details metadata block (used by Pythonista lookup.py raw JSONs)
+            var schedRecord: [String: Any] = [:]
+            if let schedObj = rawObj["schedule_details"] as? [String: Any] {
+                let schedData = (schedObj["data"] as? [String: Any]) ?? schedObj
+                if let sRecs = schedData["Records"] as? [[String: Any]], let first = sRecs.first {
+                    schedRecord = first
+                } else {
+                    schedRecord = schedData
+                }
+            }
+
+            // 2. Locate seat layout payload & seat array across standard or wrapped formats
+            var seatPayload: [String: Any] = (rawObj["data"] as? [String: Any]) ?? rawObj
+            var records = seatPayload["Records"] as? [[String: Any]]
+
+            if records == nil || records!.isEmpty {
+                for wrapperKey in ["seat_layout", "seat_details", "seatLayout", "layout", "response", "seat_map"] {
+                    if let sub = rawObj[wrapperKey] as? [String: Any] {
+                        let subData = (sub["data"] as? [String: Any]) ?? sub
+                        if let subRecs = subData["Records"] as? [[String: Any]], !subRecs.isEmpty {
+                            seatPayload = subData
+                            records = subRecs
+                            break
+                        }
+                    }
+                }
+            }
+
+            // Fallback: scan any nested dictionary at root for a Records array containing seat objects
+            if records == nil || records!.isEmpty {
+                for (k, v) in rawObj where k != "schedule_details" {
+                    if let sub = v as? [String: Any] {
+                        let subData = (sub["data"] as? [String: Any]) ?? sub
+                        if let subRecs = subData["Records"] as? [[String: Any]],
+                           let first = subRecs.first,
+                           (first["sl_seat_name"] != nil || first["seat"] != nil || first["sl_seat_status"] != nil) {
+                            seatPayload = subData
+                            records = subRecs
+                            break
+                        }
+                    }
+                }
+            }
+
             if (records == nil || records!.isEmpty),
                let legacySnap = rawObj["seat_snapshot"] as? [[String: Any]], !legacySnap.isEmpty {
                 records = legacySnap
             }
-            guard let seatRecords = records, !seatRecords.isEmpty else { return }
 
-            let firstSeat = seatRecords[0]
+            let seatRecords = records ?? []
+            let firstSeat = seatRecords.first ?? [:]
+
             func firstStr(_ keys: [String], fallback: String = "") -> String {
-                for dict in [payload, firstSeat] {
+                for dict in [rawObj, schedRecord, seatPayload, firstSeat] {
                     for k in keys {
                         if let v = dict[k] {
                             let s = "\(v)".trimmingCharacters(in: .whitespacesAndNewlines)
@@ -953,10 +996,11 @@ final class QFXStorage: ObservableObject {
             }
 
             var ssId = firstStr(["ss_id", "schedule_id", "show_id"])
-            if ssId.isEmpty,
-               let openP = filenameHint.firstIndex(of: "("),
-               let closeP = filenameHint[openP...].firstIndex(of: ")") {
-                ssId = String(filenameHint[filenameHint.index(after: openP)..<closeP]).trimmingCharacters(in: .whitespaces)
+            if ssId.isEmpty {
+                let digitsOnly = filenameHint.filter(\.isNumber)
+                if !digitsOnly.isEmpty {
+                    ssId = digitsOnly
+                }
             }
             guard !ssId.isEmpty else { return }
 
@@ -965,7 +1009,7 @@ final class QFXStorage: ObservableObject {
                 return
             }
 
-            let rawDate = firstStr(["ss_start_date", "date", "show_date"])
+            let rawDate = firstStr(["ss_start_date", "ss_actual_start_date", "date", "show_date"])
             let dateStr = rawDate.count >= 10 ? String(rawDate.prefix(10)) : ""
             guard dateStr.count == 10, dateStr[dateStr.index(dateStr.startIndex, offsetBy: 4)] == "-" else { return }
 
@@ -973,13 +1017,25 @@ final class QFXStorage: ObservableObject {
             let screenId = firstStr(["screen_id", "sl_screen_id"])
             let seatLayoutId = firstStr(["seat_layout_id", "sl_seat_layout_id", "sl_id"])
 
-            let rawCinema = firstStr(["cinema_name", "cine_name", "cinema"])
-            let rawCity = firstStr(["city_name", "city"])
+            let rawCinema = firstStr(["cine_name", "cinema_name", "cinema"])
+            let rawCity = firstStr(["cine_location", "city_name", "city"])
             let normalizedVenue = normalizeVenuePair(rawCinema: rawCinema, rawCity: rawCity)
 
             let rawHall = firstStr(["screen_name", "hall_name", "hall"], fallback: screenId.isEmpty ? "Hall" : "SCREEN \(screenId)")
             let hall = QFXHelpers.normalizeHall(rawHall)
-            let movie = firstStr(["movie_title", "movie_name", "movie"], fallback: "SSID_\(ssId)")
+
+            var movie = firstStr(["movie_title", "movie_name", "movie"])
+            if movie.isEmpty,
+               let mDetails = schedRecord["movie_details"] as? [String: Any] ?? rawObj["movie_details"] as? [String: Any] {
+                for mk in ["movie_title", "movie_name", "title", "name"] {
+                    if let mv = mDetails[mk] {
+                        let s = "\(mv)".trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !s.isEmpty && s != "<null>" { movie = s; break }
+                    }
+                }
+            }
+            if movie.isEmpty { movie = "SSID_\(ssId)" }
+
             let format = firstStr(["mf_name", "format"])
             let showTime = firstStr(["ss_start_show_time", "show_time"])
 
@@ -1246,11 +1302,13 @@ final class QFXStorage: ObservableObject {
                 let payloadData: Data?
                 if method == 0 {
                     payloadData = compressedSlice
-                } else if method == 8, uncompSize > 0 {
-                    var dstBuffer = [UInt8](repeating: 0, count: uncompSize)
+                } else if method == 8, compSize > 0 {
+                    // Allocate generous buffer even when uncompSize == 0 in Data-Descriptor ZIP headers
+                    let capEstimate = max(uncompSize + 1024, compSize * 12, 65536)
+                    var dstBuffer = [UInt8](repeating: 0, count: capEstimate)
                     let decodedCount = compressedSlice.withUnsafeBytes { srcPtr -> Int in
                         guard let baseAddr = srcPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                        return compression_decode_buffer(&dstBuffer, uncompSize, baseAddr, compSize, nil, COMPRESSION_ZLIB)
+                        return compression_decode_buffer(&dstBuffer, capEstimate, baseAddr, compSize, nil, COMPRESSION_ZLIB)
                     }
                     payloadData = decodedCount > 0 ? Data(dstBuffer.prefix(decodedCount)) : nil
                 } else {
@@ -1452,11 +1510,12 @@ final class QFXStorage: ObservableObject {
             let filePayload: Data?
             if method == 0 {
                 filePayload = compressedSlice
-            } else if method == 8, uncompSize > 0 {
-                var dstBuffer = [UInt8](repeating: 0, count: uncompSize)
+            } else if method == 8, compSize > 0 {
+                let capEstimate = max(uncompSize + 1024, compSize * 12, 65536)
+                var dstBuffer = [UInt8](repeating: 0, count: capEstimate)
                 let decodedCount = compressedSlice.withUnsafeBytes { srcPtr -> Int in
                     guard let baseAddr = srcPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                    return compression_decode_buffer(&dstBuffer, uncompSize, baseAddr, compSize, nil, COMPRESSION_ZLIB)
+                    return compression_decode_buffer(&dstBuffer, capEstimate, baseAddr, compSize, nil, COMPRESSION_ZLIB)
                 }
                 filePayload = decodedCount > 0 ? Data(dstBuffer.prefix(decodedCount)) : nil
             } else {
