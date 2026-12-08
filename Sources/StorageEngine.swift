@@ -60,7 +60,7 @@ final class QFXStorage: ObservableObject {
         suiteRootURL.appendingPathComponent("cinemas_master.json")
     }
 
-    // MARK: - Authoritative Venue & City Normalization Table (Matches QFX Website's 9 Cities)
+    // MARK: - Authoritative Venue & City Normalization Table (Aligned with QFX Website's 9 Cities)
     nonisolated static let canonicalVenueRules: [String: (cinema: String, city: String)] = [
         // Kathmandu Valley -> All grouped under "Kathmandu" to match qfxcinemas.com
         "qfx civil": ("Civil Mall", "Kathmandu"),
@@ -103,8 +103,8 @@ final class QFXStorage: ObservableObject {
         "cg landmark": ("CG Mall", "Narayangarh"),
         "qfx cg landmark": ("CG Mall", "Narayangarh"),
 
-        "trade mall": ("Trade Mall", "Birgunj"),
-        "qfx trade mall": ("Trade Mall", "Birgunj"),
+        "trade mall": ("Trade Mall", "Pokhara"),
+        "qfx trade mall": ("Trade Mall", "Pokhara"),
 
         "skyline mall": ("Skyline Mall", "Birgunj"),
         "qfx skyline mall": ("Skyline Mall", "Birgunj"),
@@ -523,7 +523,7 @@ final class QFXStorage: ObservableObject {
 
     func atomicWriteJSON<T: Encodable>(_ value: T, to url: URL) throws {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         let data = try encoder.encode(value)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
@@ -925,7 +925,7 @@ final class QFXStorage: ObservableObject {
         var newBlueprints = 0
 
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
 
         func processJSONData(_ data: Data, filenameHint: String) {
             scannedFiles += 1
