@@ -21,7 +21,7 @@ final class QFXStorage: ObservableObject {
     static let shared = QFXStorage()
 
     /// Number of most-recent days held in RAM at startup so 600+ days never exceed iOS memory limits.
-    static let inMemoryWindowDays = 60
+    static let inMemoryWindowDays = 1000
 
     @Published var cachedShowsList: [ShowRecord] = []
     @Published var availableDates: Set<String> = []
