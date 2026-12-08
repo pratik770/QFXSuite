@@ -72,7 +72,7 @@ struct QFXSuiteApp: App {
                             navPath.append(AppRoute.seatMap(selectedShow))
                         }
                     case .seatMap(let showRecord):
-                        SeatMapView(show: showRecord, webSession: scraper.webSession)
+                        SeatMapView(show: showRecord)
                     }
                 }
             }
