@@ -3,6 +3,8 @@ import SQLite3
 
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
+typealias QFXSQLiteIndex = SQLiteIndexEngine
+
 struct SQLAnalyticsQueryFilter: Sendable {
     var allowedDates: [String]? = nil // nil = ALL dates; non-empty = explicit date set
     var city: String = "ALL"
@@ -149,10 +151,21 @@ final class SQLiteIndexEngine: @unchecked Sendable {
     private let dbURL: URL
 
     private init() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dir = docs.appendingPathComponent("QFX", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.dbURL = dir.appendingPathComponent("qfx_index.sqlite")
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!.resolvingSymlinksInPath()
+        let subSuite = docs.appendingPathComponent("QFXSuite", isDirectory: true)
+        let subdirs = Array(QFXConfig.exportSubdirs.values)
+
+        let rootDir: URL
+        if subdirs.contains(where: { fm.fileExists(atPath: subSuite.appendingPathComponent($0).path) }) {
+            rootDir = subSuite
+        } else if subdirs.contains(where: { fm.fileExists(atPath: docs.appendingPathComponent($0).path) }) {
+            rootDir = docs
+        } else {
+            rootDir = subSuite
+        }
+        try? fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        self.dbURL = rootDir.appendingPathComponent("qfx_index.sqlite")
         queue.sync {
             self.openAndMigrate()
         }
@@ -174,7 +187,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         execSQL("PRAGMA journal_mode = WAL;")
         execSQL("PRAGMA synchronous = NORMAL;")
         execSQL("PRAGMA temp_store = MEMORY;")
-        execSQL("PRAGMA cache_size = -16000;") // 16 MB page cache
+        execSQL("PRAGMA cache_size = -16000;")
 
         let createTableSQL = """
         CREATE TABLE IF NOT EXISTS shows (
@@ -210,7 +223,6 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         """
         execSQL(createTableSQL)
 
-        // Composite indexes for instant filtering & GROUP BY across 200k+ rows
         execSQL("CREATE INDEX IF NOT EXISTS idx_shows_date_city_cinema ON shows(date, city, cinema);")
         execSQL("CREATE INDEX IF NOT EXISTS idx_shows_movie_date ON shows(movie, date);")
         execSQL("CREATE INDEX IF NOT EXISTS idx_shows_cinema_date ON shows(cinema, date);")
@@ -230,118 +242,271 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         return rc == SQLITE_OK
     }
 
-    // MARK: - Batch Ingestion & Movie Day Index Recalculation
+    // MARK: - Synchronous Bridge Methods Used by QFXStorage (StorageEngine.swift)
+
+    func upsertShows(_ shows: [ShowRecord], dbURL: URL? = nil) {
+        guard !shows.isEmpty else { return }
+        queue.sync {
+            upsertShowsInternal(shows)
+        }
+    }
+
+    func rowCount(dbURL: URL? = nil) -> Int {
+        queue.sync {
+            guard let db = db else { return 0 }
+            var stmt: OpaquePointer?
+            var count = 0
+            if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM shows;", -1, &stmt, nil) == SQLITE_OK {
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    count = Int(sqlite3_column_int64(stmt, 0))
+                }
+            }
+            sqlite3_finalize(stmt)
+            return count
+        }
+    }
+
+    func fetchDistinctDates(dbURL: URL? = nil) -> Set<String> {
+        queue.sync {
+            guard let db = db else { return [] }
+            var stmt: OpaquePointer?
+            var dates = Set<String>()
+            if sqlite3_prepare_v2(db, "SELECT DISTINCT date FROM shows WHERE date != '';", -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let d = columnText(stmt, 0)
+                    if !d.isEmpty { dates.insert(d) }
+                }
+            }
+            sqlite3_finalize(stmt)
+            return dates
+        }
+    }
+
+    func fetchRecentWindowStartDate(days: Int, dbURL: URL? = nil) -> String? {
+        queue.sync {
+            guard let db = db, days > 0 else { return nil }
+            var stmt: OpaquePointer?
+            var result: String? = nil
+            let sql = "SELECT date FROM (SELECT DISTINCT date FROM shows WHERE date != '' ORDER BY date DESC LIMIT ?) ORDER BY date ASC LIMIT 1;"
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_int(stmt, 1, Int32(days))
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    let d = columnText(stmt, 0)
+                    if !d.isEmpty { result = d }
+                }
+            }
+            sqlite3_finalize(stmt)
+            return result
+        }
+    }
+
+    func fetchAllShows(dbURL: URL? = nil) -> [ShowRecord] {
+        queue.sync {
+            fetchShowsSync(whereSQL: "", bindings: [], limit: 250_000)
+        }
+    }
+
+    func fetchShowsSince(minDate: String, dbURL: URL? = nil) -> [ShowRecord] {
+        queue.sync {
+            fetchShowsSync(whereSQL: "WHERE date >= ?", bindings: [.text(minDate)], limit: 250_000)
+        }
+    }
+
+    func fetchShowsList(forDate date: String, dbURL: URL? = nil) -> [ShowRecord] {
+        queue.sync {
+            fetchShowsSync(whereSQL: "WHERE date = ?", bindings: [.text(date)], limit: 5_000)
+        }
+    }
+
+    func fetchShows(forDate date: String, dbURL: URL? = nil) -> [String: ShowRecord] {
+        let list = fetchShowsList(forDate: date, dbURL: dbURL)
+        var map: [String: ShowRecord] = [:]
+        map.reserveCapacity(list.count)
+        for item in list {
+            map[item.ss_id] = item
+        }
+        return map
+    }
+
+    func searchShows(query: String, city: String, movie: String, limit: Int = 2500, dbURL: URL? = nil) -> [ShowRecord] {
+        queue.sync {
+            var clauses: [String] = []
+            var bindings: [SQLBindValue] = []
+
+            if city != "ALL" && !city.isEmpty {
+                clauses.append("city = ?")
+                bindings.append(.text(city))
+            }
+            if movie != "ALL" && !movie.isEmpty {
+                clauses.append("movie = ?")
+                bindings.append(.text(movie))
+            }
+            let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !q.isEmpty {
+                let pattern = "%\(q)%"
+                clauses.append("(movie LIKE ? OR cinema LIKE ? OR hall LIKE ? OR city LIKE ? OR ss_id LIKE ? OR cinema_id LIKE ? OR show_time LIKE ? OR channel_breakdown LIKE ?)")
+                for _ in 0..<8 {
+                    bindings.append(.text(pattern))
+                }
+            }
+
+            let whereSQL = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
+            return fetchShowsSync(whereSQL: whereSQL, bindings: bindings, limit: limit)
+        }
+    }
+
+    func rebuildFromStateDirectory(stateRoot: URL, seatRoot: URL, dbURL: URL? = nil) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: stateRoot.path),
+              let files = try? fm.contentsOfDirectory(at: stateRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            return
+        }
+
+        let jsonFiles = files.filter { $0.pathExtension.lowercased() == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let decoder = JSONDecoder()
+
+        queue.sync {
+            execSQL("DELETE FROM shows;")
+            var batch: [ShowRecord] = []
+            batch.reserveCapacity(3000)
+
+            for fileURL in jsonFiles {
+                autoreleasepool {
+                    if let data = try? Data(contentsOf: fileURL, options: .alwaysMapped),
+                       let dict = try? decoder.decode([String: ShowRecord].self, from: data) {
+                        for record in dict.values {
+                            let norm = QFXStorage.normalizeVenuePair(rawCinema: record.cinema, rawCity: record.city)
+                            var copy = record
+                            copy.cinema = norm.cinema
+                            copy.city = norm.city
+                            batch.append(copy)
+                        }
+                    }
+                }
+                if batch.count >= 3000 {
+                    upsertShowsInternal(batch)
+                    batch.removeAll(keepingCapacity: true)
+                }
+            }
+
+            if !batch.isEmpty {
+                upsertShowsInternal(batch)
+            }
+        }
+    }
+
+    // MARK: - Async Batch Ingestion
 
     func upsertShows(_ shows: [ShowRecord]) async {
         guard !shows.isEmpty else { return }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async { [weak self] in
-                guard let self = self, let db = self.db else {
-                    continuation.resume()
-                    return
-                }
-
-                self.execSQL("BEGIN IMMEDIATE TRANSACTION;")
-
-                let sql = """
-                INSERT INTO shows (
-                    ss_id, date, city, cinema, hall, movie, show_time, slot_label,
-                    capacity, sold, boxoffice_sold, online_sold, other_sold,
-                    gross_npr, net_npr, boxoffice_gross, online_gross, occupancy_pct,
-                    ticket_prices, channel_breakdown, channel_counts_json, channel_gross_json,
-                    has_seat_snapshot, snapshot_saved_at, cinema_id, screen_id, seat_layout_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(ss_id) DO UPDATE SET
-                    date = excluded.date,
-                    city = excluded.city,
-                    cinema = excluded.cinema,
-                    hall = excluded.hall,
-                    movie = excluded.movie,
-                    show_time = excluded.show_time,
-                    slot_label = excluded.slot_label,
-                    capacity = MAX(shows.capacity, excluded.capacity),
-                    sold = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.sold ELSE MAX(shows.sold, excluded.sold) END,
-                    boxoffice_sold = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.boxoffice_sold ELSE MAX(shows.boxoffice_sold, excluded.boxoffice_sold) END,
-                    online_sold = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.online_sold ELSE MAX(shows.online_sold, excluded.online_sold) END,
-                    other_sold = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.other_sold ELSE MAX(shows.other_sold, excluded.other_sold) END,
-                    gross_npr = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.gross_npr ELSE MAX(shows.gross_npr, excluded.gross_npr) END,
-                    net_npr = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.net_npr ELSE MAX(shows.net_npr, excluded.net_npr) END,
-                    boxoffice_gross = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.boxoffice_gross ELSE MAX(shows.boxoffice_gross, excluded.boxoffice_gross) END,
-                    online_gross = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.online_gross ELSE MAX(shows.online_gross, excluded.online_gross) END,
-                    occupancy_pct = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.occupancy_pct ELSE MAX(shows.occupancy_pct, excluded.occupancy_pct) END,
-                    ticket_prices = CASE WHEN excluded.ticket_prices != '' THEN excluded.ticket_prices ELSE shows.ticket_prices END,
-                    channel_breakdown = CASE WHEN excluded.channel_breakdown != '' THEN excluded.channel_breakdown ELSE shows.channel_breakdown END,
-                    channel_counts_json = CASE WHEN excluded.channel_counts_json != '{}' THEN excluded.channel_counts_json ELSE shows.channel_counts_json END,
-                    channel_gross_json = CASE WHEN excluded.channel_gross_json != '{}' THEN excluded.channel_gross_json ELSE shows.channel_gross_json END,
-                    has_seat_snapshot = MAX(shows.has_seat_snapshot, excluded.has_seat_snapshot),
-                    snapshot_saved_at = CASE WHEN excluded.snapshot_saved_at != '' THEN excluded.snapshot_saved_at ELSE shows.snapshot_saved_at END,
-                    cinema_id = CASE WHEN excluded.cinema_id != '' THEN excluded.cinema_id ELSE shows.cinema_id END,
-                    screen_id = CASE WHEN excluded.screen_id != '' THEN excluded.screen_id ELSE shows.screen_id END,
-                    seat_layout_id = CASE WHEN excluded.seat_layout_id != '' THEN excluded.seat_layout_id ELSE shows.seat_layout_id END;
-                """
-
-                var stmt: OpaquePointer?
-                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                    self.execSQL("ROLLBACK;")
-                    continuation.resume()
-                    return
-                }
-
-                let encoder = JSONEncoder()
-                var affectedMovies = Set<String>()
-
-                for s in shows {
-                    let cleanMovie = s.movie.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let slot = Self.classifySlot(timeStr: s.show_time)
-                    if !cleanMovie.isEmpty { affectedMovies.insert(cleanMovie) }
-
-                    let countsJSON = (try? String(data: encoder.encode(s.channel_counts), encoding: .utf8)) ?? "{}"
-                    let grossJSON = (try? String(data: encoder.encode(s.channel_gross), encoding: .utf8)) ?? "{}"
-
-                    sqlite3_reset(stmt)
-                    sqlite3_clear_bindings(stmt)
-
-                    self.bindText(stmt, index: 1, value: s.ss_id)
-                    self.bindText(stmt, index: 2, value: s.date)
-                    self.bindText(stmt, index: 3, value: s.city)
-                    self.bindText(stmt, index: 4, value: s.cinema)
-                    self.bindText(stmt, index: 5, value: s.hall)
-                    self.bindText(stmt, index: 6, value: cleanMovie)
-                    self.bindText(stmt, index: 7, value: s.show_time)
-                    self.bindText(stmt, index: 8, value: slot)
-
-                    sqlite3_bind_int(stmt, 9, Int32(s.capacity))
-                    sqlite3_bind_int(stmt, 10, Int32(s.sold))
-                    sqlite3_bind_int(stmt, 11, Int32(s.boxoffice_sold))
-                    sqlite3_bind_int(stmt, 12, Int32(s.online_sold))
-                    sqlite3_bind_int(stmt, 13, Int32(s.other_sold))
-
-                    sqlite3_bind_double(stmt, 14, s.gross_npr)
-                    sqlite3_bind_double(stmt, 15, s.net_npr)
-                    sqlite3_bind_double(stmt, 16, s.boxoffice_gross)
-                    sqlite3_bind_double(stmt, 17, s.online_gross)
-                    sqlite3_bind_double(stmt, 18, s.occupancy_pct)
-
-                    self.bindText(stmt, index: 19, value: s.ticket_prices)
-                    self.bindText(stmt, index: 20, value: s.channel_breakdown)
-                    self.bindText(stmt, index: 21, value: countsJSON)
-                    self.bindText(stmt, index: 22, value: grossJSON)
-
-                    sqlite3_bind_int(stmt, 23, s.has_seat_snapshot ? 1 : 0)
-                    self.bindText(stmt, index: 24, value: s.snapshot_saved_at)
-                    self.bindText(stmt, index: 25, value: s.cinema_id)
-                    self.bindText(stmt, index: 26, value: s.screen_id)
-                    self.bindText(stmt, index: 27, value: s.seat_layout_id)
-
-                    sqlite3_step(stmt)
-                }
-
-                sqlite3_finalize(stmt)
-                self.recomputeMovieDayIndices(for: Array(affectedMovies))
-                self.execSQL("COMMIT;")
+                self?.upsertShowsInternal(shows)
                 continuation.resume()
             }
         }
+    }
+
+    private func upsertShowsInternal(_ shows: [ShowRecord]) {
+        guard let db = db, !shows.isEmpty else { return }
+
+        execSQL("BEGIN IMMEDIATE TRANSACTION;")
+
+        let sql = """
+        INSERT INTO shows (
+            ss_id, date, city, cinema, hall, movie, show_time, slot_label,
+            capacity, sold, boxoffice_sold, online_sold, other_sold,
+            gross_npr, net_npr, boxoffice_gross, online_gross, occupancy_pct,
+            ticket_prices, channel_breakdown, channel_counts_json, channel_gross_json,
+            has_seat_snapshot, snapshot_saved_at, cinema_id, screen_id, seat_layout_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(ss_id) DO UPDATE SET
+            date = excluded.date,
+            city = excluded.city,
+            cinema = excluded.cinema,
+            hall = excluded.hall,
+            movie = excluded.movie,
+            show_time = excluded.show_time,
+            slot_label = excluded.slot_label,
+            capacity = MAX(shows.capacity, excluded.capacity),
+            sold = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.sold ELSE MAX(shows.sold, excluded.sold) END,
+            boxoffice_sold = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.boxoffice_sold ELSE MAX(shows.boxoffice_sold, excluded.boxoffice_sold) END,
+            online_sold = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.online_sold ELSE MAX(shows.online_sold, excluded.online_sold) END,
+            other_sold = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.other_sold ELSE MAX(shows.other_sold, excluded.other_sold) END,
+            gross_npr = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.gross_npr ELSE MAX(shows.gross_npr, excluded.gross_npr) END,
+            net_npr = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.net_npr ELSE MAX(shows.net_npr, excluded.net_npr) END,
+            boxoffice_gross = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.boxoffice_gross ELSE MAX(shows.boxoffice_gross, excluded.boxoffice_gross) END,
+            online_gross = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.online_gross ELSE MAX(shows.online_gross, excluded.online_gross) END,
+            occupancy_pct = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.occupancy_pct ELSE MAX(shows.occupancy_pct, excluded.occupancy_pct) END,
+            ticket_prices = CASE WHEN excluded.ticket_prices != '' THEN excluded.ticket_prices ELSE shows.ticket_prices END,
+            channel_breakdown = CASE WHEN excluded.channel_breakdown != '' THEN excluded.channel_breakdown ELSE shows.channel_breakdown END,
+            channel_counts_json = CASE WHEN excluded.channel_counts_json != '{}' THEN excluded.channel_counts_json ELSE shows.channel_counts_json END,
+            channel_gross_json = CASE WHEN excluded.channel_gross_json != '{}' THEN excluded.channel_gross_json ELSE shows.channel_gross_json END,
+            has_seat_snapshot = MAX(shows.has_seat_snapshot, excluded.has_seat_snapshot),
+            snapshot_saved_at = CASE WHEN excluded.snapshot_saved_at != '' THEN excluded.snapshot_saved_at ELSE shows.snapshot_saved_at END,
+            cinema_id = CASE WHEN excluded.cinema_id != '' THEN excluded.cinema_id ELSE shows.cinema_id END,
+            screen_id = CASE WHEN excluded.screen_id != '' THEN excluded.screen_id ELSE shows.screen_id END,
+            seat_layout_id = CASE WHEN excluded.seat_layout_id != '' THEN excluded.seat_layout_id ELSE shows.seat_layout_id END;
+        """
+
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            execSQL("ROLLBACK;")
+            return
+        }
+
+        let encoder = JSONEncoder()
+        var affectedMovies = Set<String>()
+
+        for s in shows {
+            let cleanMovie = s.movie.trimmingCharacters(in: .whitespacesAndNewlines)
+            let slot = Self.classifySlot(timeStr: s.show_time)
+            if !cleanMovie.isEmpty { affectedMovies.insert(cleanMovie) }
+
+            let countsJSON = (try? String(data: encoder.encode(s.channel_counts), encoding: .utf8)) ?? "{}"
+            let grossJSON = (try? String(data: encoder.encode(s.channel_gross), encoding: .utf8)) ?? "{}"
+
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+
+            bindText(stmt, index: 1, value: s.ss_id)
+            bindText(stmt, index: 2, value: s.date)
+            bindText(stmt, index: 3, value: s.city)
+            bindText(stmt, index: 4, value: s.cinema)
+            bindText(stmt, index: 5, value: s.hall)
+            bindText(stmt, index: 6, value: cleanMovie)
+            bindText(stmt, index: 7, value: s.show_time)
+            bindText(stmt, index: 8, value: slot)
+
+            sqlite3_bind_int(stmt, 9, Int32(s.capacity))
+            sqlite3_bind_int(stmt, 10, Int32(s.sold))
+            sqlite3_bind_int(stmt, 11, Int32(s.boxoffice_sold))
+            sqlite3_bind_int(stmt, 12, Int32(s.online_sold))
+            sqlite3_bind_int(stmt, 13, Int32(s.other_sold))
+
+            sqlite3_bind_double(stmt, 14, s.gross_npr)
+            sqlite3_bind_double(stmt, 15, s.net_npr)
+            sqlite3_bind_double(stmt, 16, s.boxoffice_gross)
+            sqlite3_bind_double(stmt, 17, s.online_gross)
+            sqlite3_bind_double(stmt, 18, s.occupancy_pct)
+
+            bindText(stmt, index: 19, value: s.ticket_prices)
+            bindText(stmt, index: 20, value: s.channel_breakdown)
+            bindText(stmt, index: 21, value: countsJSON)
+            bindText(stmt, index: 22, value: grossJSON)
+
+            sqlite3_bind_int(stmt, 23, s.has_seat_snapshot ? 1 : 0)
+            bindText(stmt, index: 24, value: s.snapshot_saved_at)
+            bindText(stmt, index: 25, value: s.cinema_id)
+            bindText(stmt, index: 26, value: s.screen_id)
+            bindText(stmt, index: 27, value: s.seat_layout_id)
+
+            sqlite3_step(stmt)
+        }
+
+        sqlite3_finalize(stmt)
+        recomputeMovieDayIndices(for: Array(affectedMovies))
+        execSQL("COMMIT;")
     }
 
     private func recomputeMovieDayIndices(for movies: [String]) {
@@ -712,7 +877,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
     ) async -> [ShowRecord] {
         await withCheckedContinuation { continuation in
             queue.async { [weak self] in
-                guard let self = self, let db = self.db else {
+                guard let self = self else {
                     continuation.resume(returning: [])
                     return
                 }
@@ -726,74 +891,79 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                 filter.movie = movie
 
                 let (whereClause, bindings) = self.buildWhereClause(filter: filter)
-                let sql = """
-                SELECT
-                    ss_id, date, city, cinema, hall, movie, show_time,
-                    capacity, sold, boxoffice_sold, online_sold, other_sold,
-                    gross_npr, net_npr, boxoffice_gross, online_gross, occupancy_pct,
-                    ticket_prices, channel_breakdown, channel_counts_json, channel_gross_json,
-                    has_seat_snapshot, snapshot_saved_at, cinema_id, screen_id, seat_layout_id
-                FROM shows
-                \(whereClause)
-                ORDER BY date DESC, cinema ASC, hall ASC, show_time ASC
-                LIMIT ?;
-                """
-
-                var stmt: OpaquePointer?
-                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                    continuation.resume(returning: [])
-                    return
-                }
-
-                let nextIdx = self.applyBindings(bindings, to: stmt)
-                sqlite3_bind_int(stmt, nextIdx, Int32(limit))
-
-                let decoder = JSONDecoder()
-                var records: [ShowRecord] = []
-
-                while sqlite3_step(stmt) == SQLITE_ROW {
-                    let countsStr = self.columnText(stmt, 19)
-                    let grossStr = self.columnText(stmt, 20)
-                    let counts = (try? decoder.decode([String: Int].self, from: Data(countsStr.utf8))) ?? [:]
-                    let grossMap = (try? decoder.decode([String: Double].self, from: Data(grossStr.utf8))) ?? [:]
-
-                    records.append(ShowRecord(
-                        date: self.columnText(stmt, 1),
-                        ss_id: self.columnText(stmt, 0),
-                        cinema_id: self.columnText(stmt, 23),
-                        screen_id: self.columnText(stmt, 24),
-                        seat_layout_id: self.columnText(stmt, 25),
-                        is_new: false,
-                        city: self.columnText(stmt, 2),
-                        cinema: self.columnText(stmt, 3),
-                        hall: self.columnText(stmt, 4),
-                        movie: self.columnText(stmt, 5),
-                        format: "",
-                        show_time: self.columnText(stmt, 6),
-                        capacity: Int(sqlite3_column_int(stmt, 7)),
-                        sold: Int(sqlite3_column_int(stmt, 8)),
-                        boxoffice_sold: Int(sqlite3_column_int(stmt, 9)),
-                        online_sold: Int(sqlite3_column_int(stmt, 10)),
-                        other_sold: Int(sqlite3_column_int(stmt, 11)),
-                        gross_npr: sqlite3_column_double(stmt, 12),
-                        net_npr: sqlite3_column_double(stmt, 13),
-                        boxoffice_gross: sqlite3_column_double(stmt, 14),
-                        online_gross: sqlite3_column_double(stmt, 15),
-                        occupancy_pct: sqlite3_column_double(stmt, 16),
-                        ticket_prices: self.columnText(stmt, 17),
-                        channel_breakdown: self.columnText(stmt, 18),
-                        channel_counts: counts,
-                        channel_gross: grossMap,
-                        has_seat_snapshot: sqlite3_column_int(stmt, 21) == 1,
-                        snapshot_saved_at: self.columnText(stmt, 22),
-                        discovery_url: ""
-                    ))
-                }
-
-                sqlite3_finalize(stmt)
-                continuation.resume(returning: records)
+                let rows = self.fetchShowsSync(whereSQL: whereClause, bindings: bindings, limit: limit)
+                continuation.resume(returning: rows)
             }
         }
+    }
+
+    private func fetchShowsSync(whereSQL: String, bindings: [SQLBindValue], limit: Int) -> [ShowRecord] {
+        guard let db = db else { return [] }
+        let sql = """
+        SELECT
+            ss_id, date, city, cinema, hall, movie, show_time,
+            capacity, sold, boxoffice_sold, online_sold, other_sold,
+            gross_npr, net_npr, boxoffice_gross, online_gross, occupancy_pct,
+            ticket_prices, channel_breakdown, channel_counts_json, channel_gross_json,
+            has_seat_snapshot, snapshot_saved_at, cinema_id, screen_id, seat_layout_id
+        FROM shows
+        \(whereSQL)
+        ORDER BY date DESC, cinema ASC, hall ASC, show_time ASC
+        LIMIT ?;
+        """
+
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            return []
+        }
+
+        let nextIdx = applyBindings(bindings, to: stmt)
+        sqlite3_bind_int(stmt, nextIdx, Int32(limit))
+
+        let decoder = JSONDecoder()
+        var records: [ShowRecord] = []
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let countsStr = columnText(stmt, 19)
+            let grossStr = columnText(stmt, 20)
+            let counts = (try? decoder.decode([String: Int].self, from: Data(countsStr.utf8))) ?? [:]
+            let grossMap = (try? decoder.decode([String: Double].self, from: Data(grossStr.utf8))) ?? [:]
+
+            records.append(ShowRecord(
+                date: columnText(stmt, 1),
+                ss_id: columnText(stmt, 0),
+                cinema_id: columnText(stmt, 23),
+                screen_id: columnText(stmt, 24),
+                seat_layout_id: columnText(stmt, 25),
+                is_new: false,
+                city: columnText(stmt, 2),
+                cinema: columnText(stmt, 3),
+                hall: columnText(stmt, 4),
+                movie: columnText(stmt, 5),
+                format: "",
+                show_time: columnText(stmt, 6),
+                capacity: Int(sqlite3_column_int(stmt, 7)),
+                sold: Int(sqlite3_column_int(stmt, 8)),
+                boxoffice_sold: Int(sqlite3_column_int(stmt, 9)),
+                online_sold: Int(sqlite3_column_int(stmt, 10)),
+                other_sold: Int(sqlite3_column_int(stmt, 11)),
+                boxoffice_gross: sqlite3_column_double(stmt, 14),
+                online_gross: sqlite3_column_double(stmt, 15),
+                channel_counts: counts,
+                channel_gross: grossMap,
+                channel_breakdown: columnText(stmt, 18),
+                has_seat_snapshot: sqlite3_column_int(stmt, 21) == 1,
+                snapshot_saved_at: columnText(stmt, 22),
+                ticket_prices: columnText(stmt, 17),
+                gross_npr: sqlite3_column_double(stmt, 12),
+                net_npr: sqlite3_column_double(stmt, 13),
+                occupancy_pct: sqlite3_column_double(stmt, 16),
+                discovery_url: ""
+            ))
+        }
+
+        sqlite3_finalize(stmt)
+        return records
     }
 
     func queryDistinctValues() async -> (dates: [String], cities: [String], cinemasByCity: [String: [String]]) {
