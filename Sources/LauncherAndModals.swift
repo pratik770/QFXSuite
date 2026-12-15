@@ -17,7 +17,11 @@ struct LauncherView: View {
     let onOpenPortArchive: () -> Void
     let onOpenDriveSync: () -> Void
 
+    @ObservedObject private var storage = QFXStorage.shared
     @FocusState private var isDateFieldFocused: Bool
+    @State private var showRebuildConfirm = false
+    @State private var isRebuildingIndex = false
+    @State private var rebuildStatusBanner: String? = nil
 
     private var activeRangeDates: [String] {
         let start = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
@@ -28,6 +32,9 @@ struct LauncherView: View {
     }
 
     var body: some View {
+        let effectiveShowCount = max(cachedShowCount, storage.totalIndexedShowCount)
+        let effectiveDateCount = max(cachedDateCount, storage.availableDates.count)
+
         TimelineView(.periodic(from: .now, by: 60)) { context in
             let spanDates = activeRangeDates
             let isMultiDay = spanDates.count > 1
@@ -143,7 +150,7 @@ struct LauncherView: View {
                     )
 
                     ActionCardButton(
-                        title: "📊 Dashboard (\(QFXHelpers.fmtNp(cachedShowCount)) cached)",
+                        title: "📊 Dashboard (\(QFXHelpers.fmtNp(effectiveShowCount)) cached)",
                         subtitle: "Browse cached box office reports, channels & tap shows for live/cached seat map",
                         color: Color(hex: "#2563EB"),
                         action: {
@@ -153,7 +160,7 @@ struct LauncherView: View {
                     )
 
                     ActionCardButton(
-                        title: "📈 Analytics (\(cachedDateCount) days)",
+                        title: "📈 Analytics (\(effectiveDateCount) days)",
                         subtitle: "Multi-day trends, calendar heatmap, BO vs Online split, Cinema & City rankings",
                         color: Color(hex: "#7C3AED"),
                         action: {
@@ -183,6 +190,19 @@ struct LauncherView: View {
                         }
                     )
 
+                    ActionCardButton(
+                        title: isRebuildingIndex ? "⏳ Rebuilding SQLite Index..." : "🔄 Rebuild SQLite Index",
+                        trailingBadge: "\(QFXHelpers.fmtNp(effectiveShowCount)) rows",
+                        subtitle: rebuildStatusBanner ?? "Re-indexes all state/*.json files on disk into qfx_index.sqlite",
+                        color: isRebuildingIndex ? Color(hex: "#374151") : Color(hex: "#334155"),
+                        action: {
+                            guard !isRebuildingIndex else { return }
+                            isDateFieldFocused = false
+                            showRebuildConfirm = true
+                        }
+                    )
+                    .disabled(isRebuildingIndex)
+
                     Spacer(minLength: 16)
                 }
                 .padding(.horizontal, 20)
@@ -201,6 +221,20 @@ struct LauncherView: View {
                     }
                     .font(.system(size: 15, weight: .bold))
                 }
+            }
+            .alert("Rebuild SQLite Index?", isPresented: $showRebuildConfirm) {
+                Button("Cancel", role: .cancel) {}
+                Button("Rebuild Now") {
+                    isRebuildingIndex = true
+                    rebuildStatusBanner = "Scanning state/*.json and rebuilding qfx_index.sqlite..."
+                    Task {
+                        await storage.rebuildSQLiteIndex()
+                        isRebuildingIndex = false
+                        rebuildStatusBanner = "✅ Indexed \(QFXHelpers.fmtNp(storage.totalIndexedShowCount)) shows across \(storage.availableDates.count) days"
+                    }
+                }
+            } message: {
+                Text("This safely re-reads all JSON files in your state/ folder and refreshes qfx_index.sqlite without deleting any scraped files.")
             }
         }
     }
