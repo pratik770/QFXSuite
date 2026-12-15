@@ -1,10 +1,35 @@
 import Foundation
 import SwiftUI
 
+enum AnalyticsTab: String, CaseIterable, Identifiable {
+    case overview = "Overview"
+    case calendar = "Calendar"
+    case movies = "Movies"
+    case cinemas = "Cinemas"
+    case cities = "Cities"
+    case timeSlots = "Slots"
+    case channels = "Channels"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .overview: return "📊"
+        case .calendar: return "📅"
+        case .movies: return "🎬"
+        case .cinemas: return "🏢"
+        case .cities: return "🌆"
+        case .timeSlots: return "⏰"
+        case .channels: return "🎟️"
+        }
+    }
+}
+
 @MainActor
 final class AnalyticsViewModel: ObservableObject {
     @Published var selectedTab: AnalyticsTab = .overview
-    @Published var datePreset: AnalyticsDatePreset = .last30Days
+    @Published var datePreset: AnalyticsRangePreset = .last30
+    @Published var useCustomRange: Bool = false
     @Published var customStartDate: String = ""
     @Published var customEndDate: String = ""
     @Published var selectedCity: String = "ALL"
@@ -26,6 +51,7 @@ final class AnalyticsViewModel: ObservableObject {
     @Published var topCities: [SQLRankedGroupRow] = []
     @Published var slotBreakdown: [SQLRankedGroupRow] = []
     @Published var dailySummaries: [String: SQLDailySummaryRow] = [:]
+    @Published var filteredShows: [ShowRecord] = []
 
     @Published var availableDates: [String] = []
     @Published var availableCities: [String] = []
@@ -52,9 +78,9 @@ final class AnalyticsViewModel: ObservableObject {
 
     var sqlSortColumn: SQLSortColumn {
         switch sortMetric {
-        case .gross, .net, .grossPerShow:
+        case .gross, .net, .perShow:
             return .gross
-        case .tickets:
+        case .sold:
             return .tickets
         case .occupancy:
             return .occupancy
@@ -62,7 +88,7 @@ final class AnalyticsViewModel: ObservableObject {
             return .atp
         case .shows:
             return .shows
-        case .onlineShare, .boxOfficeShare:
+        case .onlPct, .boPct:
             return .onlineShare
         }
     }
@@ -96,6 +122,7 @@ final class AnalyticsViewModel: ObservableObject {
 
         let filter = buildCurrentFilter()
         let sort = sqlSortColumn
+        let singleDate: String? = (filter.allowedDates?.count == 1) ? filter.allowedDates?.first : nil
 
         async let kpiTask = sql.queryKPI(filter: filter)
         async let moviesTask = sql.queryGroupBy(dimension: .movie, filter: filter, sort: sort, limit: 100)
@@ -103,8 +130,15 @@ final class AnalyticsViewModel: ObservableObject {
         async let citiesTask = sql.queryGroupBy(dimension: .city, filter: filter, sort: sort, limit: 50)
         async let slotsTask = sql.queryGroupBy(dimension: .slot, filter: filter, sort: sort, limit: 20)
         async let dailyTask = sql.queryDailySummaries(filter: filter)
+        async let showsTask = sql.queryShows(
+            date: singleDate,
+            city: filter.city,
+            cinema: filter.cinema,
+            movie: filter.movie,
+            limit: 15_000
+        )
 
-        let (k, m, c, ct, sl, dMap) = await (kpiTask, moviesTask, cinemasTask, citiesTask, slotsTask, dailyTask)
+        let (k, m, c, ct, sl, dMap, rawShows) = await (kpiTask, moviesTask, cinemasTask, citiesTask, slotsTask, dailyTask, showsTask)
         if Task.isCancelled { return }
 
         kpi = k
@@ -113,6 +147,13 @@ final class AnalyticsViewModel: ObservableObject {
         topCities = ct
         slotBreakdown = sl
         dailySummaries = dMap
+
+        if let allowed = filter.allowedDates {
+            let allowedSet = Set(allowed)
+            filteredShows = rawShows.filter { allowedSet.contains($0.date) }
+        } else {
+            filteredShows = rawShows
+        }
     }
 
     func openDrilldown(title: String, movie: String? = nil, cinema: String? = nil, city: String? = nil, date: String? = nil) {
@@ -123,6 +164,7 @@ final class AnalyticsViewModel: ObservableObject {
         let targetCity = city ?? selectedCity
         let targetCinema = cinema ?? selectedCinema
         let targetMovie = movie ?? selectedMovie
+        let allowed = buildCurrentFilter().allowedDates
 
         Task {
             let rows = await sql.queryShows(
@@ -130,9 +172,13 @@ final class AnalyticsViewModel: ObservableObject {
                 city: targetCity,
                 cinema: targetCinema,
                 movie: targetMovie,
-                limit: 500
+                limit: 1_500
             )
-            drilldownShows = rows
+            if date == nil, let allowedSet = allowed.map(Set.init) {
+                drilldownShows = rows.filter { allowedSet.contains($0.date) }
+            } else {
+                drilldownShows = rows
+            }
             isDrilldownLoading = false
         }
     }
@@ -161,42 +207,39 @@ final class AnalyticsViewModel: ObservableObject {
         df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyy-MM-dd"
 
+        if useCustomRange {
+            let low = min(customStartDate, customEndDate)
+            let high = max(customStartDate, customEndDate)
+            guard !low.isEmpty, !high.isEmpty else { return nil }
+            return availableDates.filter { $0 >= low && $0 <= high }
+        }
+
         switch datePreset {
-        case .allTime:
+        case .all:
             return nil
         case .today:
             return [today]
-        case .yesterday:
-            if let y = cal.date(byAdding: .day, value: -1, to: Date()) {
-                return [df.string(from: y)]
-            }
-            return [today]
-        case .last7Days:
+        case .weekly, .last7:
             if let start = cal.date(byAdding: .day, value: -6, to: Date()) {
                 let sStr = df.string(from: start)
                 return availableDates.filter { $0 >= sStr && $0 <= today }
             }
             return Array(availableDates.prefix(7))
-        case .last30Days:
+        case .last15:
+            if let start = cal.date(byAdding: .day, value: -14, to: Date()) {
+                let sStr = df.string(from: start)
+                return availableDates.filter { $0 >= sStr && $0 <= today }
+            }
+            return Array(availableDates.prefix(15))
+        case .monthly:
+            let prefix = String(today.prefix(7))
+            return availableDates.filter { $0.hasPrefix(prefix) }
+        case .last30:
             if let start = cal.date(byAdding: .day, value: -29, to: Date()) {
                 let sStr = df.string(from: start)
                 return availableDates.filter { $0 >= sStr && $0 <= today }
             }
             return Array(availableDates.prefix(30))
-        case .last90Days:
-            if let start = cal.date(byAdding: .day, value: -89, to: Date()) {
-                let sStr = df.string(from: start)
-                return availableDates.filter { $0 >= sStr && $0 <= today }
-            }
-            return Array(availableDates.prefix(90))
-        case .thisMonth:
-            let prefix = String(today.prefix(7))
-            return availableDates.filter { $0.hasPrefix(prefix) }
-        case .customRange:
-            let low = min(customStartDate, customEndDate)
-            let high = max(customStartDate, customEndDate)
-            guard !low.isEmpty, !high.isEmpty else { return nil }
-            return availableDates.filter { $0 >= low && $0 <= high }
         }
     }
 }
