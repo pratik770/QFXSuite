@@ -687,7 +687,7 @@ final class QFXStorage: ObservableObject {
 
         onDemandDateCache.removeValue(forKey: targetDate)
         isMemoryLoaded = false
-        await refreshCache(force: true)
+        await refreshCache(force: true, rebuildSQLite: false)
 
         return updated
     }
@@ -786,10 +786,21 @@ final class QFXStorage: ObservableObject {
         return "\"\(escaped)\""
     }
 
-    func rebuildSQLiteIndex() async {
+    @discardableResult
+    func rebuildSQLiteIndex() async -> SQLiteRebuildReport {
+        let root = suiteRootURL
+        let dbURL = sqliteDBURL
+        let stateRoot = root.appendingPathComponent(QFXConfig.exportSubdirs["state"] ?? "state", isDirectory: true)
+        let seatRoot = root.appendingPathComponent(QFXConfig.exportSubdirs["seat_layout"] ?? "seat layout", isDirectory: true)
+
+        let report = await Task.detached(priority: .userInitiated) {
+            QFXSQLiteIndex.shared.rebuildFromStateDirectory(stateRoot: stateRoot, seatRoot: seatRoot, dbURL: dbURL)
+        }.value
+
         isMemoryLoaded = false
         onDemandDateCache.removeAll()
-        await refreshCache(force: true, rebuildSQLite: true)
+        await refreshCache(force: true, rebuildSQLite: false)
+        return report
     }
 
     func refreshCache(force: Bool = false, rebuildSQLite: Bool = false) async {
@@ -807,8 +818,6 @@ final class QFXStorage: ObservableObject {
             let sqlEngine = QFXSQLiteIndex.shared
             var existingRows = sqlEngine.rowCount(dbURL: dbURL)
 
-            // Only rebuild the SQLite index from state/*.json if explicitly requested or if SQLite is empty.
-            // Never wipe/rebuild an existing multi-GB/MB SQLite database during normal post-scan refreshCache(force: true).
             if rebuildSQLite || existingRows == 0 {
                 sqlEngine.rebuildFromStateDirectory(stateRoot: stateRoot, seatRoot: seatRoot, dbURL: dbURL)
                 existingRows = sqlEngine.rowCount(dbURL: dbURL)
@@ -817,7 +826,6 @@ final class QFXStorage: ObservableObject {
             var allDates = sqlEngine.fetchDistinctDates(dbURL: dbURL)
             var totalCount = existingRows
 
-            // If a background SQLite write/WAL checkpoint just finished, retry once after a brief pause
             if totalCount == 0 || allDates.isEmpty {
                 Thread.sleep(forTimeInterval: 0.25)
                 totalCount = sqlEngine.rowCount(dbURL: dbURL)
@@ -894,7 +902,7 @@ final class QFXStorage: ObservableObject {
 
         isMemoryLoaded = false
         onDemandDateCache.removeAll()
-        await refreshCache(force: true)
+        await refreshCache(force: true, rebuildSQLite: false)
         return stats
     }
 
