@@ -264,7 +264,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
     private func createShowsTableAndIndexes() {
         let createTableSQL = """
         CREATE TABLE IF NOT EXISTS shows (
-            ss_id TEXT PRIMARY KEY,
+            ss_id TEXT PRIMARY KEY UNIQUE,
             date TEXT NOT NULL,
             city TEXT NOT NULL,
             cinema TEXT NOT NULL,
@@ -296,6 +296,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         """
         execSQL(createTableSQL)
 
+        execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_shows_ss_id_unique ON shows(ss_id);")
         execSQL("CREATE INDEX IF NOT EXISTS idx_shows_date_city_cinema ON shows(date, city, cinema);")
         execSQL("CREATE INDEX IF NOT EXISTS idx_shows_movie_date ON shows(movie, date);")
         execSQL("CREATE INDEX IF NOT EXISTS idx_shows_cinema_date ON shows(cinema, date);")
@@ -304,8 +305,64 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         execSQL("CREATE INDEX IF NOT EXISTS idx_shows_day_num ON shows(movie_day_num, date);")
     }
 
+    private func hasPrimaryKeyOrUniqueOnSSID() -> Bool {
+        guard let db = db else { return false }
+
+        // 1. Check PK column on ss_id via PRAGMA table_info(shows)
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "PRAGMA table_info(shows);", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let colName = columnText(stmt, 1).lowercased()
+                let pkFlag = Int(sqlite3_column_int(stmt, 5))
+                if colName == "ss_id" && pkFlag > 0 {
+                    sqlite3_finalize(stmt)
+                    return true
+                }
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        // 2. Check UNIQUE index on ss_id via PRAGMA index_list(shows) + index_info
+        var idxStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "PRAGMA index_list(shows);", -1, &idxStmt, nil) == SQLITE_OK {
+            while sqlite3_step(idxStmt) == SQLITE_ROW {
+                let idxName = columnText(idxStmt, 1)
+                let isUnique = Int(sqlite3_column_int(idxStmt, 2)) != 0
+                if isUnique && !idxName.isEmpty {
+                    var infoStmt: OpaquePointer?
+                    let escaped = idxName.replacingOccurrences(of: "\"", with: "\"\"")
+                    if sqlite3_prepare_v2(db, "PRAGMA index_info(\"\(escaped)\");", -1, &infoStmt, nil) == SQLITE_OK {
+                        var cols: [String] = []
+                        while sqlite3_step(infoStmt) == SQLITE_ROW {
+                            cols.append(columnText(infoStmt, 2).lowercased())
+                        }
+                        if cols == ["ss_id"] {
+                            sqlite3_finalize(infoStmt)
+                            sqlite3_finalize(idxStmt)
+                            return true
+                        }
+                    }
+                    sqlite3_finalize(infoStmt)
+                }
+            }
+        }
+        sqlite3_finalize(idxStmt)
+
+        return false
+    }
+
+    private func recreateShowsTableCleanly() {
+        execSQL("DROP TABLE IF EXISTS shows;")
+        createShowsTableAndIndexes()
+    }
+
     private func migrateShowsTableIfNeeded() {
         guard let db = db else { return }
+
+        if !hasPrimaryKeyOrUniqueOnSSID() {
+            recreateShowsTableCleanly()
+            return
+        }
 
         var existingCols = Set<String>()
         var stmt: OpaquePointer?
@@ -352,8 +409,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         }
 
         if migrationFailed {
-            execSQL("DROP TABLE IF EXISTS shows;")
-            createShowsTableAndIndexes()
+            recreateShowsTableCleanly()
         }
     }
 
@@ -527,17 +583,13 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                 }
                 deleteDatabaseFiles()
                 openAndMigrate(recreateIfCorrupt: false)
+            } else if !hasPrimaryKeyOrUniqueOnSSID() {
+                recreateShowsTableCleanly()
             } else {
                 migrateShowsTableIfNeeded()
-            }
-
-            if !execSQL("DELETE FROM shows;") {
-                if let existing = db {
-                    sqlite3_close_v2(existing)
-                    db = nil
+                if !execSQL("DELETE FROM shows;") {
+                    recreateShowsTableCleanly()
                 }
-                deleteDatabaseFiles()
-                openAndMigrate(recreateIfCorrupt: false)
             }
 
             var batch: [ShowRecord] = []
@@ -843,7 +895,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) != SQLITE_OK {
             let err = lastErrorString()
             execSQL("ROLLBACK;")
-            migrateShowsTableIfNeeded()
+            recreateShowsTableCleanly()
             execSQL("BEGIN IMMEDIATE TRANSACTION;")
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
                 let err2 = lastErrorString()
