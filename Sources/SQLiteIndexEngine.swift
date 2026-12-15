@@ -124,6 +124,23 @@ enum SQLSortColumn: String, Sendable {
     case onlineShare = "onl_share DESC"
 }
 
+enum DailySalesSeriesMode: String, CaseIterable, Identifiable, Sendable {
+    case total = "Total Sales"
+    case byMovie = "By Movie"
+    case byCinema = "By Cinema"
+
+    var id: String { rawValue }
+}
+
+struct DailySalesSeriesPoint: Identifiable, Sendable {
+    var id: String { "\(date)|\(series)" }
+    let date: String
+    let series: String
+    let gross: Double
+    let sold: Int
+    let shows: Int
+}
+
 final class SQLiteIndexEngine: @unchecked Sendable {
     static let shared = SQLiteIndexEngine()
 
@@ -578,6 +595,114 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         }
     }
 
+    func queryDailySalesSeries(
+        filter: SQLAnalyticsQueryFilter,
+        mode: DailySalesSeriesMode,
+        maxSeries: Int = 5
+    ) async -> [DailySalesSeriesPoint] {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self = self, let db = self.db else {
+                    continuation.resume(returning: [])
+                    return
+                }
+
+                let (whereClause, bindings) = self.buildWhereClause(filter: filter, extraNonEmptyColumn: "date")
+                let seriesExpr: String = {
+                    switch mode {
+                    case .total: return "'Total Sales'"
+                    case .byMovie: return "movie"
+                    case .byCinema: return "cinema"
+                    }
+                }()
+
+                let sql = """
+                SELECT
+                    date,
+                    \(seriesExpr) AS grp,
+                    COALESCE(SUM(gross_npr), 0.0) AS gross_sum,
+                    COALESCE(SUM(sold), 0) AS sold_sum,
+                    COUNT(*) AS show_cnt
+                FROM shows
+                \(whereClause)
+                GROUP BY date, grp
+                ORDER BY date ASC, gross_sum DESC;
+                """
+
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                    continuation.resume(returning: [])
+                    return
+                }
+
+                self.applyBindings(bindings, to: stmt)
+
+                var rawRows: [DailySalesSeriesPoint] = []
+                var totalsBySeries: [String: Double] = [:]
+
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let d = self.columnText(stmt, 0)
+                    let grp = self.columnText(stmt, 1)
+                    let label = grp.isEmpty ? "Unknown" : grp
+                    let g = sqlite3_column_double(stmt, 2)
+                    let s = Int(sqlite3_column_int64(stmt, 3))
+                    let cnt = Int(sqlite3_column_int(stmt, 4))
+
+                    rawRows.append(DailySalesSeriesPoint(
+                        date: d,
+                        series: label,
+                        gross: g,
+                        sold: s,
+                        shows: cnt
+                    ))
+                    totalsBySeries[label, default: 0] += g
+                }
+                sqlite3_finalize(stmt)
+
+                if mode == .total || totalsBySeries.count <= maxSeries {
+                    continuation.resume(returning: rawRows)
+                    return
+                }
+
+                let topNames = Set(
+                    totalsBySeries.sorted { $0.value > $1.value }
+                        .prefix(maxSeries)
+                        .map(\.key)
+                )
+
+                var mergedByDate: [String: (gross: Double, sold: Int, shows: Int)] = [:]
+                var kept: [DailySalesSeriesPoint] = []
+
+                for row in rawRows {
+                    if topNames.contains(row.series) {
+                        kept.append(row)
+                    } else {
+                        var cur = mergedByDate[row.date] ?? (0, 0, 0)
+                        cur.gross += row.gross
+                        cur.sold += row.sold
+                        cur.shows += row.shows
+                        mergedByDate[row.date] = cur
+                    }
+                }
+
+                for (d, agg) in mergedByDate.sorted(by: { $0.key < $1.key }) {
+                    kept.append(DailySalesSeriesPoint(
+                        date: d,
+                        series: "Others",
+                        gross: agg.gross,
+                        sold: agg.sold,
+                        shows: agg.shows
+                    ))
+                }
+
+                continuation.resume(returning: kept.sorted {
+                    if $0.date != $1.date { return $0.date < $1.date }
+                    return $0.gross > $1.gross
+                })
+            }
+        }
+    }
+
     func queryShows(
         date: String? = nil,
         city: String = "ALL",
@@ -633,12 +758,17 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                     let grossMap = (try? decoder.decode([String: Double].self, from: Data(grossStr.utf8))) ?? [:]
 
                     records.append(ShowRecord(
-                        ss_id: self.columnText(stmt, 0),
                         date: self.columnText(stmt, 1),
+                        ss_id: self.columnText(stmt, 0),
+                        cinema_id: self.columnText(stmt, 23),
+                        screen_id: self.columnText(stmt, 24),
+                        seat_layout_id: self.columnText(stmt, 25),
+                        is_new: false,
                         city: self.columnText(stmt, 2),
                         cinema: self.columnText(stmt, 3),
                         hall: self.columnText(stmt, 4),
                         movie: self.columnText(stmt, 5),
+                        format: "",
                         show_time: self.columnText(stmt, 6),
                         capacity: Int(sqlite3_column_int(stmt, 7)),
                         sold: Int(sqlite3_column_int(stmt, 8)),
@@ -656,10 +786,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                         channel_gross: grossMap,
                         has_seat_snapshot: sqlite3_column_int(stmt, 21) == 1,
                         snapshot_saved_at: self.columnText(stmt, 22),
-                        cinema_id: self.columnText(stmt, 23),
-                        screen_id: self.columnText(stmt, 24),
-                        seat_layout_id: self.columnText(stmt, 25),
-                        transient_snapshot: nil
+                        discovery_url: ""
                     ))
                 }
 
