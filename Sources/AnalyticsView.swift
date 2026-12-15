@@ -10,6 +10,7 @@ struct AnalyticsView: View {
     @State private var salesChartMode: DailySalesSeriesMode = .total
     @State private var salesSeriesPoints: [DailySalesSeriesPoint] = []
     @State private var isLoadingChart = false
+    @State private var shareImageURL: URL? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -23,87 +24,22 @@ struct AnalyticsView: View {
                     .foregroundColor(Color(hex: "#9CA3AF"))
                 Spacer()
             } else {
-                ScrollView {
-                    VStack(spacing: 12) {
-                        switch vm.selectedTab {
-                        case .overview:
-                            OverviewTabContent(
-                                kpi: vm.kpi,
-                                topMovies: vm.topMovies,
-                                topCinemas: vm.topCinemas,
-                                slotBreakdown: vm.slotBreakdown,
-                                onTapMovie: { title in
-                                    vm.openDrilldown(title: "🎬 \(title)", movie: title)
-                                },
-                                onTapCinema: { name in
-                                    vm.openDrilldown(title: "🏢 \(name)", cinema: name)
-                                }
-                            )
-
-                            DailySalesChartSection(
-                                mode: $salesChartMode,
-                                points: salesSeriesPoints,
-                                isLoading: isLoadingChart
-                            )
-
-                        case .calendar:
-                            CalendarPanelView(
-                                dailySummaries: vm.dailySummaries,
-                                onSelectDate: { dateStr in
-                                    vm.openDrilldown(title: "📅 Shows on \(dateStr)", date: dateStr)
-                                }
-                            )
-
-                        case .movies:
-                            RankedEntityListSection(
-                                title: "Movies Leaderboard",
-                                icon: "🎬",
-                                entries: vm.topMovies.map { toStatEntry($0) },
-                                sortMetric: vm.sortMetric,
-                                onSelectEntry: { entry in
-                                    vm.openDrilldown(title: "🎬 \(entry.name)", movie: entry.name)
-                                }
-                            )
-
-                        case .cinemas:
-                            RankedEntityListSection(
-                                title: "Cinemas Leaderboard",
-                                icon: "🏢",
-                                entries: vm.topCinemas.map { toStatEntry($0) },
-                                sortMetric: vm.sortMetric,
-                                onSelectEntry: { entry in
-                                    vm.openDrilldown(title: "🏢 \(entry.name)", cinema: entry.name)
-                                }
-                            )
-
-                        case .cities:
-                            RankedEntityListSection(
-                                title: "Cities Breakdown",
-                                icon: "🌆",
-                                entries: vm.topCities.map { toStatEntry($0) },
-                                sortMetric: vm.sortMetric,
-                                onSelectEntry: { entry in
-                                    vm.openDrilldown(title: "🌆 \(entry.name)", city: entry.name)
-                                }
-                            )
-
-                        case .timeSlots:
-                            RankedEntityListSection(
-                                title: "Showtime Slots Performance",
-                                icon: "⏰",
-                                entries: vm.slotBreakdown.map { toStatEntry($0) },
-                                sortMetric: vm.sortMetric,
-                                onSelectEntry: { _ in }
-                            )
-                        }
-                    }
-                    .padding(12)
-                }
+                contentBody
             }
         }
         .background(Color(hex: "#0B0F17").ignoresSafeArea())
         .navigationTitle("Box Office Analytics")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    exportExecutiveShareCard()
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 14, weight: .bold))
+                }
+            }
+        }
         .task {
             await vm.bootstrap()
             await reloadSalesChart()
@@ -128,7 +64,7 @@ struct AnalyticsView: View {
                 endDate: $vm.customEndDate,
                 availableDates: vm.availableDates,
                 onApply: {
-                    vm.datePreset = .customRange
+                    vm.useCustomRange = true
                     vm.triggerReload()
                 }
             )
@@ -148,6 +84,101 @@ struct AnalyticsView: View {
                 }
             )
         }
+        .sheet(isPresented: Binding(
+            get: { shareImageURL != nil },
+            set: { if !$0 { shareImageURL = nil } }
+        )) {
+            if let url = shareImageURL {
+                ShareActivitySheet(items: [url])
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var contentBody: some View {
+        switch vm.selectedTab {
+        case .overview:
+            ScrollView {
+                VStack(spacing: 12) {
+                    OverviewTabContent(
+                        kpi: vm.kpi,
+                        topMovies: vm.topMovies,
+                        topCinemas: vm.topCinemas,
+                        slotBreakdown: vm.slotBreakdown,
+                        onTapMovie: { title in
+                            vm.openDrilldown(title: "🎬 \(title)", movie: title)
+                        },
+                        onTapCinema: { name in
+                            vm.openDrilldown(title: "🏢 \(name)", cinema: name)
+                        }
+                    )
+
+                    DailySalesChartSection(
+                        mode: $salesChartMode,
+                        points: salesSeriesPoints,
+                        isLoading: isLoadingChart
+                    )
+                }
+                .padding(12)
+            }
+
+        case .calendar:
+            ScrollView {
+                CalendarPanelView(
+                    dailySummaries: vm.dailySummaries,
+                    onSelectDate: { dateStr in
+                        vm.openDrilldown(title: "📅 Shows on \(dateStr)", date: dateStr)
+                    }
+                )
+                .padding(12)
+            }
+
+        case .movies:
+            ScrollView {
+                AnalyticsMoviesLeaderboard(
+                    entries: vm.topMovies.map { toStatEntry($0) },
+                    totalGross: vm.kpi.grossNPR,
+                    sortMetric: vm.sortMetric,
+                    onSelectMovie: { movieTitle in
+                        vm.openDrilldown(title: "🎬 \(movieTitle)", movie: movieTitle)
+                    }
+                )
+                .padding(12)
+            }
+
+        case .cinemas:
+            AnalyticsCinemasTab(
+                shows: vm.filteredShows,
+                sortMetric: vm.sortMetric,
+                onSelectShow: onSelectShow
+            )
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+
+        case .cities:
+            AnalyticsCitiesTab(
+                shows: vm.filteredShows,
+                sortMetric: vm.sortMetric,
+                onSelectShow: onSelectShow
+            )
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+
+        case .timeSlots:
+            AnalyticsSlotsTab(
+                shows: vm.filteredShows,
+                totalGross: vm.kpi.grossNPR,
+                sortMetric: vm.sortMetric,
+                onSelectShow: onSelectShow
+            )
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+
+        case .channels:
+            AnalyticsChannelTab(shows: vm.filteredShows)
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+        }
     }
 
     private func reloadSalesChart() async {
@@ -161,19 +192,38 @@ struct AnalyticsView: View {
         salesSeriesPoints = pts
     }
 
+    private func exportExecutiveShareCard() {
+        let titleRange = vm.useCustomRange ? "\(vm.customStartDate) → \(vm.customEndDate)" : vm.datePreset.rawValue
+        let span = vm.kpi.minDate.isEmpty ? "—" : "\(vm.kpi.minDate) to \(vm.kpi.maxDate)"
+        let entries = vm.topMovies.map { toStatEntry($0) }
+        if let url = AnalyticsAggregator.renderExecutiveCard4x5(
+            titleRange: titleRange,
+            dateSpan: span,
+            totalGross: vm.kpi.grossNPR,
+            totalNet: vm.kpi.netNPR,
+            totalSold: vm.kpi.sold,
+            totalCap: vm.kpi.capacity,
+            totalShows: vm.kpi.showCount,
+            totalBO: vm.kpi.boSold,
+            totalONL: vm.kpi.onlSold,
+            topMovies: entries
+        ) {
+            shareImageURL = url
+        }
+    }
+
     private func toStatEntry(_ row: SQLRankedGroupRow) -> AnalyticsStatEntry {
         AnalyticsStatEntry(
-            name: row.key,
-            subtitle: "\(row.activeDays)d • \(QFXHelpers.fmtNp(row.shows)) shows",
-            shows: row.shows,
-            sold: row.sold,
-            capacity: row.cap,
+            key: row.key,
             gross: row.gross,
             net: row.net,
-            boSold: row.bo,
-            onlSold: row.onl,
-            boGross: row.boGross,
-            onlGross: row.onlGross
+            sold: row.sold,
+            cap: row.cap,
+            bo: row.bo,
+            onl: row.onl,
+            shows: row.shows,
+            activeDays: row.activeDays,
+            occ: row.occ
         )
     }
 
@@ -181,23 +231,33 @@ struct AnalyticsView: View {
         VStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    ForEach(AnalyticsDatePreset.allCases) { preset in
+                    ForEach(AnalyticsRangePreset.allCases) { preset in
+                        let isActive = !vm.useCustomRange && vm.datePreset == preset
                         Button {
-                            if preset == .customRange {
-                                showCustomRangeSheet = true
-                            } else {
-                                vm.datePreset = preset
-                                vm.triggerReload()
-                            }
+                            vm.useCustomRange = false
+                            vm.datePreset = preset
+                            vm.triggerReload()
                         } label: {
                             Text(preset.rawValue)
                                 .font(.system(size: 11, weight: .bold))
-                                .foregroundColor(vm.datePreset == preset ? .white : Color(hex: "#9CA3AF"))
+                                .foregroundColor(isActive ? .white : Color(hex: "#9CA3AF"))
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
-                                .background(vm.datePreset == preset ? Color(hex: "#2563EB") : Color(hex: "#1F2937"))
+                                .background(isActive ? Color(hex: "#2563EB") : Color(hex: "#1F2937"))
                                 .cornerRadius(7)
                         }
+                    }
+
+                    Button {
+                        showCustomRangeSheet = true
+                    } label: {
+                        Text(vm.useCustomRange ? "Custom ✓" : "Custom")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(vm.useCustomRange ? .white : Color(hex: "#9CA3AF"))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(vm.useCustomRange ? Color(hex: "#2563EB") : Color(hex: "#1F2937"))
+                            .cornerRadius(7)
                     }
                 }
             }
@@ -316,6 +376,65 @@ struct AnalyticsView: View {
             .padding(.vertical, 6)
         }
         .background(Color(hex: "#0F172A"))
+    }
+}
+
+// MARK: - Movies Leaderboard Section
+struct AnalyticsMoviesLeaderboard: View {
+    let entries: [AnalyticsStatEntry]
+    let totalGross: Double
+    let sortMetric: AnalyticsSortMetric
+    let onSelectMovie: (String) -> Void
+
+    var body: some View {
+        let sorted = entries.sorted { a, b in
+            let va = a.metricNumericValue(for: sortMetric)
+            let vb = b.metricNumericValue(for: sortMetric)
+            if va != vb { return va > vb }
+            return a.gross > b.gross
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+            Text("🎬 \(sortMetric.chartHeading)")
+                .font(.system(size: 13.5, weight: .bold))
+                .foregroundColor(.white)
+
+            if sorted.isEmpty {
+                Text("No movie records found for this filter.")
+                    .font(.system(size: 12))
+                    .foregroundColor(Color(hex: "#9CA3AF"))
+            } else {
+                ForEach(Array(sorted.enumerated()), id: \.element.id) { idx, item in
+                    let share = totalGross > 0 ? (item.gross / totalGross) * 100.0 : 0.0
+                    Button {
+                        onSelectMovie(item.key)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("#\(idx + 1) \(item.key) (\(String(format: "%.1f", share))%)")
+                                    .font(.system(size: 13.5, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(item.formattedMetricValue(for: sortMetric))
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                    .foregroundColor(Color(hex: "#34D399"))
+                            }
+
+                            Text("\(item.activeDays)d • NPR \(QFXHelpers.fmtNp(item.gross)) (\(QFXHelpers.fmtNp(item.grossPerShow))/show) • \(QFXHelpers.fmtNp(item.sold))/\(QFXHelpers.fmtNp(item.cap)) (\(String(format: "%.1f", item.occ))%) • ATP \(item.atp) • ONL \(item.onlPct)%")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(Color(hex: "#9CA3AF"))
+                                .multilineTextAlignment(.leading)
+                        }
+                        .padding(11)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(hex: "#161B26"))
+                        .cornerRadius(10)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
     }
 }
 
