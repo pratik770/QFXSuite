@@ -228,9 +228,16 @@ struct LauncherView: View {
                     isRebuildingIndex = true
                     rebuildStatusBanner = "Scanning state/*.json and rebuilding qfx_index.sqlite..."
                     Task {
-                        await storage.rebuildSQLiteIndex()
+                        let rep = await storage.rebuildSQLiteIndex()
                         isRebuildingIndex = false
-                        rebuildStatusBanner = "✅ Indexed \(QFXHelpers.fmtNp(storage.totalIndexedShowCount)) shows across \(storage.availableDates.count) days"
+                        if rep.insertedRows > 0 {
+                            rebuildStatusBanner = "✅ Indexed \(QFXHelpers.fmtNp(rep.insertedRows)) shows across \(rep.distinctDates) days (from \(rep.stateFilesFound) state files)"
+                        } else {
+                            let detail = !rep.sqliteError.isEmpty
+                                ? "SQLite: \(rep.sqliteError)"
+                                : (!rep.sampleDecodeError.isEmpty ? "Decode: \(rep.sampleDecodeError)" : "Path: \(rep.searchedPath)")
+                            rebuildStatusBanner = "⚠️ 0 rows (state:\(rep.stateFilesFound), seat:\(rep.seatFilesFound), csv:\(rep.csvFilesFound)) • \(detail)"
+                        }
                     }
                 }
             } message: {
