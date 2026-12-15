@@ -520,7 +520,6 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         let decoder = JSONDecoder()
 
         return queue.sync {
-            // Re-open cleanly if corrupted or locked
             if !checkDatabaseIntegrity() {
                 if let existing = db {
                     sqlite3_close_v2(existing)
