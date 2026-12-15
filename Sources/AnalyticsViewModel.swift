@@ -1,297 +1,202 @@
 import Foundation
 import SwiftUI
 
-struct WatchlistCitySummary: Identifiable, Sendable {
-    var id: String { city }
-    let city: String
-    let gross: Double
-    let sold: Int
-    let cap: Int
-    let bo: Int
-    let onl: Int
-    let cinemas: [SQLRankedGroupRow]
-
-    var occ: Double {
-        cap > 0 ? (Double(sold) / Double(cap)) * 100.0 : 0.0
-    }
-
-    var atp: Int {
-        sold > 0 ? Int((gross / Double(sold)).rounded()) : 0
-    }
-
-    var onlPct: Int {
-        let tot = bo + onl
-        return tot > 0 ? Int((Double(onl) / Double(tot) * 100.0).rounded()) : 0
-    }
-}
-
 @MainActor
 final class AnalyticsViewModel: ObservableObject {
-    // Filter & Sort State
-    @Published var rangePreset: AnalyticsRangePreset = .all
-    @Published var selectedDate: String = "ALL"
-    @Published var selectedEndDate: String? = nil
+    @Published var selectedTab: AnalyticsTab = .overview
+    @Published var datePreset: AnalyticsDatePreset = .last30Days
+    @Published var customStartDate: String = ""
+    @Published var customEndDate: String = ""
     @Published var selectedCity: String = "ALL"
     @Published var selectedCinema: String = "ALL"
     @Published var selectedMovie: String = "ALL"
-    @Published var selectedSlot: AnalyticsSlotFilter = .all
-    @Published var selectedDayNum: Int = 0
+    @Published var selectedSlot: String = "ALL"
+    @Published var selectedDayFilter: Int = 0
     @Published var sortMetric: AnalyticsSortMetric = .gross
-    @Published var selectedTab: Int = 0
-    @Published var pickedCalDate: String? = nil
 
-    // Query Results (Pre-aggregated by SQLite)
-    @Published private(set) var kpi = SQLKPIResult(
+    @Published var isLoading: Bool = false
+    @Published var kpi: SQLKPIResult = SQLKPIResult(
         dayCount: 0, minDate: "", maxDate: "", showCount: 0,
         sold: 0, capacity: 0, grossNPR: 0, netNPR: 0,
         boSold: 0, onlSold: 0, otherSold: 0, boGross: 0, onlGross: 0
     )
-    @Published private(set) var rankedMovies: [SQLRankedGroupRow] = []
-    @Published private(set) var rankedSlots: [SQLRankedGroupRow] = []
-    @Published private(set) var rankedCinemas: [SQLRankedGroupRow] = []
-    @Published private(set) var rankedCities: [SQLRankedGroupRow] = []
-    @Published private(set) var dailySummaries: [String: SQLDailySummaryRow] = [:]
-    @Published private(set) var watchlistSummaries: [WatchlistCitySummary] = []
 
-    // Distinct Filter Metadata
-    @Published private(set) var availableDates: [String] = []
-    @Published private(set) var availableCities: [String] = []
-    @Published private(set) var cinemasByCity: [String: [String]] = [:]
-    @Published private(set) var isQuerying: Bool = false
-    @Published var moviePageLimit: Int = 40
+    @Published var topMovies: [SQLRankedGroupRow] = []
+    @Published var topCinemas: [SQLRankedGroupRow] = []
+    @Published var topCities: [SQLRankedGroupRow] = []
+    @Published var slotBreakdown: [SQLRankedGroupRow] = []
+    @Published var dailySummaries: [String: SQLDailySummaryRow] = [:]
 
-    private let engine = SQLiteIndexEngine.shared
-    private var activeQueryTask: Task<Void, Never>?
-    private var didInitialSync = false
+    @Published var availableDates: [String] = []
+    @Published var availableCities: [String] = []
+    @Published var cinemasByCity: [String: [String]] = [:]
 
-    func syncAndReload(storage: QFXStorage, watchlistCities: [String], forceRefreshStorage: Bool = false) async {
-        if forceRefreshStorage {
-            await storage.refreshCache(force: true)
-        }
+    @Published var drilldownTitle: String? = nil
+    @Published var drilldownShows: [ShowRecord] = []
+    @Published var isDrilldownLoading: Bool = false
 
-        let distinct = await engine.queryDistinctValues()
-        if distinct.dates.isEmpty && !storage.cachedShowsList.isEmpty {
-            // One-time automatic backfill from existing QFXStorage cache into SQLite
-            await engine.upsertShows(storage.cachedShowsList)
-        } else if !didInitialSync && !storage.cachedShowsList.isEmpty {
-            didInitialSync = true
-            await engine.upsertShows(storage.cachedShowsList)
-        }
+    private let sql = SQLiteIndexEngine.shared
+    private var reloadTask: Task<Void, Never>?
 
-        let refreshedDistinct = await engine.queryDistinctValues()
-        self.availableDates = refreshedDistinct.dates
-        self.availableCities = refreshedDistinct.cities
-        self.cinemasByCity = refreshedDistinct.cinemasByCity
-
-        scheduleQuery(watchlistCities: watchlistCities)
-    }
-
-    func scheduleQuery(watchlistCities: [String]) {
-        activeQueryTask?.cancel()
-        let filter = buildCurrentFilter(applyDateRange: true)
-        let dateOnlyFilter = buildDateOnlyFilter()
-        let sqlSort = mapSortMetric(sortMetric)
-        let limit = moviePageLimit
-        let tab = selectedTab
-
-        activeQueryTask = Task { [weak self] in
-            guard let self = self else { return }
-            self.isQuerying = true
-            defer { self.isQuerying = false }
-
-            async let kpiTask = self.engine.queryKPI(filter: filter)
-            async let watchlistTask = self.fetchWatchlist(cities: watchlistCities, dateFilter: dateOnlyFilter, sort: sqlSort)
-
-            let kpiRes = await kpiTask
-            let watchRes = await watchlistTask
-            guard !Task.isCancelled else { return }
-
-            self.kpi = kpiRes
-            self.watchlistSummaries = watchRes
-
-            switch tab {
-            case 0:
-                let rows = await self.engine.queryGroupBy(
-                    dimension: .movie,
-                    filter: filter,
-                    sort: sqlSort,
-                    limit: limit,
-                    offset: 0
-                )
-                guard !Task.isCancelled else { return }
-                self.rankedMovies = rows
-
-            case 1:
-                let daily = await self.engine.queryDailySummaries(filter: filter)
-                guard !Task.isCancelled else { return }
-                self.dailySummaries = daily
-
-            case 2:
-                let rows = await self.engine.queryGroupBy(
-                    dimension: .slot,
-                    filter: filter,
-                    sort: sqlSort,
-                    limit: 20,
-                    offset: 0
-                )
-                guard !Task.isCancelled else { return }
-                self.rankedSlots = rows
-
-            case 4:
-                let rows = await self.engine.queryGroupBy(
-                    dimension: .cinema,
-                    filter: filter,
-                    sort: sqlSort,
-                    limit: 100,
-                    offset: 0
-                )
-                guard !Task.isCancelled else { return }
-                self.rankedCinemas = rows
-
-            case 5:
-                let rows = await self.engine.queryGroupBy(
-                    dimension: .city,
-                    filter: filter,
-                    sort: sqlSort,
-                    limit: 100,
-                    offset: 0
-                )
-                guard !Task.isCancelled else { return }
-                self.rankedCities = rows
-
-            default:
-                break
-            }
-        }
-    }
-
-    func loadMoreMovies(watchlistCities: [String]) {
-        moviePageLimit += 50
-        scheduleQuery(watchlistCities: watchlistCities)
-    }
-
-    func resetFilters(watchlistCities: [String]) {
-        rangePreset = .all
-        selectedDate = "ALL"
-        selectedEndDate = nil
-        selectedCity = "ALL"
-        selectedCinema = "ALL"
-        selectedMovie = "ALL"
-        selectedSlot = .all
-        selectedDayNum = 0
-        sortMetric = .gross
-        pickedCalDate = nil
-        moviePageLimit = 40
-        scheduleQuery(watchlistCities: watchlistCities)
-    }
-
-    func cinemasForSelectedCity() -> [String] {
+    var availableCinemas: [String] {
         if selectedCity == "ALL" {
             let all = cinemasByCity.values.flatMap { $0 }
             return Array(Set(all)).sorted()
         }
-        return cinemasByCity[selectedCity] ?? []
+        return (cinemasByCity[selectedCity] ?? []).sorted()
     }
 
-    func allowedDatesList() -> [String]? {
-        if selectedDate != "ALL" {
-            if let end = selectedEndDate, end.count == 10, end != selectedDate {
-                return QFXScraperEngine.expandDateRange(start: selectedDate, end: end)
-            }
-            return [selectedDate]
+    var currentSQLFilter: SQLAnalyticsQueryFilter {
+        buildCurrentFilter()
+    }
+
+    var sqlSortColumn: SQLSortColumn {
+        switch sortMetric {
+        case .gross, .net, .grossPerShow:
+            return .gross
+        case .tickets:
+            return .tickets
+        case .occupancy:
+            return .occupancy
+        case .atp:
+            return .atp
+        case .shows:
+            return .shows
+        case .onlineShare, .boxOfficeShare:
+            return .onlineShare
+        }
+    }
+
+    func bootstrap() async {
+        let distinct = await sql.queryDistinctValues()
+        availableDates = distinct.dates
+        availableCities = distinct.cities
+        cinemasByCity = distinct.cinemasByCity
+
+        if customStartDate.isEmpty {
+            customStartDate = distinct.dates.last ?? QFXHelpers.todayString()
+        }
+        if customEndDate.isEmpty {
+            customEndDate = distinct.dates.first ?? QFXHelpers.todayString()
         }
 
-        let sortedDates = availableDates.sorted(by: >)
-        switch rangePreset {
-        case .all:
+        await reload()
+    }
+
+    func triggerReload() {
+        reloadTask?.cancel()
+        reloadTask = Task {
+            await reload()
+        }
+    }
+
+    func reload() async {
+        isLoading = true
+        defer { isLoading = false }
+
+        let filter = buildCurrentFilter()
+        let sort = sqlSortColumn
+
+        async let kpiTask = sql.queryKPI(filter: filter)
+        async let moviesTask = sql.queryGroupBy(dimension: .movie, filter: filter, sort: sort, limit: 100)
+        async let cinemasTask = sql.queryGroupBy(dimension: .cinema, filter: filter, sort: sort, limit: 100)
+        async let citiesTask = sql.queryGroupBy(dimension: .city, filter: filter, sort: sort, limit: 50)
+        async let slotsTask = sql.queryGroupBy(dimension: .slot, filter: filter, sort: sort, limit: 20)
+        async let dailyTask = sql.queryDailySummaries(filter: filter)
+
+        let (k, m, c, ct, sl, dMap) = await (kpiTask, moviesTask, cinemasTask, citiesTask, slotsTask, dailyTask)
+        if Task.isCancelled { return }
+
+        kpi = k
+        topMovies = m
+        topCinemas = c
+        topCities = ct
+        slotBreakdown = sl
+        dailySummaries = dMap
+    }
+
+    func openDrilldown(title: String, movie: String? = nil, cinema: String? = nil, city: String? = nil, date: String? = nil) {
+        drilldownTitle = title
+        drilldownShows = []
+        isDrilldownLoading = true
+
+        let targetCity = city ?? selectedCity
+        let targetCinema = cinema ?? selectedCinema
+        let targetMovie = movie ?? selectedMovie
+
+        Task {
+            let rows = await sql.queryShows(
+                date: date,
+                city: targetCity,
+                cinema: targetCinema,
+                movie: targetMovie,
+                limit: 500
+            )
+            drilldownShows = rows
+            isDrilldownLoading = false
+        }
+    }
+
+    func closeDrilldown() {
+        drilldownTitle = nil
+        drilldownShows = []
+    }
+
+    private func buildCurrentFilter() -> SQLAnalyticsQueryFilter {
+        var f = SQLAnalyticsQueryFilter()
+        f.city = selectedCity
+        f.cinema = selectedCinema
+        f.movie = selectedMovie
+        f.slot = selectedSlot
+        f.dayNumber = selectedDayFilter
+        f.allowedDates = resolveAllowedDates()
+        return f
+    }
+
+    private func resolveAllowedDates() -> [String]? {
+        guard !availableDates.isEmpty else { return nil }
+        let today = QFXHelpers.todayString()
+        let cal = Calendar.current
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+
+        switch datePreset {
+        case .allTime:
             return nil
         case .today:
-            let today = QFXHelpers.todayString()
-            if sortedDates.contains(today) { return [today] }
-            return sortedDates.first.map { [$0] } ?? []
-        case .weekly, .last7:
-            return Array(sortedDates.prefix(7))
-        case .last15:
-            return Array(sortedDates.prefix(15))
-        case .monthly, .last30:
-            return Array(sortedDates.prefix(30))
+            return [today]
+        case .yesterday:
+            if let y = cal.date(byAdding: .day, value: -1, to: Date()) {
+                return [df.string(from: y)]
+            }
+            return [today]
+        case .last7Days:
+            if let start = cal.date(byAdding: .day, value: -6, to: Date()) {
+                let sStr = df.string(from: start)
+                return availableDates.filter { $0 >= sStr && $0 <= today }
+            }
+            return Array(availableDates.prefix(7))
+        case .last30Days:
+            if let start = cal.date(byAdding: .day, value: -29, to: Date()) {
+                let sStr = df.string(from: start)
+                return availableDates.filter { $0 >= sStr && $0 <= today }
+            }
+            return Array(availableDates.prefix(30))
+        case .last90Days:
+            if let start = cal.date(byAdding: .day, value: -89, to: Date()) {
+                let sStr = df.string(from: start)
+                return availableDates.filter { $0 >= sStr && $0 <= today }
+            }
+            return Array(availableDates.prefix(90))
+        case .thisMonth:
+            let prefix = String(today.prefix(7))
+            return availableDates.filter { $0.hasPrefix(prefix) }
+        case .customRange:
+            let low = min(customStartDate, customEndDate)
+            let high = max(customStartDate, customEndDate)
+            guard !low.isEmpty, !high.isEmpty else { return nil }
+            return availableDates.filter { $0 >= low && $0 <= high }
         }
-    }
-
-    func buildCurrentFilter(applyDateRange: Bool) -> SQLAnalyticsQueryFilter {
-        SQLAnalyticsQueryFilter(
-            allowedDates: applyDateRange ? allowedDatesList() : nil,
-            city: selectedCity,
-            cinema: selectedCinema,
-            movie: selectedMovie,
-            slot: selectedSlot == .all ? "ALL" : selectedSlot.rawValue,
-            dayNumber: selectedDayNum
-        )
-    }
-
-    private func buildDateOnlyFilter() -> SQLAnalyticsQueryFilter {
-        SQLAnalyticsQueryFilter(
-            allowedDates: allowedDatesList(),
-            city: "ALL",
-            cinema: "ALL",
-            movie: "ALL",
-            slot: "ALL",
-            dayNumber: 0
-        )
-    }
-
-    private func fetchWatchlist(
-        cities: [String],
-        dateFilter: SQLAnalyticsQueryFilter,
-        sort: SQLSortColumn
-    ) async -> [WatchlistCitySummary] {
-        let targets = cities.isEmpty ? (availableCities.first.map { [$0] } ?? []) : cities
-        var results: [WatchlistCitySummary] = []
-
-        for city in targets {
-            var cityFilter = dateFilter
-            cityFilter.city = city
-            let cityKPI = await engine.queryKPI(filter: cityFilter)
-            let cinRows = await engine.queryGroupBy(
-                dimension: .cinema,
-                filter: cityFilter,
-                sort: sort,
-                limit: 25,
-                offset: 0
-            )
-            results.append(WatchlistCitySummary(
-                city: city,
-                gross: cityKPI.grossNPR,
-                sold: cityKPI.sold,
-                cap: cityKPI.capacity,
-                bo: cityKPI.boSold,
-                onl: cityKPI.onlSold,
-                cinemas: cinRows
-            ))
-        }
-        return results
-    }
-
-    func mapSortMetric(_ metric: AnalyticsSortMetric) -> SQLSortColumn {
-        switch metric {
-        case .gross: return .gross
-        case .tickets: return .tickets
-        case .occupancy: return .occupancy
-        case .atp: return .atp
-        case .shows: return .shows
-        case .onlineShare: return .onlineShare
-        }
-    }
-
-    func exportAllRankedMoviesForReport() async -> [SQLRankedGroupRow] {
-        let filter = buildCurrentFilter(applyDateRange: true)
-        let sqlSort = mapSortMetric(sortMetric)
-        return await engine.queryGroupBy(
-            dimension: .movie,
-            filter: filter,
-            sort: sqlSort,
-            limit: 5000,
-            offset: 0
-        )
     }
 }
