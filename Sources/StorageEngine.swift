@@ -558,7 +558,7 @@ final class QFXStorage: ObservableObject {
             .mapValues { normalizeShowRecord($0) }
     }
 
-    // MARK: - On-Demand SQLite Access for Historical Dates Beyond the 60-Day RAM Window
+    // MARK: - On-Demand SQLite Access for Historical Dates Beyond the RAM Window
     func showsForDateOnDemand(_ date: String) -> [ShowRecord] {
         if !windowStartDate.isEmpty && date >= windowStartDate {
             return cachedShowsList.filter { $0.date == date }
@@ -687,7 +687,7 @@ final class QFXStorage: ObservableObject {
 
         onDemandDateCache.removeValue(forKey: targetDate)
         isMemoryLoaded = false
-        await refreshCache(force: false)
+        await refreshCache(force: true)
 
         return updated
     }
@@ -786,8 +786,14 @@ final class QFXStorage: ObservableObject {
         return "\"\(escaped)\""
     }
 
-    func refreshCache(force: Bool = false) async {
-        if !force && isMemoryLoaded && !cachedShowsList.isEmpty {
+    func rebuildSQLiteIndex() async {
+        isMemoryLoaded = false
+        onDemandDateCache.removeAll()
+        await refreshCache(force: true, rebuildSQLite: true)
+    }
+
+    func refreshCache(force: Bool = false, rebuildSQLite: Bool = false) async {
+        if !force && !rebuildSQLite && isMemoryLoaded && !cachedShowsList.isEmpty {
             return
         }
 
@@ -799,14 +805,25 @@ final class QFXStorage: ObservableObject {
 
         let result: (windowRecords: [ShowRecord], allDates: Set<String>, totalCount: Int, winStart: String) = await Task.detached(priority: .userInitiated) {
             let sqlEngine = QFXSQLiteIndex.shared
-            let existingRows = sqlEngine.rowCount(dbURL: dbURL)
+            var existingRows = sqlEngine.rowCount(dbURL: dbURL)
 
-            if force || existingRows == 0 {
+            // Only rebuild the SQLite index from state/*.json if explicitly requested or if SQLite is empty.
+            // Never wipe/rebuild an existing multi-GB/MB SQLite database during normal post-scan refreshCache(force: true).
+            if rebuildSQLite || existingRows == 0 {
                 sqlEngine.rebuildFromStateDirectory(stateRoot: stateRoot, seatRoot: seatRoot, dbURL: dbURL)
+                existingRows = sqlEngine.rowCount(dbURL: dbURL)
             }
 
-            let allDates = sqlEngine.fetchDistinctDates(dbURL: dbURL)
-            let totalCount = sqlEngine.rowCount(dbURL: dbURL)
+            var allDates = sqlEngine.fetchDistinctDates(dbURL: dbURL)
+            var totalCount = existingRows
+
+            // If a background SQLite write/WAL checkpoint just finished, retry once after a brief pause
+            if totalCount == 0 || allDates.isEmpty {
+                Thread.sleep(forTimeInterval: 0.25)
+                totalCount = sqlEngine.rowCount(dbURL: dbURL)
+                allDates = sqlEngine.fetchDistinctDates(dbURL: dbURL)
+            }
+
             let winStart = sqlEngine.fetchRecentWindowStartDate(days: windowDays, dbURL: dbURL) ?? ""
             let windowRecords = winStart.isEmpty
                 ? sqlEngine.fetchAllShows(dbURL: dbURL)
@@ -850,7 +867,7 @@ final class QFXStorage: ObservableObject {
         self.availableDates = result.allDates
         self.totalIndexedShowCount = result.totalCount
         self.windowStartDate = result.winStart
-        self.isMemoryLoaded = true
+        self.isMemoryLoaded = !normalizedList.isEmpty
     }
 
     // MARK: - Built-In Historical Archive Port Engine (Memory-Mapped Streaming ZIP + JSONs -> Deduplicated QFXSuite)
@@ -877,7 +894,7 @@ final class QFXStorage: ObservableObject {
 
         isMemoryLoaded = false
         onDemandDateCache.removeAll()
-        await refreshCache(force: false)
+        await refreshCache(force: true)
         return stats
     }
 
@@ -1441,7 +1458,7 @@ final class QFXStorage: ObservableObject {
         }
 
         isMemoryLoaded = false
-        await refreshCache(force: true)
+        await refreshCache(force: true, rebuildSQLite: true)
         return "Imported \(importedCount) file(s) into QFXSuite."
     }
 
@@ -1455,7 +1472,7 @@ final class QFXStorage: ObservableObject {
             ensureBaseFoldersExist()
             let count = extractZipArchive(at: tempURL, to: suiteRootURL)
             isMemoryLoaded = false
-            await refreshCache(force: true)
+            await refreshCache(force: true, rebuildSQLite: true)
             return "Downloaded and imported \(count) file(s)."
         } catch {
             return "Import failed: \(error.localizedDescription)"
