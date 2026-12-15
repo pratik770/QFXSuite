@@ -5,6 +5,18 @@ private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.sel
 
 typealias QFXSQLiteIndex = SQLiteIndexEngine
 
+struct SQLiteRebuildReport: Sendable {
+    let stateFilesFound: Int
+    let seatFilesFound: Int
+    let csvFilesFound: Int
+    let decodedRecords: Int
+    let insertedRows: Int
+    let distinctDates: Int
+    let sqliteError: String
+    let sampleDecodeError: String
+    let searchedPath: String
+}
+
 struct SQLAnalyticsQueryFilter: Sendable {
     var allowedDates: [String]? = nil // nil = ALL dates; non-empty = explicit date set
     var city: String = "ALL"
@@ -167,7 +179,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         try? fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
         self.dbURL = rootDir.appendingPathComponent("qfx_index.sqlite")
         queue.sync {
-            self.openAndMigrate()
+            self.openAndMigrate(recreateIfCorrupt: true)
         }
     }
 
@@ -177,15 +189,34 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - Database Setup, Schema Migration & Indexes
+    // MARK: - Database Setup, Integrity Check, Schema Migration & Indexes
 
-    private func openAndMigrate() {
-        if sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) != SQLITE_OK {
-            return
+    private func openAndMigrate(recreateIfCorrupt: Bool) {
+        if let existing = db {
+            sqlite3_close_v2(existing)
+            db = nil
         }
 
-        if let db = db {
-            sqlite3_busy_timeout(db, 5000)
+        try? FileManager.default.createDirectory(at: dbURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        if sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) != SQLITE_OK {
+            if recreateIfCorrupt {
+                deleteDatabaseFiles()
+                _ = sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
+            }
+        }
+
+        guard let db = db else { return }
+        sqlite3_busy_timeout(db, 5000)
+
+        if recreateIfCorrupt && !checkDatabaseIntegrity() {
+            sqlite3_close_v2(db)
+            self.db = nil
+            deleteDatabaseFiles()
+            if sqlite3_open_v2(dbURL.path, &self.db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+               let freshDB = self.db {
+                sqlite3_busy_timeout(freshDB, 5000)
+            }
         }
 
         execSQL("PRAGMA journal_mode = WAL;")
@@ -195,6 +226,39 @@ final class SQLiteIndexEngine: @unchecked Sendable {
 
         createShowsTableAndIndexes()
         migrateShowsTableIfNeeded()
+    }
+
+    private func checkDatabaseIntegrity() -> Bool {
+        guard let db = db else { return false }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA quick_check;", -1, &stmt, nil) == SQLITE_OK else {
+            sqlite3_finalize(stmt)
+            return false
+        }
+        var ok = false
+        if sqlite3_step(stmt) == SQLITE_ROW {
+            ok = columnText(stmt, 0).lowercased() == "ok"
+        }
+        sqlite3_finalize(stmt)
+        return ok
+    }
+
+    private func deleteDatabaseFiles() {
+        let fm = FileManager.default
+        let paths = [
+            dbURL.path,
+            dbURL.path + "-wal",
+            dbURL.path + "-shm",
+            dbURL.path + "-journal"
+        ]
+        for p in paths {
+            try? fm.removeItem(atPath: p)
+        }
+    }
+
+    private func lastErrorString() -> String {
+        guard let db = db, let cStr = sqlite3_errmsg(db) else { return "db_nil" }
+        return String(cString: cStr)
     }
 
     private func createShowsTableAndIndexes() {
@@ -309,39 +373,47 @@ final class SQLiteIndexEngine: @unchecked Sendable {
     func upsertShows(_ shows: [ShowRecord], dbURL: URL? = nil) {
         guard !shows.isEmpty else { return }
         queue.sync {
-            upsertShowsInternal(shows)
+            _ = upsertShowsInternal(shows)
         }
     }
 
     func rowCount(dbURL: URL? = nil) -> Int {
         queue.sync {
-            guard let db = db else { return 0 }
-            var stmt: OpaquePointer?
-            var count = 0
-            if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM shows;", -1, &stmt, nil) == SQLITE_OK {
-                if sqlite3_step(stmt) == SQLITE_ROW {
-                    count = Int(sqlite3_column_int64(stmt, 0))
-                }
-            }
-            sqlite3_finalize(stmt)
-            return count
+            rowCountSync()
         }
+    }
+
+    private func rowCountSync() -> Int {
+        guard let db = db else { return 0 }
+        var stmt: OpaquePointer?
+        var count = 0
+        if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM shows;", -1, &stmt, nil) == SQLITE_OK {
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                count = Int(sqlite3_column_int64(stmt, 0))
+            }
+        }
+        sqlite3_finalize(stmt)
+        return count
     }
 
     func fetchDistinctDates(dbURL: URL? = nil) -> Set<String> {
         queue.sync {
-            guard let db = db else { return [] }
-            var stmt: OpaquePointer?
-            var dates = Set<String>()
-            if sqlite3_prepare_v2(db, "SELECT DISTINCT date FROM shows WHERE date != '';", -1, &stmt, nil) == SQLITE_OK {
-                while sqlite3_step(stmt) == SQLITE_ROW {
-                    let d = columnText(stmt, 0)
-                    if !d.isEmpty { dates.insert(d) }
-                }
-            }
-            sqlite3_finalize(stmt)
-            return dates
+            fetchDistinctDatesSync()
         }
+    }
+
+    private func fetchDistinctDatesSync() -> Set<String> {
+        guard let db = db else { return [] }
+        var stmt: OpaquePointer?
+        var dates = Set<String>()
+        if sqlite3_prepare_v2(db, "SELECT DISTINCT date FROM shows WHERE date != '';", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let d = columnText(stmt, 0)
+                if !d.isEmpty { dates.insert(d) }
+            }
+        }
+        sqlite3_finalize(stmt)
+        return dates
     }
 
     func fetchRecentWindowStartDate(days: Int, dbURL: URL? = nil) -> String? {
@@ -417,21 +489,24 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         }
     }
 
-    func rebuildFromStateDirectory(stateRoot: URL, seatRoot: URL, dbURL: URL? = nil) {
+    @discardableResult
+    func rebuildFromStateDirectory(stateRoot: URL, seatRoot: URL, dbURL: URL? = nil) -> SQLiteRebuildReport {
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!.resolvingSymlinksInPath()
-        let candidateStateDirs = [
-            stateRoot,
-            docs.appendingPathComponent("QFXSuite/state", isDirectory: true),
-            docs.appendingPathComponent("state", isDirectory: true)
+
+        let candidateRoots: [URL] = [
+            stateRoot.deletingLastPathComponent(),
+            docs.appendingPathComponent("QFXSuite", isDirectory: true),
+            docs
         ]
 
-        var seenPaths = Set<String>()
+        var seenStateDirs = Set<String>()
         var jsonFiles: [URL] = []
-        for dir in candidateStateDirs {
-            let stdPath = dir.standardizedFileURL.path
-            guard !seenPaths.contains(stdPath) else { continue }
-            seenPaths.insert(stdPath)
+        for root in candidateRoots {
+            let dir = root.appendingPathComponent(QFXConfig.exportSubdirs["state"] ?? "state", isDirectory: true)
+            let std = dir.standardizedFileURL.path
+            guard !seenStateDirs.contains(std) else { continue }
+            seenStateDirs.insert(std)
 
             if fm.fileExists(atPath: dir.path),
                let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
@@ -444,23 +519,48 @@ final class SQLiteIndexEngine: @unchecked Sendable {
 
         let decoder = JSONDecoder()
 
-        queue.sync {
-            migrateShowsTableIfNeeded()
-            execSQL("DELETE FROM shows;")
+        return queue.sync {
+            // Re-open cleanly if corrupted or locked
+            if !checkDatabaseIntegrity() {
+                if let existing = db {
+                    sqlite3_close_v2(existing)
+                    db = nil
+                }
+                deleteDatabaseFiles()
+                openAndMigrate(recreateIfCorrupt: false)
+            } else {
+                migrateShowsTableIfNeeded()
+            }
+
+            if !execSQL("DELETE FROM shows;") {
+                if let existing = db {
+                    sqlite3_close_v2(existing)
+                    db = nil
+                }
+                deleteDatabaseFiles()
+                openAndMigrate(recreateIfCorrupt: false)
+            }
 
             var batch: [ShowRecord] = []
             batch.reserveCapacity(3000)
             var totalParsed = 0
+            var sampleDecodeError = ""
+            var lastSQLError = ""
 
             for fileURL in jsonFiles {
                 autoreleasepool {
                     guard let data = try? Data(contentsOf: fileURL, options: .alwaysMapped) else { return }
 
                     var records: [ShowRecord] = []
-                    if let dict = try? decoder.decode([String: ShowRecord].self, from: data) {
+                    do {
+                        let dict = try decoder.decode([String: ShowRecord].self, from: data)
                         records = Array(dict.values)
-                    } else if let arr = try? decoder.decode([ShowRecord].self, from: data) {
-                        records = arr
+                    } catch let dictErr {
+                        if let arr = try? decoder.decode([ShowRecord].self, from: data) {
+                            records = arr
+                        } else if sampleDecodeError.isEmpty {
+                            sampleDecodeError = "\(fileURL.lastPathComponent): \(dictErr.localizedDescription)"
+                        }
                     }
 
                     for record in records where !record.ss_id.isEmpty {
@@ -473,20 +573,19 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                     }
                 }
                 if batch.count >= 3000 {
-                    upsertShowsInternal(batch)
+                    if let err = upsertShowsInternal(batch), lastSQLError.isEmpty {
+                        lastSQLError = err
+                    }
                     batch.removeAll(keepingCapacity: true)
                 }
             }
 
-            // Fallback: if state/ had no decodable files, reconstruct index directly from seat layout/ snapshots
+            // Fallback 2: reconstruct from seat layout/*.json if state/ yielded 0 records
+            var seatFilesFound = 0
             if totalParsed == 0 {
-                let candidateSeatDirs = [
-                    seatRoot,
-                    docs.appendingPathComponent("QFXSuite/seat layout", isDirectory: true),
-                    docs.appendingPathComponent("seat layout", isDirectory: true)
-                ]
                 var seenSeatDirs = Set<String>()
-                for sDir in candidateSeatDirs {
+                for root in candidateRoots {
+                    let sDir = root.appendingPathComponent(QFXConfig.exportSubdirs["seat_layout"] ?? "seat layout", isDirectory: true)
                     let stdSeatPath = sDir.standardizedFileURL.path
                     guard !seenSeatDirs.contains(stdSeatPath), fm.fileExists(atPath: sDir.path) else { continue }
                     seenSeatDirs.insert(stdSeatPath)
@@ -494,6 +593,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                     if let enumerator = fm.enumerator(at: sDir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
                         while let itemURL = enumerator.nextObject() as? URL {
                             guard itemURL.pathExtension.lowercased() == "json" else { continue }
+                            seatFilesFound += 1
                             autoreleasepool {
                                 guard let data = try? Data(contentsOf: itemURL, options: .alwaysMapped),
                                       let sf = try? decoder.decode(SeatLayoutFile.self, from: data),
@@ -534,9 +634,98 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                                     discovery_url: "\(QFXConfig.seatLayoutURL)/\(sf.ss_id)"
                                 )
                                 batch.append(rec)
+                                totalParsed += 1
                             }
                             if batch.count >= 3000 {
-                                upsertShowsInternal(batch)
+                                if let err = upsertShowsInternal(batch), lastSQLError.isEmpty {
+                                    lastSQLError = err
+                                }
+                                batch.removeAll(keepingCapacity: true)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fallback 3: reconstruct from shows/qfxb_shows_*.csv if both state/ and seat layout/ yielded 0
+            var csvFilesFound = 0
+            if totalParsed == 0 {
+                var seenShowsDirs = Set<String>()
+                for root in candidateRoots {
+                    let showsDir = root.appendingPathComponent(QFXConfig.exportSubdirs["shows"] ?? "shows", isDirectory: true)
+                    let stdShowsPath = showsDir.standardizedFileURL.path
+                    guard !seenShowsDirs.contains(stdShowsPath), fm.fileExists(atPath: showsDir.path) else { continue }
+                    seenShowsDirs.insert(stdShowsPath)
+
+                    if let files = try? fm.contentsOfDirectory(at: showsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                        for csvURL in files where csvURL.pathExtension.lowercased() == "csv" {
+                            csvFilesFound += 1
+                            autoreleasepool {
+                                guard let text = try? String(contentsOf: csvURL, encoding: .utf8) else { return }
+                                let lines = text.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                                guard lines.count > 1 else { return }
+                                let headers = Self.parseCSVLine(lines[0])
+                                let colIdx = Dictionary(uniqueKeysWithValues: headers.enumerated().map { ($0.element.trimmingCharacters(in: .whitespaces), $0.offset) })
+
+                                func val(_ cols: [String], _ key: String, fallback: String = "") -> String {
+                                    guard let i = colIdx[key], i < cols.count else { return fallback }
+                                    return cols[i].trimmingCharacters(in: .whitespaces)
+                                }
+
+                                for line in lines.dropFirst() {
+                                    let cols = Self.parseCSVLine(line)
+                                    let ssId = val(cols, "ss_id")
+                                    let dateStr = val(cols, "date")
+                                    guard !ssId.isEmpty, !dateStr.isEmpty else { continue }
+
+                                    let norm = QFXStorage.normalizeVenuePair(rawCinema: val(cols, "cinema"), rawCity: val(cols, "city"))
+                                    let sold = Int(val(cols, "sold")) ?? 0
+                                    let bo = Int(val(cols, "boxoffice_sold")) ?? 0
+                                    let onl = Int(val(cols, "online_sold")) ?? 0
+                                    let cap = Int(val(cols, "capacity")) ?? 0
+                                    let gross = Double(val(cols, "gross_npr")) ?? 0
+                                    let net = Double(val(cols, "net_npr")) ?? 0
+                                    let occ = Double(val(cols, "occupancy_pct")) ?? 0
+
+                                    let rec = ShowRecord(
+                                        date: dateStr,
+                                        ss_id: ssId,
+                                        cinema_id: val(cols, "cinema_id"),
+                                        screen_id: val(cols, "screen_id"),
+                                        seat_layout_id: val(cols, "seat_layout_id"),
+                                        is_new: false,
+                                        city: norm.city,
+                                        cinema: norm.cinema,
+                                        hall: val(cols, "hall"),
+                                        movie: val(cols, "movie"),
+                                        format: val(cols, "format"),
+                                        show_time: val(cols, "show_time"),
+                                        capacity: cap,
+                                        sold: sold,
+                                        boxoffice_sold: bo,
+                                        online_sold: onl,
+                                        other_sold: max(0, sold - bo - onl),
+                                        boxoffice_gross: 0,
+                                        online_gross: 0,
+                                        channel_counts: [:],
+                                        channel_gross: [:],
+                                        channel_breakdown: val(cols, "channel_breakdown"),
+                                        has_seat_snapshot: false,
+                                        snapshot_saved_at: "",
+                                        ticket_prices: val(cols, "ticket_prices"),
+                                        gross_npr: gross,
+                                        net_npr: net,
+                                        occupancy_pct: occ,
+                                        discovery_url: ""
+                                    )
+                                    batch.append(rec)
+                                    totalParsed += 1
+                                }
+                            }
+                            if batch.count >= 3000 {
+                                if let err = upsertShowsInternal(batch), lastSQLError.isEmpty {
+                                    lastSQLError = err
+                                }
                                 batch.removeAll(keepingCapacity: true)
                             }
                         }
@@ -545,11 +734,54 @@ final class SQLiteIndexEngine: @unchecked Sendable {
             }
 
             if !batch.isEmpty {
-                upsertShowsInternal(batch)
+                if let err = upsertShowsInternal(batch), lastSQLError.isEmpty {
+                    lastSQLError = err
+                }
             }
 
             execSQL("PRAGMA wal_checkpoint(TRUNCATE);")
+
+            let finalRows = rowCountSync()
+            let finalDates = fetchDistinctDatesSync().count
+            return SQLiteRebuildReport(
+                stateFilesFound: jsonFiles.count,
+                seatFilesFound: seatFilesFound,
+                csvFilesFound: csvFilesFound,
+                decodedRecords: totalParsed,
+                insertedRows: finalRows,
+                distinctDates: finalDates,
+                sqliteError: lastSQLError,
+                sampleDecodeError: sampleDecodeError,
+                searchedPath: stateRoot.path
+            )
         }
+    }
+
+    private static func parseCSVLine(_ line: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var inQuotes = false
+        let chars = Array(line)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "\"" {
+                if inQuotes && i + 1 < chars.count && chars[i + 1] == "\"" {
+                    current.append("\"")
+                    i += 1
+                } else {
+                    inQuotes.toggle()
+                }
+            } else if ch == "," && !inQuotes {
+                result.append(current)
+                current = ""
+            } else {
+                current.append(ch)
+            }
+            i += 1
+        }
+        result.append(current)
+        return result
     }
 
     // MARK: - Async Batch Ingestion
@@ -558,14 +790,16 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         guard !shows.isEmpty else { return }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async { [weak self] in
-                self?.upsertShowsInternal(shows)
+                _ = self?.upsertShowsInternal(shows)
                 continuation.resume()
             }
         }
     }
 
-    private func upsertShowsInternal(_ shows: [ShowRecord]) {
-        guard let db = db, !shows.isEmpty else { return }
+    @discardableResult
+    private func upsertShowsInternal(_ shows: [ShowRecord]) -> String? {
+        guard let db = db else { return "SQLite handle is nil" }
+        guard !shows.isEmpty else { return nil }
 
         execSQL("BEGIN IMMEDIATE TRANSACTION;")
 
@@ -608,17 +842,20 @@ final class SQLiteIndexEngine: @unchecked Sendable {
 
         var stmt: OpaquePointer?
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) != SQLITE_OK {
+            let err = lastErrorString()
             execSQL("ROLLBACK;")
             migrateShowsTableIfNeeded()
             execSQL("BEGIN IMMEDIATE TRANSACTION;")
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                let err2 = lastErrorString()
                 execSQL("ROLLBACK;")
-                return
+                return "prepare failed: \(err) / \(err2)"
             }
         }
 
         let encoder = JSONEncoder()
         var affectedMovies = Set<String>()
+        var stepError: String? = nil
 
         for s in shows {
             let cleanMovie = s.movie.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -663,12 +900,18 @@ final class SQLiteIndexEngine: @unchecked Sendable {
             bindText(stmt, index: 26, value: s.screen_id)
             bindText(stmt, index: 27, value: s.seat_layout_id)
 
-            sqlite3_step(stmt)
+            let rc = sqlite3_step(stmt)
+            if rc != SQLITE_DONE && stepError == nil {
+                stepError = "step rc=\(rc): \(lastErrorString())"
+            }
         }
 
         sqlite3_finalize(stmt)
         recomputeMovieDayIndices(for: Array(affectedMovies))
-        execSQL("COMMIT;")
+        if !execSQL("COMMIT;") && stepError == nil {
+            stepError = "commit failed: \(lastErrorString())"
+        }
+        return stepError
     }
 
     private func recomputeMovieDayIndices(for movies: [String]) {
