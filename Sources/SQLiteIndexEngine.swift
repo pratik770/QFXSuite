@@ -177,11 +177,15 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - Database Setup & Indexes
+    // MARK: - Database Setup, Schema Migration & Indexes
 
     private func openAndMigrate() {
         if sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) != SQLITE_OK {
             return
+        }
+
+        if let db = db {
+            sqlite3_busy_timeout(db, 5000)
         }
 
         execSQL("PRAGMA journal_mode = WAL;")
@@ -189,6 +193,11 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         execSQL("PRAGMA temp_store = MEMORY;")
         execSQL("PRAGMA cache_size = -16000;")
 
+        createShowsTableAndIndexes()
+        migrateShowsTableIfNeeded()
+    }
+
+    private func createShowsTableAndIndexes() {
         let createTableSQL = """
         CREATE TABLE IF NOT EXISTS shows (
             ss_id TEXT PRIMARY KEY,
@@ -229,6 +238,59 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         execSQL("CREATE INDEX IF NOT EXISTS idx_shows_city_date ON shows(city, date);")
         execSQL("CREATE INDEX IF NOT EXISTS idx_shows_slot ON shows(slot_label, date);")
         execSQL("CREATE INDEX IF NOT EXISTS idx_shows_day_num ON shows(movie_day_num, date);")
+    }
+
+    private func migrateShowsTableIfNeeded() {
+        guard let db = db else { return }
+
+        var existingCols = Set<String>()
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "PRAGMA table_info(shows);", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let colName = columnText(stmt, 1).lowercased()
+                if !colName.isEmpty {
+                    existingCols.insert(colName)
+                }
+            }
+        }
+        sqlite3_finalize(stmt)
+
+        let requiredColumns: [(name: String, definition: String)] = [
+            ("slot_label", "TEXT NOT NULL DEFAULT 'Evening'"),
+            ("movie_day_num", "INTEGER NOT NULL DEFAULT 1"),
+            ("capacity", "INTEGER NOT NULL DEFAULT 0"),
+            ("sold", "INTEGER NOT NULL DEFAULT 0"),
+            ("boxoffice_sold", "INTEGER NOT NULL DEFAULT 0"),
+            ("online_sold", "INTEGER NOT NULL DEFAULT 0"),
+            ("other_sold", "INTEGER NOT NULL DEFAULT 0"),
+            ("gross_npr", "REAL NOT NULL DEFAULT 0"),
+            ("net_npr", "REAL NOT NULL DEFAULT 0"),
+            ("boxoffice_gross", "REAL NOT NULL DEFAULT 0"),
+            ("online_gross", "REAL NOT NULL DEFAULT 0"),
+            ("occupancy_pct", "REAL NOT NULL DEFAULT 0"),
+            ("ticket_prices", "TEXT NOT NULL DEFAULT ''"),
+            ("channel_breakdown", "TEXT NOT NULL DEFAULT ''"),
+            ("channel_counts_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("channel_gross_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("has_seat_snapshot", "INTEGER NOT NULL DEFAULT 0"),
+            ("snapshot_saved_at", "TEXT NOT NULL DEFAULT ''"),
+            ("cinema_id", "TEXT NOT NULL DEFAULT ''"),
+            ("screen_id", "TEXT NOT NULL DEFAULT ''"),
+            ("seat_layout_id", "TEXT NOT NULL DEFAULT ''")
+        ]
+
+        var migrationFailed = false
+        for col in requiredColumns where !existingCols.contains(col.name) {
+            if !execSQL("ALTER TABLE shows ADD COLUMN \(col.name) \(col.definition);") {
+                migrationFailed = true
+                break
+            }
+        }
+
+        if migrationFailed {
+            execSQL("DROP TABLE IF EXISTS shows;")
+            createShowsTableAndIndexes()
+        }
     }
 
     @discardableResult
@@ -357,30 +419,57 @@ final class SQLiteIndexEngine: @unchecked Sendable {
 
     func rebuildFromStateDirectory(stateRoot: URL, seatRoot: URL, dbURL: URL? = nil) {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: stateRoot.path),
-              let files = try? fm.contentsOfDirectory(at: stateRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
-            return
-        }
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!.resolvingSymlinksInPath()
+        let candidateStateDirs = [
+            stateRoot,
+            docs.appendingPathComponent("QFXSuite/state", isDirectory: true),
+            docs.appendingPathComponent("state", isDirectory: true)
+        ]
 
-        let jsonFiles = files.filter { $0.pathExtension.lowercased() == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var seenPaths = Set<String>()
+        var jsonFiles: [URL] = []
+        for dir in candidateStateDirs {
+            let stdPath = dir.standardizedFileURL.path
+            guard !seenPaths.contains(stdPath) else { continue }
+            seenPaths.insert(stdPath)
+
+            if fm.fileExists(atPath: dir.path),
+               let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for f in files where f.pathExtension.lowercased() == "json" {
+                    jsonFiles.append(f)
+                }
+            }
+        }
+        jsonFiles.sort { $0.lastPathComponent < $1.lastPathComponent }
+
         let decoder = JSONDecoder()
 
         queue.sync {
+            migrateShowsTableIfNeeded()
             execSQL("DELETE FROM shows;")
+
             var batch: [ShowRecord] = []
             batch.reserveCapacity(3000)
+            var totalParsed = 0
 
             for fileURL in jsonFiles {
                 autoreleasepool {
-                    if let data = try? Data(contentsOf: fileURL, options: .alwaysMapped),
-                       let dict = try? decoder.decode([String: ShowRecord].self, from: data) {
-                        for record in dict.values {
-                            let norm = QFXStorage.normalizeVenuePair(rawCinema: record.cinema, rawCity: record.city)
-                            var copy = record
-                            copy.cinema = norm.cinema
-                            copy.city = norm.city
-                            batch.append(copy)
-                        }
+                    guard let data = try? Data(contentsOf: fileURL, options: .alwaysMapped) else { return }
+
+                    var records: [ShowRecord] = []
+                    if let dict = try? decoder.decode([String: ShowRecord].self, from: data) {
+                        records = Array(dict.values)
+                    } else if let arr = try? decoder.decode([ShowRecord].self, from: data) {
+                        records = arr
+                    }
+
+                    for record in records where !record.ss_id.isEmpty {
+                        let norm = QFXStorage.normalizeVenuePair(rawCinema: record.cinema, rawCity: record.city)
+                        var copy = record
+                        copy.cinema = norm.cinema
+                        copy.city = norm.city
+                        batch.append(copy)
+                        totalParsed += 1
                     }
                 }
                 if batch.count >= 3000 {
@@ -389,9 +478,77 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                 }
             }
 
+            // Fallback: if state/ had no decodable files, reconstruct index directly from seat layout/ snapshots
+            if totalParsed == 0 {
+                let candidateSeatDirs = [
+                    seatRoot,
+                    docs.appendingPathComponent("QFXSuite/seat layout", isDirectory: true),
+                    docs.appendingPathComponent("seat layout", isDirectory: true)
+                ]
+                var seenSeatDirs = Set<String>()
+                for sDir in candidateSeatDirs {
+                    let stdSeatPath = sDir.standardizedFileURL.path
+                    guard !seenSeatDirs.contains(stdSeatPath), fm.fileExists(atPath: sDir.path) else { continue }
+                    seenSeatDirs.insert(stdSeatPath)
+
+                    if let enumerator = fm.enumerator(at: sDir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+                        while let itemURL = enumerator.nextObject() as? URL {
+                            guard itemURL.pathExtension.lowercased() == "json" else { continue }
+                            autoreleasepool {
+                                guard let data = try? Data(contentsOf: itemURL, options: .alwaysMapped),
+                                      let sf = try? decoder.decode(SeatLayoutFile.self, from: data),
+                                      !sf.ss_id.isEmpty, !sf.date.isEmpty else { return }
+
+                                let norm = QFXStorage.normalizeVenuePair(rawCinema: sf.cinema, rawCity: sf.city)
+                                let other = max(0, sf.sold - sf.boxoffice_sold - sf.online_sold)
+                                let occ = sf.capacity > 0 ? (Double(sf.sold) / Double(sf.capacity) * 1000).rounded() / 10 : 0
+                                let rec = ShowRecord(
+                                    date: sf.date,
+                                    ss_id: sf.ss_id,
+                                    cinema_id: sf.cinema_id,
+                                    screen_id: sf.screen_id,
+                                    seat_layout_id: sf.seat_layout_id,
+                                    is_new: false,
+                                    city: norm.city,
+                                    cinema: norm.cinema,
+                                    hall: sf.hall,
+                                    movie: sf.movie,
+                                    format: sf.format,
+                                    show_time: sf.show_time,
+                                    capacity: sf.capacity,
+                                    sold: sf.sold,
+                                    boxoffice_sold: sf.boxoffice_sold,
+                                    online_sold: sf.online_sold,
+                                    other_sold: other,
+                                    boxoffice_gross: 0,
+                                    online_gross: 0,
+                                    channel_counts: sf.channel_counts,
+                                    channel_gross: [:],
+                                    channel_breakdown: sf.channel_breakdown,
+                                    has_seat_snapshot: true,
+                                    snapshot_saved_at: sf.snapshot_saved_at,
+                                    ticket_prices: sf.tier_prices.map { "\($0.key): \(Int($0.value))" }.joined(separator: ", "),
+                                    gross_npr: sf.gross_npr,
+                                    net_npr: sf.net_npr,
+                                    occupancy_pct: occ,
+                                    discovery_url: "\(QFXConfig.seatLayoutURL)/\(sf.ss_id)"
+                                )
+                                batch.append(rec)
+                            }
+                            if batch.count >= 3000 {
+                                upsertShowsInternal(batch)
+                                batch.removeAll(keepingCapacity: true)
+                            }
+                        }
+                    }
+                }
+            }
+
             if !batch.isEmpty {
                 upsertShowsInternal(batch)
             }
+
+            execSQL("PRAGMA wal_checkpoint(TRUNCATE);")
         }
     }
 
@@ -450,9 +607,14 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         """
 
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) != SQLITE_OK {
             execSQL("ROLLBACK;")
-            return
+            migrateShowsTableIfNeeded()
+            execSQL("BEGIN IMMEDIATE TRANSACTION;")
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                execSQL("ROLLBACK;")
+                return
+            }
         }
 
         let encoder = JSONEncoder()
@@ -913,8 +1075,11 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         """
 
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            return []
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) != SQLITE_OK {
+            migrateShowsTableIfNeeded()
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                return []
+            }
         }
 
         let nextIdx = applyBindings(bindings, to: stmt)
