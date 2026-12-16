@@ -23,6 +23,8 @@ struct AnalyticsView: View {
     @State private var isLoadingChart = false
     @State private var shareImageURL: URL? = nil
     @State private var selectedDayDetail: DailyTrendBarSelection? = nil
+    @State private var heatmapSelectedDate: String = ""
+    @State private var isTopCinemasExpanded: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -143,12 +145,35 @@ struct AnalyticsView: View {
                         }
                     )
 
+                    ExpandableTopCinemasSection(
+                        cinemas: vm.topCinemas,
+                        totalGross: vm.kpi.grossNPR,
+                        isExpanded: $isTopCinemasExpanded,
+                        onSelectCinema: { name in
+                            vm.openDrilldown(title: "🏢 \(name)", cinema: name)
+                        }
+                    )
+
                     DailySalesChartSection(
                         mode: $salesChartMode,
                         points: salesSeriesPoints,
                         isLoading: isLoadingChart,
                         onSelectDay: { item in
+                            heatmapSelectedDate = item.date
                             selectedDayDetail = item
+                        }
+                    )
+
+                    DailyMovieCinemaHeatmapSection(
+                        shows: vm.filteredShows,
+                        selectedDate: $heatmapSelectedDate,
+                        onInspectCell: { dateStr, movie, cinema in
+                            vm.openDrilldown(
+                                title: "🔥 \(movie) • \(cinema) (\(dateStr))",
+                                movie: movie,
+                                cinema: cinema,
+                                date: dateStr
+                            )
                         }
                     )
                 }
@@ -223,6 +248,10 @@ struct AnalyticsView: View {
             maxSeries: 5
         )
         salesSeriesPoints = pts
+        let latestDate = pts.map(\.date).max() ?? ""
+        if heatmapSelectedDate.isEmpty || !pts.contains(where: { $0.date == heatmapSelectedDate }) {
+            heatmapSelectedDate = latestDate
+        }
     }
 
     private func exportExecutiveShareCard() {
@@ -452,6 +481,86 @@ struct AnalyticsView: View {
     }
 }
 
+// MARK: - Expandable Top Cinemas Card
+struct ExpandableTopCinemasSection: View {
+    let cinemas: [SQLRankedGroupRow]
+    let totalGross: Double
+    @Binding var isExpanded: Bool
+    let onSelectCinema: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text("🏢 All Top Cinemas (\(cinemas.count))")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Text(isExpanded ? "Collapse" : "Show All")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(Color(hex: "#60A5FA"))
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(Color(hex: "#60A5FA"))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                if cinemas.isEmpty {
+                    Text("No cinema records for this filter.")
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                } else {
+                    VStack(spacing: 6) {
+                        ForEach(Array(cinemas.enumerated()), id: \.element.id) { idx, cin in
+                            let share = totalGross > 0 ? (cin.gross / totalGross) * 100.0 : 0.0
+                            Button {
+                                onSelectCinema(cin.key)
+                            } label: {
+                                HStack(alignment: .center, spacing: 8) {
+                                    Text("#\(idx + 1)")
+                                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                        .foregroundColor(Color(hex: "#60A5FA"))
+                                        .frame(width: 28, alignment: .leading)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(cin.key)
+                                            .font(.system(size: 13, weight: .bold))
+                                            .foregroundColor(.white)
+                                            .lineLimit(1)
+                                        Text("\(cin.shows) shows • \(QFXHelpers.fmtNp(cin.sold)) tix • Occ \(String(format: "%.1f", cin.occ))% (\(String(format: "%.1f", share))%)")
+                                            .font(.system(size: 10.5))
+                                            .foregroundColor(Color(hex: "#9CA3AF"))
+                                    }
+
+                                    Spacer()
+
+                                    Text("NPR \(QFXHelpers.fmtNp(cin.gross))")
+                                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                        .foregroundColor(Color(hex: "#34D399"))
+                                }
+                                .padding(9)
+                                .background(Color(hex: "#161B26"))
+                                .cornerRadius(8)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(Color(hex: "#131926"))
+        .cornerRadius(12)
+    }
+}
+
 // MARK: - Movies Leaderboard Section
 struct AnalyticsMoviesLeaderboard: View {
     let entries: [AnalyticsStatEntry]
@@ -511,7 +620,7 @@ struct AnalyticsMoviesLeaderboard: View {
     }
 }
 
-// MARK: - Daily Sales Bar Chart (Daily Bars Descending, Bracketed |———(Date)———| Week Labels)
+// MARK: - Daily Sales Bar Chart (Daily Bars Descending, <10d Individual Days vs >=10d Week Brackets)
 private struct WeekBracketGroup: Identifiable, Equatable {
     let id: String
     let weekStart: String
@@ -577,6 +686,19 @@ struct DailySalesChartSection: View {
 
     private var orderedDatesDesc: [String] {
         Array(Set(points.map(\.date))).sorted(by: >)
+    }
+
+    /// True when the date span is strictly less than 10 days
+    private var isShortDateRange: Bool {
+        let dates = orderedDatesDesc
+        guard let newestStr = dates.first,
+              let oldestStr = dates.last,
+              let newest = Self.ymdFormatter.date(from: newestStr),
+              let oldest = Self.ymdFormatter.date(from: oldestStr) else {
+            return dates.count < 10
+        }
+        let spanDays = max(1, Calendar.current.dateComponents([.day], from: oldest, to: newest).day.map { $0 + 1 } ?? dates.count)
+        return spanDays < 10
     }
 
     private var weekBracketGroups: [WeekBracketGroup] {
@@ -645,12 +767,28 @@ struct DailySalesChartSection: View {
                     .frame(maxWidth: .infinity, minHeight: 140)
             } else {
                 let datesDesc = orderedDatesDesc
+                let shortRange = isShortDateRange
                 let groups = weekBracketGroups
                 let orderedSeries = seriesNames
-                let colWidth: CGFloat = mode == .total ? 32 : 36
                 let availableW = max(260, UIScreen.main.bounds.width - 56)
+
+                // Dynamic column width so date labels never collide with neighbors or edges
+                let colWidth: CGFloat = {
+                    if shortRange {
+                        let minNeeded = CGFloat(datesDesc.count) * 58 + 72
+                        return max(54, minNeeded / CGFloat(max(1, datesDesc.count)))
+                    } else {
+                        return mode == .total ? 32 : 36
+                    }
+                }()
                 let chartWidth = max(CGFloat(datesDesc.count) * colWidth + 96, availableW)
-                let bracketAreaHeight: CGFloat = 26
+                let bottomAreaHeight: CGFloat = shortRange ? 22 : 26
+
+                // When showing individual days, step tick stride if many days are dense
+                let dayTickStride = max(1, Int(ceil(54.0 / colWidth)))
+                let dayTicks = datesDesc.enumerated().compactMap { idx, d in
+                    idx % dayTickStride == 0 ? d : nil
+                }
 
                 ScrollView(.horizontal, showsIndicators: true) {
                     Chart(points) { pt in
@@ -666,7 +804,7 @@ struct DailySalesChartSection: View {
                         domain: orderedSeries,
                         range: orderedSeries.map { colorForSeries($0) }
                     )
-                    .chartXAxis(.hidden)
+                    .chartXAxis(shortRange ? .automatic : .hidden)
                     .chartLegend(.hidden)
                     .chartOverlay { proxy in
                         GeometryReader { geo in
@@ -720,8 +858,7 @@ struct DailySalesChartSection: View {
                                         )
                                     }
 
-                                // |———(Date)———| bracket drawn across each week group's daily bars
-                                if let plotFrame = proxy.plotFrame {
+                                if !shortRange, let plotFrame = proxy.plotFrame {
                                     let frame = geo[plotFrame]
                                     let halfStep: CGFloat = datesDesc.count > 1
                                         ? abs((proxy.position(forX: datesDesc[1]) ?? 0) - (proxy.position(forX: datesDesc[0]) ?? 0)) * 0.45
@@ -738,8 +875,8 @@ struct DailySalesChartSection: View {
                                             let topY = frame.maxY + 4
 
                                             WeekBracketView(label: grp.label)
-                                                .frame(width: spanW, height: bracketAreaHeight)
-                                                .position(x: leftX + spanW / 2, y: topY + bracketAreaHeight / 2)
+                                                .frame(width: spanW, height: bottomAreaHeight)
+                                                .position(x: leftX + spanW / 2, y: topY + bottomAreaHeight / 2)
                                         }
                                     }
                                 }
@@ -760,8 +897,26 @@ struct DailySalesChartSection: View {
                             }
                         }
                     }
+                    .chartXAxis {
+                        if shortRange {
+                            AxisMarks(values: dayTicks) { val in
+                                if let d = val.as(String.self) {
+                                    AxisTick(stroke: StrokeStyle(lineWidth: 1))
+                                        .foregroundStyle(Color(hex: "#6B7280"))
+                                    AxisValueLabel(centered: true, collisionResolution: .greedy(minimumSpacing: 12)) {
+                                        Text(formattedMonthDay(d))
+                                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                            .foregroundColor(Color(hex: "#E5E7EB"))
+                                            .lineLimit(1)
+                                            .fixedSize()
+                                            .padding(.top, 4)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     .frame(width: chartWidth, height: 195)
-                    .padding(.bottom, bracketAreaHeight + 6)
+                    .padding(.bottom, shortRange ? 0 : bottomAreaHeight + 6)
                     .padding(.leading, 8)
                     .padding(.trailing, 28)
                     .padding(.top, 6)
@@ -790,7 +945,9 @@ struct DailySalesChartSection: View {
                 }
 
                 HStack {
-                    Text("Latest date first • |———(Date)———| Sun–Sat week span • Tap any bar")
+                    Text(shortRange
+                         ? "Latest date first • Individual days (<10d span) • Tap any bar"
+                         : "Latest date first • |———(Date)———| Sun–Sat week span • Tap any bar")
                         .font(.system(size: 10))
                         .foregroundColor(Color(hex: "#9CA3AF"))
                     Spacer()
@@ -844,6 +1001,276 @@ private struct WeekBracketView: View {
                 .fill(Color(hex: "#9CA3AF"))
                 .frame(width: 1.5, height: 8)
         }
+    }
+}
+
+// MARK: - Daily Movie × Cinema Heatmap (with City Summary)
+private struct HeatmapCellStats: Identifiable {
+    let id: String
+    let movie: String
+    let cinema: String
+    let cities: String
+    let gross: Double
+    let sold: Int
+    let cap: Int
+    let shows: Int
+
+    var occ: Double {
+        cap > 0 ? (Double(sold) / Double(cap)) * 100.0 : 0.0
+    }
+}
+
+struct DailyMovieCinemaHeatmapSection: View {
+    let shows: [ShowRecord]
+    @Binding var selectedDate: String
+    let onInspectCell: (String, String, String) -> Void
+
+    @State private var selectedCell: HeatmapCellStats? = nil
+
+    private var availableDatesDesc: [String] {
+        Array(Set(shows.map(\.date))).sorted(by: >)
+    }
+
+    private var activeDate: String {
+        if !selectedDate.isEmpty && availableDatesDesc.contains(selectedDate) {
+            return selectedDate
+        }
+        return availableDatesDesc.first ?? ""
+    }
+
+    private var dayShows: [ShowRecord] {
+        guard !activeDate.isEmpty else { return [] }
+        return shows.filter { $0.date == activeDate }
+    }
+
+    private var moviesRanked: [String] {
+        var totals: [String: Double] = [:]
+        for s in dayShows { totals[s.movie, default: 0] += s.gross_npr }
+        return totals.sorted { $0.value > $1.value }.prefix(8).map(\.key)
+    }
+
+    private var cinemasRanked: [String] {
+        var totals: [String: Double] = [:]
+        for s in dayShows { totals[s.cinema, default: 0] += s.gross_npr }
+        return totals.sorted { $0.value > $1.value }.prefix(6).map(\.key)
+    }
+
+    private var cellMap: [String: HeatmapCellStats] {
+        var buckets: [String: (movie: String, cinema: String, cities: Set<String>, gross: Double, sold: Int, cap: Int, shows: Int)] = [:]
+        for s in dayShows {
+            let key = "\(s.movie)|\(s.cinema)"
+            var cur = buckets[key] ?? (s.movie, s.cinema, [], 0, 0, 0, 0)
+            if !s.city.isEmpty { cur.cities.insert(s.city) }
+            cur.gross += s.gross_npr
+            cur.sold += s.sold
+            cur.cap += s.capacity
+            cur.shows += 1
+            buckets[key] = cur
+        }
+
+        var result: [String: HeatmapCellStats] = [:]
+        for (k, v) in buckets {
+            let cityStr = v.cities.sorted().joined(separator: ", ")
+            result[k] = HeatmapCellStats(
+                id: k,
+                movie: v.movie,
+                cinema: v.cinema,
+                cities: cityStr.isEmpty ? "—" : cityStr,
+                gross: v.gross,
+                sold: v.sold,
+                cap: v.cap,
+                shows: v.shows
+            )
+        }
+        return result
+    }
+
+    private var maxGrossInGrid: Double {
+        cellMap.values.map(\.gross).max() ?? 1.0
+    }
+
+    private func heatColor(for gross: Double) -> Color {
+        guard gross > 0, maxGrossInGrid > 0 else { return Color(hex: "#182030") }
+        let ratio = min(1.0, gross / maxGrossInGrid)
+        if ratio < 0.2 { return Color(hex: "#064E3B") }
+        if ratio < 0.45 { return Color(hex: "#047857") }
+        if ratio < 0.75 { return Color(hex: "#1D4ED8") }
+        return Color(hex: "#2563EB")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("🔥 Daily Heatmap (Movie × Cinema)")
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundColor(.white)
+                Spacer()
+                if !availableDatesDesc.isEmpty {
+                    Menu {
+                        ForEach(availableDatesDesc, id: \.self) { d in
+                            Button {
+                                selectedDate = d
+                                selectedCell = nil
+                            } label: {
+                                HStack {
+                                    Text(d)
+                                    if d == activeDate {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(activeDate)
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color(hex: "#1F2937"))
+                        .cornerRadius(7)
+                    }
+                }
+            }
+
+            let movies = moviesRanked
+            let cinemas = cinemasRanked
+
+            if activeDate.isEmpty || movies.isEmpty || cinemas.isEmpty {
+                Text("No show records available to build the daily heatmap.")
+                    .font(.system(size: 12))
+                    .foregroundColor(Color(hex: "#9CA3AF"))
+                    .frame(maxWidth: .infinity, minHeight: 90)
+            } else {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        // Column Header: Cinemas
+                        HStack(spacing: 5) {
+                            Text("Movie \\ Cinema")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(Color(hex: "#9CA3AF"))
+                                .frame(width: 118, alignment: .leading)
+
+                            ForEach(cinemas, id: \.self) { cin in
+                                Text(cin)
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundColor(Color(hex: "#D1D5DB"))
+                                    .lineLimit(1)
+                                    .frame(width: 78)
+                            }
+                        }
+
+                        // Rows: Top Movies
+                        ForEach(movies, id: \.self) { mov in
+                            HStack(spacing: 5) {
+                                Text(mov)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .lineLimit(1)
+                                    .frame(width: 118, alignment: .leading)
+
+                                ForEach(cinemas, id: \.self) { cin in
+                                    let stats = cellMap["\(mov)|\(cin)"]
+                                    let grossVal = stats?.gross ?? 0
+                                    let isSelected = selectedCell?.id == "\(mov)|\(cin)"
+
+                                    Button {
+                                        if let st = stats {
+                                            selectedCell = st
+                                        } else {
+                                            selectedCell = HeatmapCellStats(
+                                                id: "\(mov)|\(cin)",
+                                                movie: mov,
+                                                cinema: cin,
+                                                cities: "—",
+                                                gross: 0,
+                                                sold: 0,
+                                                cap: 0,
+                                                shows: 0
+                                            )
+                                        }
+                                    } label: {
+                                        VStack(spacing: 1) {
+                                            Text(grossVal > 0 ? shortNPR(grossVal) : "—")
+                                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                .foregroundColor(grossVal > 0 ? .white : Color(hex: "#6B7280"))
+                                            if let st = stats, st.sold > 0 {
+                                                Text("\(st.sold)t • \(String(format: "%.0f", st.occ))%")
+                                                    .font(.system(size: 8.5, design: .monospaced))
+                                                    .foregroundColor(Color(hex: "#E5E7EB"))
+                                            }
+                                        }
+                                        .frame(width: 78, height: 38)
+                                        .background(heatColor(for: grossVal))
+                                        .cornerRadius(6)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 6)
+                                                .stroke(isSelected ? Color.white : Color.clear, lineWidth: 1.5)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                if let cell = selectedCell {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("\(cell.movie) • \(cell.cinema)")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("NPR \(QFXHelpers.fmtNp(cell.gross))")
+                                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                .foregroundColor(Color(hex: "#34D399"))
+                        }
+
+                        Text("City: \(cell.cities) • \(cell.shows) shows • \(QFXHelpers.fmtNp(cell.sold))/\(QFXHelpers.fmtNp(cell.cap)) tix (\(String(format: "%.1f", cell.occ))% occ)")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
+
+                        if cell.shows > 0 {
+                            Button {
+                                onInspectCell(activeDate, cell.movie, cell.cinema)
+                            } label: {
+                                Text("View \(cell.shows) Shows on \(activeDate)")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color(hex: "#2563EB"))
+                                    .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(10)
+                    .background(Color(hex: "#161B26"))
+                    .cornerRadius(8)
+                } else {
+                    Text("Tap any heatmap tile to inspect gross, tickets, occupancy, and city.")
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                }
+            }
+        }
+        .padding(12)
+        .background(Color(hex: "#131926"))
+        .cornerRadius(12)
+    }
+
+    private func shortNPR(_ val: Double) -> String {
+        if val >= 10_000_000 { return String(format: "%.1fCr", val / 10_000_000) }
+        if val >= 100_000 { return String(format: "%.1fL", val / 100_000) }
+        if val >= 1_000 { return String(format: "%.0fK", val / 1_000) }
+        return "\(Int(val))"
     }
 }
 
