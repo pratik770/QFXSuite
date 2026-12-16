@@ -664,35 +664,58 @@ struct AnalyticsCustomRangeSheet: View {
     let onApply: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var startPickerDate: Date = Date()
+    @State private var endPickerDate: Date = Date()
+
+    private static let ymdFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+        return df
+    }()
+
+    private var dateBounds: ClosedRange<Date> {
+        let sorted = availableDates.sorted()
+        let minD = sorted.first.flatMap { Self.ymdFormatter.date(from: $0) } ?? Calendar.current.date(byAdding: .year, value: -5, to: Date())!
+        let maxD = sorted.last.flatMap { Self.ymdFormatter.date(from: $0) } ?? Date()
+        return minD <= maxD ? minD...maxD : maxD...minD
+    }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 14) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Start Date (YYYY-MM-DD)")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(Color(hex: "#9CA3AF"))
-                    TextField("YYYY-MM-DD", text: $startDate)
-                        .font(.system(size: 15, weight: .bold, design: .monospaced))
-                        .padding(10)
-                        .background(Color(hex: "#1F2937"))
-                        .cornerRadius(8)
-                        .foregroundColor(.white)
-                }
+            VStack(spacing: 16) {
+                VStack(spacing: 12) {
+                    DatePicker(
+                        "Start Date",
+                        selection: $startPickerDate,
+                        in: dateBounds,
+                        displayedComponents: .date
+                    )
+                    .datePickerStyle(.compact)
+                    .tint(Color(hex: "#3B82F6"))
+                    .foregroundColor(.white)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("End Date (YYYY-MM-DD)")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(Color(hex: "#9CA3AF"))
-                    TextField("YYYY-MM-DD", text: $endDate)
-                        .font(.system(size: 15, weight: .bold, design: .monospaced))
-                        .padding(10)
-                        .background(Color(hex: "#1F2937"))
-                        .cornerRadius(8)
-                        .foregroundColor(.white)
+                    Divider().background(Color(hex: "#1F2937"))
+
+                    DatePicker(
+                        "End Date",
+                        selection: $endPickerDate,
+                        in: dateBounds,
+                        displayedComponents: .date
+                    )
+                    .datePickerStyle(.compact)
+                    .tint(Color(hex: "#3B82F6"))
+                    .foregroundColor(.white)
                 }
+                .padding(14)
+                .background(Color(hex: "#161B26"))
+                .cornerRadius(12)
 
                 Button("Apply Custom Date Range") {
+                    let low = min(startPickerDate, endPickerDate)
+                    let high = max(startPickerDate, endPickerDate)
+                    startDate = Self.ymdFormatter.string(from: low)
+                    endDate = Self.ymdFormatter.string(from: high)
                     onApply()
                     dismiss()
                 }
@@ -714,7 +737,15 @@ struct AnalyticsCustomRangeSheet: View {
                     Button("Cancel") { dismiss() }
                 }
             }
+            .onAppear {
+                let bounds = dateBounds
+                let parsedStart = Self.ymdFormatter.date(from: startDate) ?? bounds.lowerBound
+                let parsedEnd = Self.ymdFormatter.date(from: endDate) ?? bounds.upperBound
+                startPickerDate = min(max(parsedStart, bounds.lowerBound), bounds.upperBound)
+                endPickerDate = min(max(parsedEnd, bounds.lowerBound), bounds.upperBound)
+            }
         }
+        .preferredColorScheme(.dark)
     }
 }
 
