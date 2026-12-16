@@ -28,7 +28,7 @@ enum AnalyticsTab: String, CaseIterable, Identifiable {
 @MainActor
 final class AnalyticsViewModel: ObservableObject {
     @Published var selectedTab: AnalyticsTab = .overview
-    @Published var datePreset: AnalyticsRangePreset = .last30
+    @Published var datePreset: AnalyticsRangePreset = .weekly
     @Published var useCustomRange: Bool = false
     @Published var customStartDate: String = ""
     @Published var customEndDate: String = ""
