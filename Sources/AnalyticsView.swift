@@ -488,6 +488,41 @@ struct DailySalesChartSection: View {
         Array(Set(points.map(\.date))).sorted()
     }
 
+    private var spansMultipleYears: Bool {
+        let years = Set(distinctDates.compactMap { d -> String? in
+            guard d.count >= 4 else { return nil }
+            return String(d.prefix(4))
+        })
+        return years.count > 1
+    }
+
+    private var labelStride: Int {
+        let count = distinctDates.count
+        switch count {
+        case 0...8: return 1
+        case 9...16: return 2
+        case 17...32: return 4
+        case 33...75: return 7
+        default: return max(10, count / 10)
+        }
+    }
+
+    private var visibleAxisLabels: Set<String> {
+        let dates = distinctDates
+        guard !dates.isEmpty else { return [] }
+        let step = labelStride
+        var result = Set<String>()
+        var idx = 0
+        while idx < dates.count {
+            result.insert(formatDateLabel(dates[idx]))
+            idx += step
+        }
+        if let last = dates.last {
+            result.insert(formatDateLabel(last))
+        }
+        return result
+    }
+
     private var seriesNames: [String] {
         var totals: [String: Double] = [:]
         for p in points { totals[p.series, default: 0] += p.gross }
@@ -526,12 +561,22 @@ struct DailySalesChartSection: View {
                     .frame(maxWidth: .infinity, minHeight: 140)
             } else {
                 let dates = distinctDates
-                let chartWidth = max(CGFloat(dates.count) * (mode == .total ? 26 : 30), UIScreen.main.bounds.width - 48)
+                let minBarSpacing: CGFloat = {
+                    switch dates.count {
+                    case 0...7: return 54
+                    case 8...14: return 42
+                    case 15...31: return 34
+                    default: return 28
+                    }
+                }()
+                let availableW = max(260, UIScreen.main.bounds.width - 56)
+                let chartWidth = max(CGFloat(dates.count) * minBarSpacing + 24, availableW)
+                let shownLabels = visibleAxisLabels
 
                 ScrollView(.horizontal, showsIndicators: true) {
                     Chart(points) { pt in
                         BarMark(
-                            x: .value("Date", shortDateLabel(pt.date)),
+                            x: .value("Date", formatDateLabel(pt.date)),
                             y: .value("Gross NPR", pt.gross)
                         )
                         .foregroundStyle(by: .value("Series", pt.series))
@@ -553,16 +598,21 @@ struct DailySalesChartSection: View {
                     }
                     .chartXAxis {
                         AxisMarks { val in
-                            AxisValueLabel {
-                                if let lbl = val.as(String.self) {
+                            if let lbl = val.as(String.self), shownLabels.contains(lbl) {
+                                AxisTick(stroke: StrokeStyle(lineWidth: 1))
+                                    .foregroundStyle(Color(hex: "#4B5563"))
+                                AxisValueLabel {
                                     Text(lbl)
-                                        .font(.system(size: 9, design: .monospaced))
-                                        .foregroundColor(Color(hex: "#9CA3AF"))
+                                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                        .foregroundColor(Color(hex: "#D1D5DB"))
+                                        .lineLimit(1)
+                                        .fixedSize()
                                 }
                             }
                         }
                     }
-                    .frame(width: chartWidth, height: 215)
+                    .frame(width: chartWidth, height: 220)
+                    .padding(.horizontal, 8)
                     .padding(.top, 6)
                 }
 
@@ -579,9 +629,14 @@ struct DailySalesChartSection: View {
         .cornerRadius(12)
     }
 
-    private func shortDateLabel(_ ymd: String) -> String {
+    private func formatDateLabel(_ ymd: String) -> String {
         guard ymd.count >= 10 else { return ymd }
-        return String(ymd.suffix(5))
+        let mmdd = String(ymd.suffix(5))
+        if spansMultipleYears {
+            let yy = String(ymd.dropFirst(2).prefix(2))
+            return "\(mmdd)/\(yy)"
+        }
+        return mmdd
     }
 
     private func compactNPR(_ val: Double) -> String {
