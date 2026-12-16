@@ -6,11 +6,16 @@ enum AnalyticsRangePreset: String, CaseIterable, Identifiable {
     case today = "Today"
     case weekly = "Weekly"
     case monthly = "Monthly"
-    case last7 = "Last 7D"
-    case last15 = "Last 15D"
-    case last30 = "Last 30D"
 
     var id: String { rawValue }
+}
+
+struct NepaliFiscalYearOption: Identifiable, Hashable {
+    var id: String { label }
+    let label: String   // e.g. "FY 2083/84"
+    let start: String   // Shrawan 1 in YYYY-MM-DD
+    let end: String     // Ashadh end in YYYY-MM-DD
+    let matchingDates: [String]
 }
 
 enum AnalyticsSlotFilter: String, CaseIterable, Identifiable {
