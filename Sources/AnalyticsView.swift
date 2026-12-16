@@ -134,7 +134,7 @@ struct AnalyticsView: View {
                     OverviewTabContent(
                         kpi: vm.kpi,
                         topMovies: vm.topMovies,
-                        topCinemas: vm.topCinemas,
+                        topCinemas: [],
                         slotBreakdown: vm.slotBreakdown,
                         onTapMovie: { title in
                             vm.openDrilldown(title: "🎬 \(title)", movie: title)
@@ -144,9 +144,8 @@ struct AnalyticsView: View {
                         }
                     )
 
-                    ExpandableTopCinemasSection(
+                    TopCinemasCardSection(
                         cinemas: vm.topCinemas,
-                        totalGross: vm.kpi.grossNPR,
                         isExpanded: $isTopCinemasExpanded,
                         onSelectCinema: { name in
                             vm.openDrilldown(title: "🏢 \(name)", cinema: name)
@@ -462,77 +461,89 @@ struct AnalyticsView: View {
     }
 }
 
-// MARK: - Expandable Top Cinemas Card
-struct ExpandableTopCinemasSection: View {
+// MARK: - Unified Top Cinemas Card (Top 5 Visible + Expandable Remaining List)
+struct TopCinemasCardSection: View {
     let cinemas: [SQLRankedGroupRow]
-    let totalGross: Double
     @Binding var isExpanded: Bool
     let onSelectCinema: (String) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    isExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Text("🏢 All Top Cinemas (\(cinemas.count))")
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundColor(.white)
-                    Spacer()
-                    Text(isExpanded ? "Collapse" : "Show All")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(Color(hex: "#60A5FA"))
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(Color(hex: "#60A5FA"))
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+        let visibleCinemas = isExpanded ? cinemas : Array(cinemas.prefix(5))
+        let hiddenCount = max(0, cinemas.count - 5)
 
-            if isExpanded {
-                if cinemas.isEmpty {
-                    Text("No cinema records for this filter.")
-                        .font(.system(size: 12))
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("🏢 Top Cinemas")
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundColor(.white)
+                Spacer()
+                if cinemas.count > 5 {
+                    Text("\(visibleCinemas.count) of \(cinemas.count)")
+                        .font(.system(size: 10.5, weight: .medium))
                         .foregroundColor(Color(hex: "#9CA3AF"))
-                } else {
-                    VStack(spacing: 6) {
-                        ForEach(Array(cinemas.enumerated()), id: \.element.id) { idx, cin in
-                            let share = totalGross > 0 ? (cin.gross / totalGross) * 100.0 : 0.0
-                            Button {
-                                onSelectCinema(cin.key)
-                            } label: {
-                                HStack(alignment: .center, spacing: 8) {
-                                    Text("#\(idx + 1)")
-                                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                        .foregroundColor(Color(hex: "#60A5FA"))
-                                        .frame(width: 28, alignment: .leading)
+                }
+            }
 
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(cin.key)
-                                            .font(.system(size: 13, weight: .bold))
-                                            .foregroundColor(.white)
-                                            .lineLimit(1)
-                                        Text("\(cin.shows) shows • \(QFXHelpers.fmtNp(cin.sold)) tix • Occ \(String(format: "%.1f", cin.occ))% (\(String(format: "%.1f", share))%)")
-                                            .font(.system(size: 10.5))
-                                            .foregroundColor(Color(hex: "#9CA3AF"))
-                                    }
+            if cinemas.isEmpty {
+                Text("No cinema records for this filter.")
+                    .font(.system(size: 12))
+                    .foregroundColor(Color(hex: "#9CA3AF"))
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(Array(visibleCinemas.enumerated()), id: \.element.id) { idx, cin in
+                        Button {
+                            onSelectCinema(cin.key)
+                        } label: {
+                            HStack(alignment: .center, spacing: 10) {
+                                Text("#\(idx + 1)")
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                    .foregroundColor(Color(hex: "#60A5FA"))
+                                    .frame(width: 28, alignment: .leading)
 
-                                    Spacer()
-
-                                    Text("NPR \(QFXHelpers.fmtNp(cin.gross))")
-                                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                                        .foregroundColor(Color(hex: "#34D399"))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(cin.key)
+                                        .font(.system(size: 13.5, weight: .bold))
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
+                                    Text("\(cin.shows) shows • \(QFXHelpers.fmtNp(cin.sold)) tix • Occ \(String(format: "%.1f", cin.occ))%")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Color(hex: "#9CA3AF"))
                                 }
-                                .padding(9)
-                                .background(Color(hex: "#161B26"))
-                                .cornerRadius(8)
+
+                                Spacer()
+
+                                Text("NPR \(QFXHelpers.fmtNp(cin.gross))")
+                                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(Color(hex: "#34D399"))
                             }
-                            .buttonStyle(.plain)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                     }
+                }
+
+                if hiddenCount > 0 {
+                    Divider().background(Color(hex: "#1F2937"))
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Spacer()
+                            Text(isExpanded ? "Show Less" : "Show \(hiddenCount) More Cinemas")
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundColor(Color(hex: "#60A5FA"))
+                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(Color(hex: "#60A5FA"))
+                            Spacer()
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }
