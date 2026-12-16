@@ -511,7 +511,15 @@ struct AnalyticsMoviesLeaderboard: View {
     }
 }
 
-// MARK: - Daily Sales Bar Chart (Daily Bars Descending, Crisp Sun–Sat Week Span Labels)
+// MARK: - Daily Sales Bar Chart (Daily Bars Descending, Bracketed |———(Date)———| Week Labels)
+private struct WeekBracketGroup: Identifiable, Equatable {
+    let id: String
+    let weekStart: String
+    let weekEnd: String
+    let datesDesc: [String]
+    let label: String
+}
+
 struct DailySalesChartSection: View {
     @Binding var mode: DailySalesSeriesMode
     let points: [DailySalesSeriesPoint]
@@ -561,23 +569,24 @@ struct DailySalesChartSection: View {
         Array(Set(points.map(\.date))).sorted(by: >)
     }
 
-    private func weekSpanLabel(for ymd: String) -> String {
-        let b = sunSatBounds(for: ymd)
-        return "(\(formattedMonthDay(b.start)))-(\(formattedMonthDay(b.end)))"
-    }
-
-    /// Picks a single anchor bar per Sun–Sat week group (centered among that week's bars,
-    /// or nudged inward when a partial week has <= 2 bars so its label never clips the chart edge).
-    private var weekAnchorDatesDesc: [String] {
-        var byWeekStart: [String: [String]] = [:]
+    private var weekBracketGroups: [WeekBracketGroup] {
+        var byWeekStart: [String: (weekEnd: String, dates: [String])] = [:]
         for d in orderedDatesDesc {
-            let wkStart = sunSatBounds(for: d).start
-            byWeekStart[wkStart, default: []].append(d)
+            let bounds = sunSatBounds(for: d)
+            var entry = byWeekStart[bounds.start] ?? (bounds.end, [])
+            entry.dates.append(d)
+            byWeekStart[bounds.start] = entry
         }
-        let sortedWeeks = byWeekStart.keys.sorted(by: >)
-        return sortedWeeks.compactMap { wkStart in
-            guard let days = byWeekStart[wkStart], !days.isEmpty else { return nil }
-            return days[days.count / 2]
+        return byWeekStart.keys.sorted(by: >).compactMap { wkStart in
+            guard let entry = byWeekStart[wkStart], !entry.dates.isEmpty else { return nil }
+            let lbl = "(\(formattedMonthDay(wkStart)))-(\(formattedMonthDay(entry.weekEnd)))"
+            return WeekBracketGroup(
+                id: wkStart,
+                weekStart: wkStart,
+                weekEnd: entry.weekEnd,
+                datesDesc: entry.dates.sorted(by: >),
+                label: lbl
+            )
         }
     }
 
@@ -619,113 +628,127 @@ struct DailySalesChartSection: View {
                     .frame(maxWidth: .infinity, minHeight: 140)
             } else {
                 let datesDesc = orderedDatesDesc
-                let weekAnchors = weekAnchorDatesDesc
-                let colWidth: CGFloat = mode == .total ? 30 : 34
+                let groups = weekBracketGroups
+                let colWidth: CGFloat = mode == .total ? 32 : 36
                 let availableW = max(260, UIScreen.main.bounds.width - 56)
-                let chartWidth = max(CGFloat(datesDesc.count) * colWidth + 90, availableW)
+                let chartWidth = max(CGFloat(datesDesc.count) * colWidth + 96, availableW)
+                let bracketAreaHeight: CGFloat = 28
 
                 ScrollView(.horizontal, showsIndicators: true) {
-                    Chart(points) { pt in
-                        BarMark(
-                            x: .value("Date", pt.date),
-                            y: .value("Gross NPR", pt.gross)
-                        )
-                        .foregroundStyle(by: .value("Series", pt.series))
-                        .cornerRadius(3)
-                    }
-                    .chartXScale(domain: datesDesc)
-                    .chartLegend(mode == .total ? .hidden : .visible)
-                    .chartOverlay { proxy in
-                        GeometryReader { geo in
-                            Rectangle()
-                                .fill(Color.clear)
-                                .contentShape(Rectangle())
-                                .onTapGesture { location in
-                                    guard let plotFrame = proxy.plotFrame else { return }
-                                    let frame = geo[plotFrame]
-                                    let xInPlot = location.x - frame.origin.x
-                                    let yInPlot = location.y - frame.origin.y
-                                    guard xInPlot >= 0, xInPlot <= frame.width,
-                                          yInPlot >= 0, yInPlot <= frame.height,
-                                          let tappedDate: String = proxy.value(atX: xInPlot),
-                                          let tappedGross: Double = proxy.value(atY: yInPlot, as: Double.self) else {
-                                        return
-                                    }
+                    VStack(alignment: .leading, spacing: 0) {
+                        Chart(points) { pt in
+                            BarMark(
+                                x: .value("Date", pt.date),
+                                y: .value("Gross NPR", pt.gross)
+                            )
+                            .foregroundStyle(by: .value("Series", pt.series))
+                            .cornerRadius(3)
+                        }
+                        .chartXScale(domain: datesDesc)
+                        .chartXAxis(.hidden)
+                        .chartLegend(mode == .total ? .hidden : .visible)
+                        .chartOverlay { proxy in
+                            GeometryReader { geo in
+                                ZStack(alignment: .topLeading) {
+                                    Rectangle()
+                                        .fill(Color.clear)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture { location in
+                                            guard let plotFrame = proxy.plotFrame else { return }
+                                            let frame = geo[plotFrame]
+                                            let xInPlot = location.x - frame.origin.x
+                                            let yInPlot = location.y - frame.origin.y
+                                            guard xInPlot >= 0, xInPlot <= frame.width,
+                                                  yInPlot >= 0, yInPlot <= frame.height,
+                                                  let tappedDate: String = proxy.value(atX: xInPlot),
+                                                  let tappedGross: Double = proxy.value(atY: yInPlot, as: Double.self) else {
+                                                return
+                                            }
 
-                                    let dayMatches = points.filter { $0.date == tappedDate }
-                                    guard !dayMatches.isEmpty else { return }
+                                            let dayMatches = points.filter { $0.date == tappedDate }
+                                            guard !dayMatches.isEmpty else { return }
 
-                                    let bounds = sunSatBounds(for: tappedDate)
-                                    let chosen: DailySalesSeriesPoint
-                                    if mode == .total {
-                                        chosen = dayMatches.first!
-                                    } else {
-                                        var running = 0.0
-                                        var picked: DailySalesSeriesPoint? = nil
-                                        for seg in dayMatches.reversed() {
-                                            running += seg.gross
-                                            if tappedGross <= running {
-                                                picked = seg
-                                                break
+                                            let bounds = sunSatBounds(for: tappedDate)
+                                            let chosen: DailySalesSeriesPoint
+                                            if mode == .total {
+                                                chosen = dayMatches.first!
+                                            } else {
+                                                var running = 0.0
+                                                var picked: DailySalesSeriesPoint? = nil
+                                                for seg in dayMatches.reversed() {
+                                                    running += seg.gross
+                                                    if tappedGross <= running {
+                                                        picked = seg
+                                                        break
+                                                    }
+                                                }
+                                                chosen = picked ?? dayMatches.first!
+                                            }
+
+                                            onSelectDay(
+                                                DailyTrendBarSelection(
+                                                    id: "\(chosen.date)|\(chosen.series)",
+                                                    date: chosen.date,
+                                                    weekStart: bounds.start,
+                                                    weekEnd: bounds.end,
+                                                    series: chosen.series,
+                                                    gross: chosen.gross,
+                                                    sold: chosen.sold,
+                                                    shows: chosen.shows
+                                                )
+                                            )
+                                        }
+
+                                    // |———(Date)———| bracket drawn across each week group's daily bars
+                                    if let plotFrame = proxy.plotFrame {
+                                        let frame = geo[plotFrame]
+                                        let halfStep: CGFloat = datesDesc.count > 1
+                                            ? abs((proxy.position(forX: datesDesc[1]) ?? 0) - (proxy.position(forX: datesDesc[0]) ?? 0)) * 0.45
+                                            : 16
+
+                                        ForEach(groups) { grp in
+                                            if let firstD = grp.datesDesc.first,
+                                               let lastD = grp.datesDesc.last,
+                                               let xA = proxy.position(forX: firstD),
+                                               let xB = proxy.position(forX: lastD) {
+                                                let leftX = frame.origin.x + min(xA, xB) - halfStep
+                                                let rightX = frame.origin.x + max(xA, xB) + halfStep
+                                                let spanW = max(24, rightX - leftX)
+                                                let topY = frame.maxY + 4
+
+                                                WeekBracketView(label: grp.label)
+                                                    .frame(width: spanW, height: bracketAreaHeight)
+                                                    .position(x: leftX + spanW / 2, y: topY + bracketAreaHeight / 2)
                                             }
                                         }
-                                        chosen = picked ?? dayMatches.first!
                                     }
-
-                                    onSelectDay(
-                                        DailyTrendBarSelection(
-                                            id: "\(chosen.date)|\(chosen.series)",
-                                            date: chosen.date,
-                                            weekStart: bounds.start,
-                                            weekEnd: bounds.end,
-                                            series: chosen.series,
-                                            gross: chosen.gross,
-                                            sold: chosen.sold,
-                                            shows: chosen.shows
-                                        )
-                                    )
-                                }
-                        }
-                    }
-                    .chartYAxis {
-                        AxisMarks(position: .leading) { val in
-                            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
-                                .foregroundStyle(Color(hex: "#1F2937"))
-                            AxisValueLabel {
-                                if let num = val.as(Double.self) {
-                                    Text(compactNPR(num))
-                                        .font(.system(size: 9.5, design: .monospaced))
-                                        .foregroundColor(Color(hex: "#9CA3AF"))
-                                        .fixedSize()
                                 }
                             }
                         }
-                    }
-                    .chartXAxis {
-                        AxisMarks(values: weekAnchors) { val in
-                            if let anchorDate = val.as(String.self) {
-                                AxisTick(length: 5, stroke: StrokeStyle(lineWidth: 1))
-                                    .foregroundStyle(Color(hex: "#6B7280"))
-                                AxisValueLabel(centered: true, collisionResolution: .greedy(minimumSpacing: 10)) {
-                                    Text(weekSpanLabel(for: anchorDate))
-                                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                        .foregroundColor(Color(hex: "#E5E7EB"))
-                                        .lineLimit(1)
-                                        .fixedSize()
-                                        .padding(.top, 4)
+                        .chartYAxis {
+                            AxisMarks(position: .leading) { val in
+                                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                                    .foregroundStyle(Color(hex: "#1F2937"))
+                                AxisValueLabel {
+                                    if let num = val.as(Double.self) {
+                                        Text(compactNPR(num))
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundColor(Color(hex: "#9CA3AF"))
+                                            .fixedSize()
+                                    }
                                 }
                             }
                         }
+                        .frame(width: chartWidth, height: 205)
+                        .padding(.bottom, bracketAreaHeight + 6)
                     }
-                    .frame(width: chartWidth, height: 240)
                     .padding(.leading, 8)
-                    .padding(.trailing, 32)
+                    .padding(.trailing, 28)
                     .padding(.top, 6)
-                    .padding(.bottom, 8)
                 }
 
                 HStack {
-                    Text("Latest date first • Labels show Sun–Sat week span • Tap any bar")
+                    Text("Latest date first • |———(Date)———| Sun–Sat week span • Tap any bar")
                         .font(.system(size: 10))
                         .foregroundColor(Color(hex: "#9CA3AF"))
                     Spacer()
@@ -749,6 +772,37 @@ struct DailySalesChartSection: View {
         if val >= 100_000 { return String(format: "%.1fL", val / 100_000) }
         if val >= 1_000 { return String(format: "%.0fK", val / 1_000) }
         return "\(Int(val))"
+    }
+}
+
+private struct WeekBracketView: View {
+    let label: String
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Rectangle()
+                .fill(Color(hex: "#9CA3AF"))
+                .frame(width: 1.5, height: 8)
+
+            Rectangle()
+                .fill(Color(hex: "#4B5563"))
+                .frame(height: 1)
+
+            Text(label)
+                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .foregroundColor(Color(hex: "#E5E7EB"))
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 4)
+
+            Rectangle()
+                .fill(Color(hex: "#4B5563"))
+                .frame(height: 1)
+
+            Rectangle()
+                .fill(Color(hex: "#9CA3AF"))
+                .frame(width: 1.5, height: 8)
+        }
     }
 }
 
