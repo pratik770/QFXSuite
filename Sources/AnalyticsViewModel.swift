@@ -28,7 +28,8 @@ enum AnalyticsTab: String, CaseIterable, Identifiable {
 @MainActor
 final class AnalyticsViewModel: ObservableObject {
     @Published var selectedTab: AnalyticsTab = .overview
-    @Published var datePreset: AnalyticsRangePreset = .weekly
+    @Published var datePreset: AnalyticsRangePreset = .today
+    @Published var selectedFiscalYear: NepaliFiscalYearOption? = nil
     @Published var useCustomRange: Bool = false
     @Published var customStartDate: String = ""
     @Published var customEndDate: String = ""
@@ -63,6 +64,31 @@ final class AnalyticsViewModel: ObservableObject {
 
     private let sql = SQLiteIndexEngine.shared
     private var reloadTask: Task<Void, Never>?
+
+    private static let nepaliFiscalYearCalendar: [(label: String, start: String, end: String)] = [
+        ("FY 2078/79", "2021-07-16", "2022-07-16"),
+        ("FY 2079/80", "2022-07-17", "2023-07-16"),
+        ("FY 2080/81", "2023-07-17", "2024-07-15"),
+        ("FY 2081/82", "2024-07-16", "2025-07-16"),
+        ("FY 2082/83", "2025-07-17", "2026-07-16"),
+        ("FY 2083/84", "2026-07-17", "2027-07-16"),
+        ("FY 2084/85", "2027-07-17", "2028-07-15"),
+        ("FY 2085/86", "2028-07-16", "2029-07-15")
+    ]
+
+    var availableFiscalYears: [NepaliFiscalYearOption] {
+        guard !availableDates.isEmpty else { return [] }
+        return Self.nepaliFiscalYearCalendar.reversed().compactMap { fy in
+            let matches = availableDates.filter { $0 >= fy.start && $0 <= fy.end }
+            guard !matches.isEmpty else { return nil }
+            return NepaliFiscalYearOption(
+                label: fy.label,
+                start: fy.start,
+                end: fy.end,
+                matchingDates: matches
+            )
+        }
+    }
 
     var availableCinemas: [String] {
         if selectedCity == "ALL" {
@@ -214,32 +240,24 @@ final class AnalyticsViewModel: ObservableObject {
             return availableDates.filter { $0 >= low && $0 <= high }
         }
 
+        if let fy = selectedFiscalYear {
+            return availableDates.filter { $0 >= fy.start && $0 <= fy.end }
+        }
+
         switch datePreset {
         case .all:
             return nil
         case .today:
             return [today]
-        case .weekly, .last7:
+        case .weekly:
             if let start = cal.date(byAdding: .day, value: -6, to: Date()) {
                 let sStr = df.string(from: start)
                 return availableDates.filter { $0 >= sStr && $0 <= today }
             }
             return Array(availableDates.prefix(7))
-        case .last15:
-            if let start = cal.date(byAdding: .day, value: -14, to: Date()) {
-                let sStr = df.string(from: start)
-                return availableDates.filter { $0 >= sStr && $0 <= today }
-            }
-            return Array(availableDates.prefix(15))
         case .monthly:
             let prefix = String(today.prefix(7))
             return availableDates.filter { $0.hasPrefix(prefix) }
-        case .last30:
-            if let start = cal.date(byAdding: .day, value: -29, to: Date()) {
-                let sStr = df.string(from: start)
-                return availableDates.filter { $0 >= sStr && $0 <= today }
-            }
-            return Array(availableDates.prefix(30))
         }
     }
 }
