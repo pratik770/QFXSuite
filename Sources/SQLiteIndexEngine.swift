@@ -308,7 +308,6 @@ final class SQLiteIndexEngine: @unchecked Sendable {
     private func hasPrimaryKeyOrUniqueOnSSID() -> Bool {
         guard let db = db else { return false }
 
-        // 1. Check PK column on ss_id via PRAGMA table_info(shows)
         var stmt: OpaquePointer?
         if sqlite3_prepare_v2(db, "PRAGMA table_info(shows);", -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
@@ -322,7 +321,6 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         }
         sqlite3_finalize(stmt)
 
-        // 2. Check UNIQUE index on ss_id via PRAGMA index_list(shows) + index_info
         var idxStmt: OpaquePointer?
         if sqlite3_prepare_v2(db, "PRAGMA index_list(shows);", -1, &idxStmt, nil) == SQLITE_OK {
             while sqlite3_step(idxStmt) == SQLITE_ROW {
@@ -631,7 +629,6 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                 }
             }
 
-            // Fallback 2: reconstruct from seat layout/*.json if state/ yielded 0 records
             var seatFilesFound = 0
             if totalParsed == 0 {
                 var seenSeatDirs = Set<String>()
@@ -698,7 +695,6 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                 }
             }
 
-            // Fallback 3: reconstruct from shows/qfxb_shows_*.csv if both state/ and seat layout/ yielded 0
             var csvFilesFound = 0
             if totalParsed == 0 {
                 var seenShowsDirs = Set<String>()
@@ -1329,7 +1325,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         city: String = "ALL",
         cinema: String = "ALL",
         movie: String = "ALL",
-        limit: Int = 500
+        limit: Int? = nil
     ) async -> [ShowRecord] {
         await withCheckedContinuation { continuation in
             queue.async { [weak self] in
@@ -1353,8 +1349,10 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         }
     }
 
-    private func fetchShowsSync(whereSQL: String, bindings: [SQLBindValue], limit: Int) -> [ShowRecord] {
+    private func fetchShowsSync(whereSQL: String, bindings: [SQLBindValue], limit: Int?) -> [ShowRecord] {
         guard let db = db else { return [] }
+        let hasLimit = (limit ?? 0) > 0
+        let limitClause = hasLimit ? "\n        LIMIT ?;" : ";"
         let sql = """
         SELECT
             ss_id, date, city, cinema, hall, movie, show_time,
@@ -1364,8 +1362,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
             has_seat_snapshot, snapshot_saved_at, cinema_id, screen_id, seat_layout_id
         FROM shows
         \(whereSQL)
-        ORDER BY date DESC, cinema ASC, hall ASC, show_time ASC
-        LIMIT ?;
+        ORDER BY date DESC, cinema ASC, hall ASC, show_time ASC\(limitClause)
         """
 
         var stmt: OpaquePointer?
@@ -1377,7 +1374,9 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         }
 
         let nextIdx = applyBindings(bindings, to: stmt)
-        sqlite3_bind_int(stmt, nextIdx, Int32(limit))
+        if hasLimit, let lim = limit {
+            sqlite3_bind_int(stmt, nextIdx, Int32(lim))
+        }
 
         let decoder = JSONDecoder()
         var records: [ShowRecord] = []
