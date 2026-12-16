@@ -161,7 +161,7 @@ final class AnalyticsViewModel: ObservableObject {
             city: filter.city,
             cinema: filter.cinema,
             movie: filter.movie,
-            limit: 15_000
+            limit: nil
         )
 
         let (k, m, c, ct, sl, dMap, rawShows) = await (kpiTask, moviesTask, cinemasTask, citiesTask, slotsTask, dailyTask, showsTask)
@@ -198,7 +198,7 @@ final class AnalyticsViewModel: ObservableObject {
                 city: targetCity,
                 cinema: targetCinema,
                 movie: targetMovie,
-                limit: 1_500
+                limit: nil
             )
             if date == nil, let allowedSet = allowed.map(Set.init) {
                 drilldownShows = rows.filter { allowedSet.contains($0.date) }
