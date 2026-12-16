@@ -760,7 +760,8 @@ struct DailySalesChartSection: View {
                             }
                         }
                     }
-                    .frame(width: chartWidth, height: 195 + bracketAreaHeight)
+                    .frame(width: chartWidth, height: 195)
+                    .padding(.bottom, bracketAreaHeight + 6)
                     .padding(.leading, 8)
                     .padding(.trailing, 28)
                     .padding(.top, 6)
@@ -784,7 +785,8 @@ struct DailySalesChartSection: View {
                             }
                         }
                     }
-                    .padding(.top, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 4)
                 }
 
                 HStack {
