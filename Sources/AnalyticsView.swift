@@ -1,6 +1,17 @@
 import SwiftUI
 import Charts
 
+struct WeeklySalesTrendBarItem: Identifiable, Equatable {
+    let id: String
+    let weekStart: String   // Sunday YYYY-MM-DD (used as sort/X key)
+    let weekEnd: String     // Saturday YYYY-MM-DD
+    let shortRange: String  // e.g. "12-13–12-19"
+    let series: String
+    let gross: Double
+    let sold: Int
+    let shows: Int
+}
+
 struct AnalyticsView: View {
     let onSelectShow: (ShowRecord) -> Void
 
@@ -11,6 +22,7 @@ struct AnalyticsView: View {
     @State private var salesSeriesPoints: [DailySalesSeriesPoint] = []
     @State private var isLoadingChart = false
     @State private var shareImageURL: URL? = nil
+    @State private var selectedWeekBarDetail: WeeklySalesTrendBarItem? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -92,6 +104,23 @@ struct AnalyticsView: View {
                 ShareActivitySheet(items: [url])
             }
         }
+        .sheet(item: $selectedWeekBarDetail) { detail in
+            WeeklyTrendDetailSheet(
+                detail: detail,
+                mode: salesChartMode,
+                onViewShows: {
+                    selectedWeekBarDetail = nil
+                    let movieArg: String? = (salesChartMode == .byMovie && detail.series != "Others") ? detail.series : nil
+                    let cinemaArg: String? = (salesChartMode == .byCinema && detail.series != "Others") ? detail.series : nil
+                    vm.openDrilldown(
+                        title: "📅 \(detail.weekStart) → \(detail.weekEnd)",
+                        movie: movieArg,
+                        cinema: cinemaArg
+                    )
+                }
+            )
+            .presentationDetents([.medium])
+        }
     }
 
     @ViewBuilder
@@ -116,7 +145,10 @@ struct AnalyticsView: View {
                     DailySalesChartSection(
                         mode: $salesChartMode,
                         points: salesSeriesPoints,
-                        isLoading: isLoadingChart
+                        isLoading: isLoadingChart,
+                        onSelectWeekItem: { item in
+                            selectedWeekBarDetail = item
+                        }
                     )
                 }
                 .padding(12)
@@ -478,54 +510,88 @@ struct AnalyticsMoviesLeaderboard: View {
     }
 }
 
-// MARK: - Daily Sales Bar Chart (Total Sales | By Movie | By Cinema)
+// MARK: - Weekly Sales Bar Chart (Sun–Sat, Descending, Interactive Tap)
 struct DailySalesChartSection: View {
     @Binding var mode: DailySalesSeriesMode
     let points: [DailySalesSeriesPoint]
     let isLoading: Bool
+    let onSelectWeekItem: (WeeklySalesTrendBarItem) -> Void
 
-    private var distinctDates: [String] {
-        Array(Set(points.map(\.date))).sorted()
+    private static let ymdFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+        return df
+    }()
+
+    private static var sunToSatCalendar: Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.firstWeekday = 1 // Sunday = 1, Saturday = 7
+        return cal
     }
 
-    private var spansMultipleYears: Bool {
-        let years = Set(distinctDates.compactMap { d -> String? in
-            guard d.count >= 4 else { return nil }
-            return String(d.prefix(4))
-        })
-        return years.count > 1
+    private func sunSatBounds(for ymd: String) -> (start: String, end: String)? {
+        guard let date = Self.ymdFormatter.date(from: ymd) else { return nil }
+        let cal = Self.sunToSatCalendar
+        let weekday = cal.component(.weekday, from: date) // 1 = Sun ... 7 = Sat
+        let daysFromSunday = weekday - 1
+        guard let sunday = cal.date(byAdding: .day, value: -daysFromSunday, to: date),
+              let saturday = cal.date(byAdding: .day, value: 6, to: sunday) else {
+            return nil
+        }
+        return (Self.ymdFormatter.string(from: sunday), Self.ymdFormatter.string(from: saturday))
     }
 
-    private var labelStride: Int {
-        let count = distinctDates.count
-        switch count {
-        case 0...8: return 1
-        case 9...16: return 2
-        case 17...32: return 4
-        case 33...75: return 7
-        default: return max(10, count / 10)
+    private var weeklyItems: [WeeklySalesTrendBarItem] {
+        var grouped: [String: (weekStart: String, weekEnd: String, series: String, gross: Double, sold: Int, shows: Int)] = [:]
+
+        for pt in points {
+            guard let bounds = sunSatBounds(for: pt.date) else { continue }
+            let key = "\(bounds.start)|\(pt.series)"
+            var cur = grouped[key] ?? (bounds.start, bounds.end, pt.series, 0.0, 0, 0)
+            cur.gross += pt.gross
+            cur.sold += pt.sold
+            cur.shows += pt.shows
+            grouped[key] = cur
+        }
+
+        return grouped.values.map { item in
+            let sShort = item.weekStart.count >= 10 ? String(item.weekStart.suffix(5)) : item.weekStart
+            let eShort = item.weekEnd.count >= 10 ? String(item.weekEnd.suffix(5)) : item.weekEnd
+            return WeeklySalesTrendBarItem(
+                id: "\(item.weekStart)|\(item.series)",
+                weekStart: item.weekStart,
+                weekEnd: item.weekEnd,
+                shortRange: "\(sShort)–\(eShort)",
+                series: item.series,
+                gross: item.gross,
+                sold: item.sold,
+                shows: item.shows
+            )
+        }.sorted { a, b in
+            // Latest/current week first (descending)
+            if a.weekStart != b.weekStart { return a.weekStart > b.weekStart }
+            if a.series == "Others" { return false }
+            if b.series == "Others" { return true }
+            return a.gross > b.gross
         }
     }
 
-    private var visibleAxisLabels: Set<String> {
-        let dates = distinctDates
-        guard !dates.isEmpty else { return [] }
-        let step = labelStride
-        var result = Set<String>()
-        var idx = 0
-        while idx < dates.count {
-            result.insert(formatDateLabel(dates[idx]))
-            idx += step
+    private var orderedWeekStartsDesc: [String] {
+        Array(Set(weeklyItems.map(\.weekStart))).sorted(by: >)
+    }
+
+    private var weekLabelByStart: [String: String] {
+        var map: [String: String] = [:]
+        for item in weeklyItems {
+            map[item.weekStart] = item.shortRange
         }
-        if let last = dates.last {
-            result.insert(formatDateLabel(last))
-        }
-        return result
+        return map
     }
 
     private var seriesNames: [String] {
         var totals: [String: Double] = [:]
-        for p in points { totals[p.series, default: 0] += p.gross }
+        for item in weeklyItems { totals[item.series, default: 0] += item.gross }
         return totals.sorted { a, b in
             if a.key == "Others" { return false }
             if b.key == "Others" { return true }
@@ -536,7 +602,7 @@ struct DailySalesChartSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("📈 Daily Sales Trend")
+                Text("📈 Weekly Sales Trend (Sun–Sat)")
                     .font(.system(size: 13.5, weight: .bold))
                     .foregroundColor(.white)
                 Spacer()
@@ -554,35 +620,70 @@ struct DailySalesChartSection: View {
             }
             .pickerStyle(.segmented)
 
-            if points.isEmpty {
-                Text("No daily sales data available for the active filter.")
+            let items = weeklyItems
+            if items.isEmpty {
+                Text("No weekly sales data available for the active filter.")
                     .font(.system(size: 12))
                     .foregroundColor(Color(hex: "#9CA3AF"))
                     .frame(maxWidth: .infinity, minHeight: 140)
             } else {
-                let dates = distinctDates
-                let minBarSpacing: CGFloat = {
-                    switch dates.count {
-                    case 0...7: return 54
-                    case 8...14: return 42
-                    case 15...31: return 34
-                    default: return 28
-                    }
-                }()
+                let weeksDesc = orderedWeekStartsDesc
+                let labelMap = weekLabelByStart
+                let colWidth: CGFloat = mode == .total ? 76 : 84
                 let availableW = max(260, UIScreen.main.bounds.width - 56)
-                let chartWidth = max(CGFloat(dates.count) * minBarSpacing + 24, availableW)
-                let shownLabels = visibleAxisLabels
+                let chartWidth = max(CGFloat(weeksDesc.count) * colWidth + 24, availableW)
 
                 ScrollView(.horizontal, showsIndicators: true) {
-                    Chart(points) { pt in
+                    Chart(items) { pt in
                         BarMark(
-                            x: .value("Date", formatDateLabel(pt.date)),
+                            x: .value("Week", pt.weekStart),
                             y: .value("Gross NPR", pt.gross)
                         )
                         .foregroundStyle(by: .value("Series", pt.series))
-                        .cornerRadius(3)
+                        .cornerRadius(4)
                     }
+                    .chartXScale(domain: weeksDesc)
                     .chartLegend(mode == .total ? .hidden : .visible)
+                    .chartOverlay { proxy in
+                        GeometryReader { geo in
+                            Rectangle()
+                                .fill(Color.clear)
+                                .contentShape(Rectangle())
+                                .onTapGesture { location in
+                                    guard let plotFrame = proxy.plotFrame else { return }
+                                    let frame = geo[plotFrame]
+                                    let xInPlot = location.x - frame.origin.x
+                                    let yInPlot = location.y - frame.origin.y
+                                    guard xInPlot >= 0, xInPlot <= frame.width,
+                                          yInPlot >= 0, yInPlot <= frame.height,
+                                          let tappedWeekStart: String = proxy.value(atX: xInPlot),
+                                          let tappedGross: Double = proxy.value(atY: yInPlot, as: Double.self) else {
+                                        return
+                                    }
+
+                                    let weekMatches = items.filter { $0.weekStart == tappedWeekStart }
+                                    guard !weekMatches.isEmpty else { return }
+
+                                    if mode == .total {
+                                        if let first = weekMatches.first {
+                                            onSelectWeekItem(first)
+                                        }
+                                    } else {
+                                        // Pick matching stacked segment by cumulative height
+                                        var running = 0.0
+                                        var chosen: WeeklySalesTrendBarItem? = nil
+                                        for seg in weekMatches.reversed() {
+                                            running += seg.gross
+                                            if tappedGross <= running {
+                                                chosen = seg
+                                                break
+                                            }
+                                        }
+                                        onSelectWeekItem(chosen ?? weekMatches.first!)
+                                    }
+                                }
+                        }
+                    }
                     .chartYAxis {
                         AxisMarks(position: .leading) { val in
                             AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
@@ -597,13 +698,13 @@ struct DailySalesChartSection: View {
                         }
                     }
                     .chartXAxis {
-                        AxisMarks { val in
-                            if let lbl = val.as(String.self), shownLabels.contains(lbl) {
+                        AxisMarks(values: weeksDesc) { val in
+                            if let wkStart = val.as(String.self) {
                                 AxisTick(stroke: StrokeStyle(lineWidth: 1))
                                     .foregroundStyle(Color(hex: "#4B5563"))
                                 AxisValueLabel {
-                                    Text(lbl)
-                                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    Text(labelMap[wkStart] ?? wkStart)
+                                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                                         .foregroundColor(Color(hex: "#D1D5DB"))
                                         .lineLimit(1)
                                         .fixedSize()
@@ -611,14 +712,21 @@ struct DailySalesChartSection: View {
                             }
                         }
                     }
-                    .frame(width: chartWidth, height: 220)
+                    .frame(width: chartWidth, height: 225)
                     .padding(.horizontal, 8)
                     .padding(.top, 6)
                 }
 
+                HStack {
+                    Text("Latest week first (Sun–Sat) • Tap any bar for details")
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                    Spacer()
+                }
+
                 if mode != .total {
                     let topList = seriesNames.prefix(6)
-                    Text("Showing top \(min(5, topList.count)) \(mode == .byMovie ? "movies" : "cinemas") stacked daily (remaining grouped into Others).")
+                    Text("Showing top \(min(5, topList.count)) \(mode == .byMovie ? "movies" : "cinemas") stacked weekly (remaining grouped into Others).")
                         .font(.system(size: 10))
                         .foregroundColor(Color(hex: "#9CA3AF"))
                 }
@@ -629,21 +737,100 @@ struct DailySalesChartSection: View {
         .cornerRadius(12)
     }
 
-    private func formatDateLabel(_ ymd: String) -> String {
-        guard ymd.count >= 10 else { return ymd }
-        let mmdd = String(ymd.suffix(5))
-        if spansMultipleYears {
-            let yy = String(ymd.dropFirst(2).prefix(2))
-            return "\(mmdd)/\(yy)"
-        }
-        return mmdd
-    }
-
     private func compactNPR(_ val: Double) -> String {
         if val >= 10_000_000 { return String(format: "%.1fCr", val / 10_000_000) }
         if val >= 100_000 { return String(format: "%.1fL", val / 100_000) }
         if val >= 1_000 { return String(format: "%.0fK", val / 1_000) }
         return "\(Int(val))"
+    }
+}
+
+struct WeeklyTrendDetailSheet: View {
+    let detail: WeeklySalesTrendBarItem
+    let mode: DailySalesSeriesMode
+    let onViewShows: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    private var atp: Int {
+        detail.sold > 0 ? Int((detail.gross / Double(detail.sold)).rounded()) : 0
+    }
+
+    private var grossPerShow: Double {
+        detail.shows > 0 ? detail.gross / Double(detail.shows) : 0.0
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Sun \(detail.weekStart)  →  Sat \(detail.weekEnd)")
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundColor(Color(hex: "#93C5FD"))
+
+                    Text(mode == .total ? "Total Weekly Sales" : detail.series)
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundColor(.white)
+
+                    Text("NPR \(QFXHelpers.fmtNp(detail.gross))")
+                        .font(.system(size: 24, weight: .heavy, design: .monospaced))
+                        .foregroundColor(Color(hex: "#34D399"))
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(hex: "#161B26"))
+                .cornerRadius(12)
+
+                VStack(spacing: 10) {
+                    detailRow(label: "Tickets Sold", value: "\(QFXHelpers.fmtNp(detail.sold)) tix")
+                    Divider().background(Color(hex: "#1F2937"))
+                    detailRow(label: "Total Shows", value: "\(QFXHelpers.fmtNp(detail.shows))")
+                    Divider().background(Color(hex: "#1F2937"))
+                    detailRow(label: "Gross / Show", value: "NPR \(QFXHelpers.fmtNp(grossPerShow))")
+                    Divider().background(Color(hex: "#1F2937"))
+                    detailRow(label: "Average Ticket Price", value: "NPR \(atp)")
+                }
+                .padding(14)
+                .background(Color(hex: "#161B26"))
+                .cornerRadius(12)
+
+                Button {
+                    onViewShows()
+                } label: {
+                    Text("Inspect Matching Shows")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 46)
+                        .background(Color(hex: "#2563EB"))
+                        .cornerRadius(10)
+                }
+
+                Spacer()
+            }
+            .padding(16)
+            .background(Color(hex: "#0B0F17").ignoresSafeArea())
+            .navigationTitle("Week Breakdown")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func detailRow(label: String, value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 13))
+                .foregroundColor(Color(hex: "#9CA3AF"))
+            Spacer()
+            Text(value)
+                .font(.system(size: 13.5, weight: .bold, design: .monospaced))
+                .foregroundColor(.white)
+        }
     }
 }
 
