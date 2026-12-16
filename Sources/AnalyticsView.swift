@@ -511,7 +511,7 @@ struct AnalyticsMoviesLeaderboard: View {
     }
 }
 
-// MARK: - Daily Sales Bar Chart (Daily Bars Descending, Sun-Sat Week Span Labels)
+// MARK: - Daily Sales Bar Chart (Daily Bars Descending, Left-Aligned Week Span Labels)
 struct DailySalesChartSection: View {
     @Binding var mode: DailySalesSeriesMode
     let points: [DailySalesSeriesPoint]
@@ -522,6 +522,13 @@ struct DailySalesChartSection: View {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyy-MM-dd"
+        return df
+    }()
+
+    private static let monDayFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "MMM dd"
         return df
     }()
 
@@ -543,23 +550,25 @@ struct DailySalesChartSection: View {
         return (Self.ymdFormatter.string(from: sunday), Self.ymdFormatter.string(from: saturday))
     }
 
-    private func shortMonthDay(_ ymd: String) -> String {
-        guard ymd.count >= 10 else { return ymd }
-        return String(ymd.suffix(5)) // MM-DD
+    private func formattedMonthDay(_ ymd: String) -> String {
+        guard let date = Self.ymdFormatter.date(from: ymd) else {
+            return ymd.count >= 10 ? String(ymd.suffix(5)) : ymd
+        }
+        return Self.monDayFormatter.string(from: date)
     }
 
     private var orderedDatesDesc: [String] {
         Array(Set(points.map(\.date))).sorted(by: >)
     }
 
-    /// Maps a date to its Sun-Sat week span label (first date–last date of that week)
+    /// Formats a date's Sun–Sat week span as `(Dec 06)-(Dec 13)`
     private func weekSpanLabel(for ymd: String) -> String {
         let b = sunSatBounds(for: ymd)
-        return "\(shortMonthDay(b.start))–\(shortMonthDay(b.end))"
+        return "(\(formattedMonthDay(b.start)))-(\(formattedMonthDay(b.end)))"
     }
 
-    /// Picks a single representative daily tick (the middle day of each Sun–Sat group present in `orderedDatesDesc`)
-    /// so each week's `MM-DD–MM-DD` label appears once centered under its days without per-day clutter.
+    /// Picks the leftmost day (`days.first` in descending order) of each Sun–Sat week group
+    /// so the week label sits at the start of each week group on the chart.
     private var weekAnchorDatesDesc: [String] {
         var byWeekStart: [String: [String]] = [:]
         for d in orderedDatesDesc {
@@ -567,8 +576,7 @@ struct DailySalesChartSection: View {
             byWeekStart[wkStart, default: []].append(d)
         }
         return byWeekStart.keys.sorted(by: >).compactMap { wkStart in
-            guard let days = byWeekStart[wkStart], !days.isEmpty else { return nil }
-            return days[days.count / 2]
+            byWeekStart[wkStart]?.first
         }
     }
 
@@ -613,7 +621,7 @@ struct DailySalesChartSection: View {
                 let weekAnchors = weekAnchorDatesDesc
                 let colWidth: CGFloat = mode == .total ? 24 : 28
                 let availableW = max(260, UIScreen.main.bounds.width - 56)
-                let chartWidth = max(CGFloat(datesDesc.count) * colWidth + 32, availableW)
+                let chartWidth = max(CGFloat(datesDesc.count) * colWidth + 44, availableW)
 
                 ScrollView(.horizontal, showsIndicators: true) {
                     Chart(points) { pt in
@@ -696,7 +704,7 @@ struct DailySalesChartSection: View {
                             if let anchorDate = val.as(String.self) {
                                 AxisTick(stroke: StrokeStyle(lineWidth: 1))
                                     .foregroundStyle(Color(hex: "#4B5563"))
-                                AxisValueLabel {
+                                AxisValueLabel(anchor: .leading) {
                                     Text(weekSpanLabel(for: anchorDate))
                                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                                         .foregroundColor(Color(hex: "#D1D5DB"))
@@ -707,12 +715,12 @@ struct DailySalesChartSection: View {
                         }
                     }
                     .frame(width: chartWidth, height: 225)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 14)
                     .padding(.top, 6)
                 }
 
                 HStack {
-                    Text("Latest date first • Labels show Sun–Sat week span • Tap any bar")
+                    Text("Latest date first • Labels anchored at week start • Tap any bar")
                         .font(.system(size: 10))
                         .foregroundColor(Color(hex: "#9CA3AF"))
                     Spacer()
