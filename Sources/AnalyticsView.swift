@@ -511,7 +511,7 @@ struct AnalyticsMoviesLeaderboard: View {
     }
 }
 
-// MARK: - Daily Sales Bar Chart (Daily Bars Descending, Left-Aligned Week Span Labels)
+// MARK: - Daily Sales Bar Chart (Daily Bars Descending, Crisp Sun–Sat Week Span Labels)
 struct DailySalesChartSection: View {
     @Binding var mode: DailySalesSeriesMode
     let points: [DailySalesSeriesPoint]
@@ -561,22 +561,23 @@ struct DailySalesChartSection: View {
         Array(Set(points.map(\.date))).sorted(by: >)
     }
 
-    /// Formats a date's Sun–Sat week span as `(Dec 06)-(Dec 13)`
     private func weekSpanLabel(for ymd: String) -> String {
         let b = sunSatBounds(for: ymd)
         return "(\(formattedMonthDay(b.start)))-(\(formattedMonthDay(b.end)))"
     }
 
-    /// Picks the leftmost day (`days.first` in descending order) of each Sun–Sat week group
-    /// so the week label sits at the start of each week group on the chart.
+    /// Picks a single anchor bar per Sun–Sat week group (centered among that week's bars,
+    /// or nudged inward when a partial week has <= 2 bars so its label never clips the chart edge).
     private var weekAnchorDatesDesc: [String] {
         var byWeekStart: [String: [String]] = [:]
         for d in orderedDatesDesc {
             let wkStart = sunSatBounds(for: d).start
             byWeekStart[wkStart, default: []].append(d)
         }
-        return byWeekStart.keys.sorted(by: >).compactMap { wkStart in
-            byWeekStart[wkStart]?.first
+        let sortedWeeks = byWeekStart.keys.sorted(by: >)
+        return sortedWeeks.compactMap { wkStart in
+            guard let days = byWeekStart[wkStart], !days.isEmpty else { return nil }
+            return days[days.count / 2]
         }
     }
 
@@ -619,9 +620,9 @@ struct DailySalesChartSection: View {
             } else {
                 let datesDesc = orderedDatesDesc
                 let weekAnchors = weekAnchorDatesDesc
-                let colWidth: CGFloat = mode == .total ? 24 : 28
+                let colWidth: CGFloat = mode == .total ? 30 : 34
                 let availableW = max(260, UIScreen.main.bounds.width - 56)
-                let chartWidth = max(CGFloat(datesDesc.count) * colWidth + 44, availableW)
+                let chartWidth = max(CGFloat(datesDesc.count) * colWidth + 90, availableW)
 
                 ScrollView(.horizontal, showsIndicators: true) {
                     Chart(points) { pt in
@@ -695,6 +696,7 @@ struct DailySalesChartSection: View {
                                     Text(compactNPR(num))
                                         .font(.system(size: 9.5, design: .monospaced))
                                         .foregroundColor(Color(hex: "#9CA3AF"))
+                                        .fixedSize()
                                 }
                             }
                         }
@@ -702,25 +704,28 @@ struct DailySalesChartSection: View {
                     .chartXAxis {
                         AxisMarks(values: weekAnchors) { val in
                             if let anchorDate = val.as(String.self) {
-                                AxisTick(stroke: StrokeStyle(lineWidth: 1))
-                                    .foregroundStyle(Color(hex: "#4B5563"))
-                                AxisValueLabel(anchor: .leading) {
+                                AxisTick(length: 5, stroke: StrokeStyle(lineWidth: 1))
+                                    .foregroundStyle(Color(hex: "#6B7280"))
+                                AxisValueLabel(centered: true, collisionResolution: .greedy(minimumSpacing: 10)) {
                                     Text(weekSpanLabel(for: anchorDate))
                                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                        .foregroundColor(Color(hex: "#D1D5DB"))
+                                        .foregroundColor(Color(hex: "#E5E7EB"))
                                         .lineLimit(1)
                                         .fixedSize()
+                                        .padding(.top, 4)
                                 }
                             }
                         }
                     }
-                    .frame(width: chartWidth, height: 225)
-                    .padding(.horizontal, 14)
+                    .frame(width: chartWidth, height: 240)
+                    .padding(.leading, 8)
+                    .padding(.trailing, 32)
                     .padding(.top, 6)
+                    .padding(.bottom, 8)
                 }
 
                 HStack {
-                    Text("Latest date first • Labels anchored at week start • Tap any bar")
+                    Text("Latest date first • Labels show Sun–Sat week span • Tap any bar")
                         .font(.system(size: 10))
                         .foregroundColor(Color(hex: "#9CA3AF"))
                     Spacer()
