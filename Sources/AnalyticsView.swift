@@ -193,7 +193,11 @@ struct AnalyticsView: View {
     }
 
     private func exportExecutiveShareCard() {
-        let titleRange = vm.useCustomRange ? "\(vm.customStartDate) → \(vm.customEndDate)" : vm.datePreset.rawValue
+        let titleRange: String = {
+            if vm.useCustomRange { return "\(vm.customStartDate) → \(vm.customEndDate)" }
+            if let fy = vm.selectedFiscalYear { return fy.label }
+            return vm.datePreset.rawValue
+        }()
         let span = vm.kpi.minDate.isEmpty ? "—" : "\(vm.kpi.minDate) to \(vm.kpi.maxDate)"
         let entries = vm.topMovies.map { toStatEntry($0) }
         if let url = AnalyticsAggregator.renderExecutiveCard4x5(
@@ -232,9 +236,10 @@ struct AnalyticsView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(AnalyticsRangePreset.allCases) { preset in
-                        let isActive = !vm.useCustomRange && vm.datePreset == preset
+                        let isActive = !vm.useCustomRange && vm.selectedFiscalYear == nil && vm.datePreset == preset
                         Button {
                             vm.useCustomRange = false
+                            vm.selectedFiscalYear = nil
                             vm.datePreset = preset
                             vm.triggerReload()
                         } label: {
@@ -248,7 +253,42 @@ struct AnalyticsView: View {
                         }
                     }
 
+                    Menu {
+                        if vm.availableFiscalYears.isEmpty {
+                            Text("No fiscal year data available")
+                        } else {
+                            ForEach(vm.availableFiscalYears) { fy in
+                                Button {
+                                    vm.useCustomRange = false
+                                    vm.selectedFiscalYear = fy
+                                    vm.triggerReload()
+                                } label: {
+                                    HStack {
+                                        Text("\(fy.label) (\(fy.matchingDates.count)d)")
+                                        if vm.selectedFiscalYear?.id == fy.id {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        let isFYActive = !vm.useCustomRange && vm.selectedFiscalYear != nil
+                        HStack(spacing: 4) {
+                            Text(vm.selectedFiscalYear?.label ?? "Fiscal Year")
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .bold))
+                        }
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(isFYActive ? .white : Color(hex: "#9CA3AF"))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(isFYActive ? Color(hex: "#2563EB") : Color(hex: "#1F2937"))
+                        .cornerRadius(7)
+                    }
+
                     Button {
+                        vm.selectedFiscalYear = nil
                         showCustomRangeSheet = true
                     } label: {
                         Text(vm.useCustomRange ? "Custom ✓" : "Custom")
