@@ -12,6 +12,28 @@ struct DailyTrendBarSelection: Identifiable, Equatable {
     let shows: Int
 }
 
+struct NepaliYearRangeOption: Identifiable, Equatable {
+    let bsYear: Int
+    let startDate: String // yyyy-MM-dd (Baisakh 1)
+    let endDate: String   // yyyy-MM-dd (Chaitra end)
+
+    var id: Int { bsYear }
+    var label: String { "BS \(bsYear)" }
+
+    /// Standard Bikram Sambat calendar year boundaries (Baisakh 1 – Chaitra end).
+    static let allYears: [NepaliYearRangeOption] = [
+        NepaliYearRangeOption(bsYear: 2080, startDate: "2023-04-14", endDate: "2024-04-12"),
+        NepaliYearRangeOption(bsYear: 2081, startDate: "2024-04-13", endDate: "2025-04-13"),
+        NepaliYearRangeOption(bsYear: 2082, startDate: "2025-04-14", endDate: "2026-04-13"),
+        NepaliYearRangeOption(bsYear: 2083, startDate: "2026-04-14", endDate: "2027-04-13"),
+        NepaliYearRangeOption(bsYear: 2084, startDate: "2027-04-14", endDate: "2028-04-12")
+    ]
+
+    func matchingDateCount(in availableDates: [String]) -> Int {
+        availableDates.filter { $0 >= startDate && $0 <= endDate }.count
+    }
+}
+
 struct AnalyticsView: View {
     let onSelectShow: (ShowRecord) -> Void
 
@@ -24,6 +46,7 @@ struct AnalyticsView: View {
     @State private var shareImageURL: URL? = nil
     @State private var selectedDayDetail: DailyTrendBarSelection? = nil
     @State private var isTopCinemasExpanded: Bool = false
+    @State private var selectedNepaliYear: NepaliYearRangeOption? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -77,6 +100,7 @@ struct AnalyticsView: View {
                 endDate: $vm.customEndDate,
                 availableDates: vm.availableDates,
                 onApply: {
+                    selectedNepaliYear = nil
                     vm.useCustomRange = true
                     vm.triggerReload()
                 }
@@ -236,6 +260,7 @@ struct AnalyticsView: View {
 
     private func exportExecutiveShareCard() {
         let titleRange: String = {
+            if let ny = selectedNepaliYear { return ny.label }
             if vm.useCustomRange { return "\(vm.customStartDate) → \(vm.customEndDate)" }
             if let fy = vm.selectedFiscalYear { return fy.label }
             return vm.datePreset.rawValue
@@ -273,13 +298,19 @@ struct AnalyticsView: View {
         )
     }
 
+    private var availableNepaliYears: [NepaliYearRangeOption] {
+        let matched = NepaliYearRangeOption.allYears.filter { $0.matchingDateCount(in: vm.availableDates) > 0 }
+        return matched.isEmpty ? NepaliYearRangeOption.allYears : matched
+    }
+
     private var filterHeaderBar: some View {
         VStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(AnalyticsRangePreset.allCases) { preset in
-                        let isActive = !vm.useCustomRange && vm.selectedFiscalYear == nil && vm.datePreset == preset
+                        let isActive = !vm.useCustomRange && vm.selectedFiscalYear == nil && selectedNepaliYear == nil && vm.datePreset == preset
                         Button {
+                            selectedNepaliYear = nil
                             vm.useCustomRange = false
                             vm.selectedFiscalYear = nil
                             vm.datePreset = preset
@@ -301,6 +332,7 @@ struct AnalyticsView: View {
                         } else {
                             ForEach(vm.availableFiscalYears) { fy in
                                 Button {
+                                    selectedNepaliYear = nil
                                     vm.useCustomRange = false
                                     vm.selectedFiscalYear = fy
                                     vm.triggerReload()
@@ -315,7 +347,7 @@ struct AnalyticsView: View {
                             }
                         }
                     } label: {
-                        let isFYActive = !vm.useCustomRange && vm.selectedFiscalYear != nil
+                        let isFYActive = !vm.useCustomRange && vm.selectedFiscalYear != nil && selectedNepaliYear == nil
                         HStack(spacing: 4) {
                             Text(vm.selectedFiscalYear?.label ?? "Fiscal Year")
                             Image(systemName: "chevron.down")
@@ -329,16 +361,52 @@ struct AnalyticsView: View {
                         .cornerRadius(7)
                     }
 
+                    Menu {
+                        ForEach(availableNepaliYears) { ny in
+                            let dayCount = ny.matchingDateCount(in: vm.availableDates)
+                            Button {
+                                selectedNepaliYear = ny
+                                vm.selectedFiscalYear = nil
+                                vm.customStartDate = ny.startDate
+                                vm.customEndDate = ny.endDate
+                                vm.useCustomRange = true
+                                vm.triggerReload()
+                            } label: {
+                                HStack {
+                                    Text(dayCount > 0 ? "\(ny.label) (\(dayCount)d)" : ny.label)
+                                    if selectedNepaliYear?.id == ny.id {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        let isNYActive = vm.useCustomRange && selectedNepaliYear != nil
+                        HStack(spacing: 4) {
+                            Text(selectedNepaliYear?.label ?? "Nepali Year")
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .bold))
+                        }
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(isNYActive ? .white : Color(hex: "#9CA3AF"))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(isNYActive ? Color(hex: "#2563EB") : Color(hex: "#1F2937"))
+                        .cornerRadius(7)
+                    }
+
                     Button {
                         vm.selectedFiscalYear = nil
+                        selectedNepaliYear = nil
                         showCustomRangeSheet = true
                     } label: {
-                        Text(vm.useCustomRange ? "Custom ✓" : "Custom")
+                        let isCustomActive = vm.useCustomRange && selectedNepaliYear == nil
+                        Text(isCustomActive ? "Custom ✓" : "Custom")
                             .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(vm.useCustomRange ? .white : Color(hex: "#9CA3AF"))
+                            .foregroundColor(isCustomActive ? .white : Color(hex: "#9CA3AF"))
                             .padding(.horizontal, 9)
                             .padding(.vertical, 5)
-                            .background(vm.useCustomRange ? Color(hex: "#2563EB") : Color(hex: "#1F2937"))
+                            .background(isCustomActive ? Color(hex: "#2563EB") : Color(hex: "#1F2937"))
                             .cornerRadius(7)
                     }
                 }
