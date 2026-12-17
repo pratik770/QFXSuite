@@ -633,7 +633,10 @@ struct AnalyticsMoviesLeaderboard: View {
             let va = a.metricNumericValue(for: sortMetric)
             let vb = b.metricNumericValue(for: sortMetric)
             if va != vb { return va > vb }
-            return a.gross > b.gross
+            if a.gross != b.gross { return a.gross > b.gross }
+            if a.sold != b.sold { return a.sold > b.sold }
+            if a.shows != b.shows { return a.shows > b.shows }
+            return a.key.localizedCaseInsensitiveCompare(b.key) == .orderedAscending
         }
 
         VStack(alignment: .leading, spacing: 8) {
