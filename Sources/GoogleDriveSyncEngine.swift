@@ -16,6 +16,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
     private var syncTask: Task<Void, Never>?
     private let backupRootFolderName = "QFXSuite_Backup"
     private let maxConcurrentTransfers = 4
+    private let maxConcurrentFolderCreates = 4
 
     // Keychain Keys
     private let kcService = "com.qfxsuite.gdrive"
@@ -68,6 +69,12 @@ final class GoogleDriveSyncEngine: ObservableObject {
         let size: Int64
         let fileId: String
         let remoteModifiedTime: String
+        let errorMessage: String?
+    }
+
+    private struct FolderCreateOutcome: Sendable {
+        let path: String
+        let folderId: String?
         let errorMessage: String?
     }
 
@@ -155,7 +162,8 @@ final class GoogleDriveSyncEngine: ObservableObject {
         }
         let url = manifestFileURL(rootURL: resolved.url)
         try? FileManager.default.removeItem(at: url)
-        appendLog("🗑 Local sync manifest reset. Next sync will verify/sync all files.")
+        try? FileManager.default.removeItem(at: folderCacheFileURL(rootURL: resolved.url))
+        appendLog("🗑 Local sync manifest & folder cache reset.")
     }
 
     func cancelSync() {
@@ -241,8 +249,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
                         }
                     }
 
-                    guard let data = try? Data(contentsOf: fileURL) else { continue }
-                    let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                    guard let hash = Self.sha256Hex(ofFileAt: fileURL) else { continue }
 
                     if let existing = manifest[relPath], existing.sha256 == hash {
                         var patched = existing
@@ -280,12 +287,11 @@ final class GoogleDriveSyncEngine: ObservableObject {
                 saveManifest(manifest, rootURL: rootURL)
             }
 
-            // Step 1: Bulk-index Drive folder tree in 1-2 API calls
+            // Step 1: Load persisted folder cache + bulk-index Drive folder tree
             statusText = "Indexing Drive folders..."
             appendLog("📁 Indexing Google Drive folder hierarchy...")
-            let backupRootId = try await findOrCreateFolder(name: backupRootFolderName, parentId: "root", token: accessToken)
-            var folderCache: [String: String] = ["": backupRootId]
-            var idToPath: [String: String] = [backupRootId: ""]
+            let backupRootId = try await findOrCreateRootFolder(name: backupRootFolderName, token: accessToken)
+            var folderCache = loadFolderCache(rootURL: rootURL, backupRootId: backupRootId)
 
             let driveFolderLookup = try await fetchAllDriveFoldersByParent(token: accessToken)
             var queue: [(path: String, id: String)] = [("", backupRootId)]
@@ -295,39 +301,112 @@ final class GoogleDriveSyncEngine: ObservableObject {
                     for (childName, childId) in children {
                         let childPath = current.path.isEmpty ? childName : "\(current.path)/\(childName)"
                         folderCache[childPath] = childId
-                        idToPath[childId] = childPath
                         queue.append((childPath, childId))
                     }
                 }
             }
+            saveFolderCache(folderCache, rootURL: rootURL)
+
+            var idToPath: [String: String] = [:]
+            for (path, id) in folderCache {
+                idToPath[id] = path
+            }
             appendLog("📂 Indexed \(folderCache.count) Drive folders (\(skippedCount) local files unchanged).")
 
-            // Step 2: Upload new/changed local files to Drive
+            // Step 2: Create missing folders level-by-level with bounded parallelism
             var newCount = 0
             var updatedCount = 0
             var failedCount = 0
 
             if !changedItems.isEmpty {
-                let uniqueFolderPaths = Set(changedItems.map(\.parentRelFolder)).sorted { a, b in
-                    a.split(separator: "/").count < b.split(separator: "/").count
-                }
-                let missingFolders = uniqueFolderPaths.filter { !$0.isEmpty && folderCache[$0] == nil }
-                if !missingFolders.isEmpty {
-                    appendLog("🆕 Creating \(missingFolders.count) new folder paths on Drive...")
+                var allNeededFolders = Set<String>()
+                for item in changedItems where !item.parentRelFolder.isEmpty {
+                    let parts = item.parentRelFolder.split(separator: "/").map(String.init)
+                    var running = ""
+                    for part in parts {
+                        running = running.isEmpty ? part : "\(running)/\(part)"
+                        allNeededFolders.insert(running)
+                    }
                 }
 
-                for (idx, folderPath) in uniqueFolderPaths.enumerated() where !folderPath.isEmpty {
-                    if Task.isCancelled { return }
-                    if folderCache[folderPath] == nil {
-                        statusText = "Creating folder (\(idx + 1)/\(uniqueFolderPaths.count))..."
+                let missingFolders = allNeededFolders.filter { folderCache[$0] == nil }
+                if !missingFolders.isEmpty {
+                    let byDepth = Dictionary(grouping: missingFolders) { $0.split(separator: "/").count }
+                    let depths = byDepth.keys.sorted()
+                    var createdTotal = 0
+                    let targetMissingCount = missingFolders.count
+                    let folderStart = Date()
+
+                    appendLog("🆕 Creating \(targetMissingCount) missing Drive folders (\(maxConcurrentFolderCreates)x parallel)...")
+
+                    for depth in depths {
+                        if Task.isCancelled { return }
+                        let levelPaths = (byDepth[depth] ?? []).sorted()
+
+                        await withTaskGroup(of: FolderCreateOutcome.self) { group in
+                            var nextIdx = 0
+
+                            func enqueueFolder() {
+                                guard nextIdx < levelPaths.count, !Task.isCancelled else { return }
+                                let path = levelPaths[nextIdx]
+                                nextIdx += 1
+
+                                let comps = path.split(separator: "/").map(String.init)
+                                let name = comps.last ?? path
+                                let parentPath = comps.dropLast().joined(separator: "/")
+                                guard let parentId = folderCache[parentPath] else {
+                                    group.addTask {
+                                        FolderCreateOutcome(path: path, folderId: nil, errorMessage: "Missing parent \(parentPath)")
+                                    }
+                                    return
+                                }
+
+                                group.addTask { [weak self] in
+                                    guard let self else {
+                                        return FolderCreateOutcome(path: path, folderId: nil, errorMessage: "Deallocated")
+                                    }
+                                    do {
+                                        let createdId = try await self.createFolderWithRetry(
+                                            name: name,
+                                            parentId: parentId,
+                                            token: accessToken
+                                        )
+                                        return FolderCreateOutcome(path: path, folderId: createdId, errorMessage: nil)
+                                    } catch {
+                                        return FolderCreateOutcome(path: path, folderId: nil, errorMessage: error.localizedDescription)
+                                    }
+                                }
+                            }
+
+                            for _ in 0..<min(maxConcurrentFolderCreates, levelPaths.count) {
+                                enqueueFolder()
+                            }
+
+                            for await outcome in group {
+                                if Task.isCancelled { break }
+                                createdTotal += 1
+                                if let fid = outcome.folderId {
+                                    folderCache[outcome.path] = fid
+                                    idToPath[fid] = outcome.path
+                                } else {
+                                    failedCount += 1
+                                    appendLog("❌ Folder failed (\(outcome.path)): \(outcome.errorMessage ?? "Unknown error")")
+                                }
+
+                                let elapsed = Date().timeIntervalSince(folderStart)
+                                if createdTotal >= 3 && elapsed > 0.5 {
+                                    let rate = Double(createdTotal) / elapsed
+                                    let rem = max(0, targetMissingCount - createdTotal)
+                                    let secs = Int((Double(rem) / rate).rounded())
+                                    etaText = secs >= 60 ? "Folders ETA ~\(secs / 60)m \(secs % 60)s" : "Folders ETA ~\(secs)s"
+                                }
+                                statusText = "Folders (\(createdTotal)/\(targetMissingCount))"
+                                enqueueFolder()
+                            }
+                        }
+                        saveFolderCache(folderCache, rootURL: rootURL)
                     }
-                    let createdId = try await resolveFolderHierarchy(
-                        relFolderPath: folderPath,
-                        rootId: backupRootId,
-                        cache: &folderCache,
-                        token: accessToken
-                    )
-                    idToPath[createdId] = folderPath
+                    saveFolderCache(folderCache, rootURL: rootURL)
                 }
 
                 let totalToUpload = changedItems.count
@@ -489,6 +568,20 @@ final class GoogleDriveSyncEngine: ObservableObject {
         relPath.split(separator: "/").last.map(String.init) ?? relPath
     }
 
+    nonisolated private static func sha256Hex(ofFileAt url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        let chunkSize = 64 * 1024
+        while true {
+            let data = handle.readData(ofLength: chunkSize)
+            if data.isEmpty { break }
+            hasher.update(data: data)
+        }
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     // MARK: - Remote Pull Discovery
     private func findRemoteFilesToPull(
         idToPath: [String: String],
@@ -504,7 +597,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
         repeat {
             var comps = URLComponents(string: "https://www.googleapis.com/drive/v3/files")!
             var items = [
-                URLQueryItem(name: "q", value: "mimeType != 'application/vnd.google-apps.folder' and trashed = false"),
+                URLQueryItem(name: "q", value: "mimeType != 'application/vnd.google-apps.folder' and trashed = false and (name contains '.json' or name contains '.csv')"),
                 URLQueryItem(name: "fields", value: "nextPageToken,files(id,name,parents,modifiedTime,md5Checksum,size)"),
                 URLQueryItem(name: "pageSize", value: "1000")
             ]
@@ -591,7 +684,7 @@ final class GoogleDriveSyncEngine: ObservableObject {
             try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: destURL, options: .atomic)
 
-            let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let hash = Self.sha256Hex(ofFileAt: destURL) ?? ""
             let vals = try? destURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
             let mtime = vals?.contentModificationDate?.timeIntervalSince1970 ?? Date().timeIntervalSince1970
             let size = Int64(vals?.fileSize ?? data.count)
@@ -709,6 +802,30 @@ final class GoogleDriveSyncEngine: ObservableObject {
 
     private func manifestFileURL(rootURL: URL) -> URL {
         rootURL.appendingPathComponent(".gdrive_sync_manifest.json")
+    }
+
+    private func folderCacheFileURL(rootURL: URL) -> URL {
+        rootURL.appendingPathComponent(".gdrive_folder_cache.json")
+    }
+
+    private func loadFolderCache(rootURL: URL, backupRootId: String) -> [String: String] {
+        var cache: [String: String] = ["": backupRootId]
+        let url = folderCacheFileURL(rootURL: rootURL)
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            for (k, v) in decoded where !v.isEmpty {
+                cache[k] = v
+            }
+        }
+        cache[""] = backupRootId
+        return cache
+    }
+
+    private func saveFolderCache(_ cache: [String: String], rootURL: URL) {
+        let url = folderCacheFileURL(rootURL: rootURL)
+        if let data = try? JSONEncoder().encode(cache) {
+            try? data.write(to: url, options: .atomic)
+        }
     }
 
     private func loadManifest(rootURL: URL) -> [String: ManifestRecord] {
@@ -830,43 +947,34 @@ final class GoogleDriveSyncEngine: ObservableObject {
         return lookup
     }
 
-    private func resolveFolderHierarchy(
-        relFolderPath: String,
-        rootId: String,
-        cache: inout [String: String],
-        token: String
-    ) async throws -> String {
-        if let cached = cache[relFolderPath] {
-            return cached
-        }
-        let segments = relFolderPath.split(separator: "/").map(String.init)
-        var currentParentId = rootId
-        var currentPath = ""
-
-        for seg in segments {
-            currentPath = currentPath.isEmpty ? seg : "\(currentPath)/\(seg)"
-            if let existing = cache[currentPath] {
-                currentParentId = existing
-            } else {
-                let id = try await findOrCreateFolder(name: seg, parentId: currentParentId, token: token)
-                cache[currentPath] = id
-                currentParentId = id
-            }
-        }
-        return currentParentId
-    }
-
-    private func findOrCreateFolder(name: String, parentId: String, token: String) async throws -> String {
+    private func findOrCreateRootFolder(name: String, token: String) async throws -> String {
         if let existingId = try await findFileId(
             name: name,
-            parentId: parentId,
+            parentId: "root",
             mimeFilter: "application/vnd.google-apps.folder",
             token: token
         ) {
             return existingId
         }
+        return try await createFolderWithRetry(name: name, parentId: "root", token: token)
+    }
 
-        let url = URL(string: "https://www.googleapis.com/drive/v3/files")!
+    nonisolated private func createFolderWithRetry(name: String, parentId: String, token: String) async throws -> String {
+        var attempt = 0
+        while true {
+            do {
+                return try await createFolderDirectly(name: name, parentId: parentId, token: token)
+            } catch DriveAPIError.rateLimited {
+                attempt += 1
+                if attempt > 5 { throw DriveAPIError.rateLimited }
+                let backoffNs = UInt64(pow(2.0, Double(attempt))) * 400_000_000
+                try await Task.sleep(nanoseconds: backoffNs)
+            }
+        }
+    }
+
+    nonisolated private func createFolderDirectly(name: String, parentId: String, token: String) async throws -> String {
+        let url = URL(string: "https://www.googleapis.com/drive/v3/files?fields=id")!
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -881,6 +989,9 @@ final class GoogleDriveSyncEngine: ObservableObject {
 
         let (data, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 429 || code == 403 || code == 503 {
+            throw DriveAPIError.rateLimited
+        }
         guard (200...299).contains(code),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let id = json["id"] as? String else {
