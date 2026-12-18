@@ -201,11 +201,13 @@ struct AnalyticsView: View {
 
         case .movies:
             ScrollView {
-                AnalyticsMoviesLeaderboard(
-                    entries: vm.topMovies.map { toStatEntry($0) },
-                    totalGross: vm.kpi.grossNPR,
-                    sortMetric: vm.sortMetric,
-                    onSelectMovie: { movieTitle in
+                MoviesTabContent(
+                    rows: vm.sortedTopMovies,
+                    sortField: vm.movieSortField,
+                    ascending: vm.movieSortAscending,
+                    onSelectSort: { vm.setMovieSort($0) },
+                    onToggleDirection: { vm.toggleMovieSortDirection() },
+                    onTapMovie: { movieTitle in
                         vm.openDrilldown(title: "🎬 \(movieTitle)", movie: movieTitle)
                     }
                 )
