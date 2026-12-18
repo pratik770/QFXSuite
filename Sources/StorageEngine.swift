@@ -271,6 +271,7 @@ final class QFXStorage: ObservableObject {
     }
 
     func exportURL(category: String, filename: String) -> URL {
+        let fm = FileManager.default
         let folderName = QFXConfig.exportSubdirs[category] ?? category
         let dir = suiteRootURL.appendingPathComponent(folderName, isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -278,6 +279,7 @@ final class QFXStorage: ObservableObject {
     }
 
     func seatLayoutURL(for show: ShowRecord) -> URL {
+        let fm = FileManager.default
         let normalized = normalizeShowRecord(show)
         let baseDir = suiteRootURL.appendingPathComponent(QFXConfig.exportSubdirs["seat_layout"] ?? "seat layout", isDirectory: true)
         let dateSeg = QFXHelpers.sanitizeSegment(normalized.date, fallback: QFXHelpers.todayString())
