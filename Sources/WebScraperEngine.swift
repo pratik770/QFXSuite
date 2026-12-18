@@ -836,14 +836,17 @@ final class QFXScraperEngine: ObservableObject {
             if price > 0 { tierPrices[tier] = price }
 
             let stStr = "\(s["sl_seat_status"] ?? "0")".trimmingCharacters(in: .whitespaces)
+            let reserveTypeStr = "\(s["seat_reserve_type_id"] ?? "")".trimmingCharacters(in: .whitespaces)
             let isDone = (s["is_booking_done"] as? Bool) ?? ((s["is_booking_done"] as? Int ?? 0) == 1)
             let isSold = isDone || ["1", "2", "booked", "sold"].contains(stStr.lowercased())
-            let isHold = !isSold && !["0", "", "available"].contains(stStr.lowercased())
+            let isHold = !isSold && (reserveTypeStr == "8" || !["0", "", "available"].contains(stStr.lowercased()))
 
             let rawCh = (s["booking_channel"] as? String ?? "").trimmingCharacters(in: .whitespaces)
             let chId = s["booking_channel_id"] != nil ? "\(s["booking_channel_id"]!)" : nil
             let bCol = (s["booking_color"] as? String ?? "").trimmingCharacters(in: .whitespaces)
-            let grp = isSold ? QFXHelpers.classifyChannel(channelName: rawCh, channelId: chId, bookingColor: bCol) : "AVAILABLE"
+            let grp = isSold
+                ? QFXHelpers.classifyChannel(channelName: rawCh, channelId: chId, bookingColor: bCol)
+                : (isHold ? "HOLD" : "AVAILABLE")
 
             if isSold {
                 soldSeats += 1
