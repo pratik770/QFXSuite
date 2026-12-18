@@ -160,6 +160,8 @@ struct SeatMapView: View {
                         .padding(.vertical, 3)
                         .background(isLiveSynced ? Color(hex: "#064E3B") : Color(hex: "#292014"))
                         .cornerRadius(6)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
 
                     Text("ID:\(currentShow.ss_id)")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
@@ -518,6 +520,32 @@ struct SeatMapView: View {
         return nil
     }
 
+    private func formattedSavedTimestamp() -> String? {
+        guard let cachedAt = parseCachedTimestamp(currentShow.snapshot_saved_at) else { return nil }
+        let df = DateFormatter()
+        df.locale = Locale.current
+        if Calendar.current.isDateInToday(cachedAt) {
+            df.dateFormat = "h:mm:ss a"
+        } else {
+            df.dateFormat = "MM-dd h:mm a"
+        }
+        return df.string(from: cachedAt)
+    }
+
+    private func formatCachedStatusLine(suffix: String? = nil) -> String {
+        var parts: [String] = ["CACHED SNAPSHOT"]
+        if let suffix = suffix, !suffix.isEmpty {
+            parts.append(suffix)
+        }
+        if let ts = formattedSavedTimestamp() {
+            parts.append(ts)
+        }
+        if parts.count == 1 {
+            return parts[0]
+        }
+        return "\(parts[0]) (\(parts.dropFirst().joined(separator: " • ")))"
+    }
+
     private func shouldSkipAutomaticLiveFetch() -> Bool {
         guard !seats.isEmpty,
               let showStart = parseShowStartDate(dateStr: currentShow.date, timeStr: currentShow.show_time),
@@ -531,9 +559,7 @@ struct SeatMapView: View {
     private func loadCachedSnapshotFirst() {
         if let transient = show.transient_snapshot, !transient.isEmpty {
             seats = transient
-            statusLine = shouldSkipAutomaticLiveFetch()
-                ? "CACHED SNAPSHOT (FINAL • +3H)"
-                : "CACHED SNAPSHOT"
+            statusLine = formatCachedStatusLine(suffix: shouldSkipAutomaticLiveFetch() ? "FINAL • +3H" : nil)
             return
         }
         if let loaded = storage.loadSeatLayoutSnapshot(for: show) {
@@ -554,9 +580,7 @@ struct SeatMapView: View {
             }
             currentShow.has_seat_snapshot = true
             currentShow.snapshot_saved_at = savedFile.snapshot_saved_at
-            statusLine = shouldSkipAutomaticLiveFetch()
-                ? "CACHED SNAPSHOT (FINAL • +3H)"
-                : "CACHED SNAPSHOT"
+            statusLine = formatCachedStatusLine(suffix: shouldSkipAutomaticLiveFetch() ? "FINAL • +3H" : nil)
         } else {
             statusLine = "NO LOCAL SNAPSHOT"
         }
@@ -566,7 +590,7 @@ struct SeatMapView: View {
         guard !isLoadingLive else { return }
 
         if !force && shouldSkipAutomaticLiveFetch() {
-            statusLine = "CACHED SNAPSHOT (FINAL • +3H)"
+            statusLine = formatCachedStatusLine(suffix: "FINAL • +3H")
             return
         }
 
@@ -579,7 +603,7 @@ struct SeatMapView: View {
 
         guard let rawPayload = try? await webSession.fetchJSON(url: url, token: token) else {
             if !seats.isEmpty && !isLiveSynced {
-                statusLine = "CACHED SNAPSHOT (OFFLINE)"
+                statusLine = formatCachedStatusLine(suffix: "OFFLINE")
             }
             return
         }
@@ -600,7 +624,7 @@ struct SeatMapView: View {
 
         guard !realSeats.isEmpty else {
             if !seats.isEmpty && !isLiveSynced {
-                statusLine = "CACHED SNAPSHOT (ARCHIVED)"
+                statusLine = formatCachedStatusLine(suffix: "ARCHIVED")
             }
             return
         }
