@@ -187,6 +187,153 @@ struct OverviewTabContent: View {
     }
 }
 
+// MARK: - Sortable Movies Tab
+struct MoviesTabContent: View {
+    let rows: [SQLRankedGroupRow]
+    let sortField: MovieSortField
+    let ascending: Bool
+    let onSelectSort: (MovieSortField) -> Void
+    let onToggleDirection: () -> Void
+    let onTapMovie: (String) -> Void
+
+    private var maxGross: Double {
+        max(1.0, rows.map(\.gross).max() ?? 1.0)
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("🎬 Top Movies (\(rows.count))")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundColor(.white)
+
+                    Spacer()
+
+                    Button(action: onToggleDirection) {
+                        HStack(spacing: 4) {
+                            Image(systemName: ascending ? "arrow.up" : "arrow.down")
+                            Text(ascending ? "Asc" : "Desc")
+                        }
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(Color(hex: "#93C5FD"))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(hex: "#1E293B"))
+                        .cornerRadius(6)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(MovieSortField.allCases) { field in
+                            let selected = (sortField == field)
+                            Button {
+                                onSelectSort(field)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(field.rawValue)
+                                    if selected {
+                                        Image(systemName: ascending ? "chevron.up" : "chevron.down")
+                                            .font(.system(size: 8.5, weight: .bold))
+                                    }
+                                }
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(selected ? .white : Color(hex: "#9CA3AF"))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(selected ? Color(hex: "#2563EB") : Color(hex: "#1F2937"))
+                                .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .padding(10)
+            .background(Color(hex: "#131926"))
+            .cornerRadius(12)
+
+            if rows.isEmpty {
+                Text("No movies match the active filter.")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Color(hex: "#9CA3AF"))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 32)
+                    .background(Color(hex: "#131926"))
+                    .cornerRadius(12)
+            } else {
+                ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                    let barRatio = min(1.0, max(0.0, row.gross / maxGross))
+
+                    Button {
+                        onTapMovie(row.key)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(alignment: .top, spacing: 8) {
+                                Text("#\(idx + 1)")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(Color(hex: "#FBBF24"))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(Color(hex: "#1E293B"))
+                                    .cornerRadius(5)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(row.key)
+                                        .font(.system(size: 13.5, weight: .bold))
+                                        .foregroundColor(.white)
+                                        .lineLimit(2)
+                                    Text("\(row.activeDays)d • \(QFXHelpers.fmtNp(row.shows)) shows • \(QFXHelpers.fmtNp(row.sold))/\(QFXHelpers.fmtNp(row.cap)) (\(String(format: "%.1f", row.occ))%)")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(Color(hex: "#9CA3AF"))
+                                }
+
+                                Spacer()
+
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text("NPR \(QFXHelpers.fmtNp(row.gross))")
+                                        .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                                        .foregroundColor(Color(hex: "#34D399"))
+                                    Text("ATP \(QFXHelpers.fmtNp(row.atp))")
+                                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                        .foregroundColor(Color(hex: "#D1D5DB"))
+                                }
+                            }
+
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Color(hex: "#1F2937"))
+                                        .frame(height: 5)
+                                    Capsule()
+                                        .fill(Color(hex: "#2563EB"))
+                                        .frame(width: geo.size.width * barRatio, height: 5)
+                                }
+                            }
+                            .frame(height: 5)
+
+                            HStack {
+                                Text("BO: \(QFXHelpers.fmtNp(row.boSold)) • ONL: \(QFXHelpers.fmtNp(row.onlSold)) (\(String(format: "%.1f", row.onlPct))%)")
+                                Spacer()
+                                Text("Tap for shows")
+                                    .foregroundColor(Color(hex: "#93C5FD"))
+                            }
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
+                        }
+                        .padding(11)
+                        .background(Color(hex: "#131926"))
+                        .cornerRadius(12)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Calendar & Heatmap Tab
 struct CalendarPanelView: View {
     let dailySummaries: [String: SQLDailySummaryRow]
