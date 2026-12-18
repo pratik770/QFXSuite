@@ -137,7 +137,7 @@ final class QFXStorage: ObservableObject {
     nonisolated static func normalizeAliasKey(_ text: String) -> String {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-            .replacingOccurrences(of: "  ", with: " ")
+            .replacingOccurrences(of: " ", with: " ")
             .replacingOccurrences(of: "-", with: " ")
     }
 
@@ -273,7 +273,7 @@ final class QFXStorage: ObservableObject {
     func exportURL(category: String, filename: String) -> URL {
         let folderName = QFXConfig.exportSubdirs[category] ?? category
         let dir = suiteRootURL.appendingPathComponent(folderName, isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent(filename)
     }
 
@@ -292,7 +292,7 @@ final class QFXStorage: ObservableObject {
             .appendingPathComponent(citySeg, isDirectory: true)
             .appendingPathComponent(cinemaSeg, isDirectory: true)
             .appendingPathComponent(hallSeg, isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("\(timeSeg)(\(normalized.ss_id))_\(movieSeg).json")
     }
 
@@ -827,7 +827,7 @@ final class QFXStorage: ObservableObject {
             var totalCount = existingRows
 
             if totalCount == 0 || allDates.isEmpty {
-                Thread.sleep(forTimeInterval: 0.25)
+                try? await Task.sleep(nanoseconds: 250_000_000)
                 totalCount = sqlEngine.rowCount(dbURL: dbURL)
                 allDates = sqlEngine.fetchDistinctDates(dbURL: dbURL)
             }
