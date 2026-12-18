@@ -1,594 +1,622 @@
 import SwiftUI
+import Charts
 
-// MARK: - Overview Tab
-struct OverviewTabContent: View {
-    let kpi: SQLKPIResult
-    let topMovies: [SQLRankedGroupRow]
-    let topCinemas: [SQLRankedGroupRow]
-    let slotBreakdown: [SQLRankedGroupRow]
-    let onTapMovie: (String) -> Void
-    let onTapCinema: (String) -> Void
+// MARK: - Drilldown Sort Types (Independent from Main Analytics Sort)
+
+enum DrilldownSortOption: String, CaseIterable, Identifiable {
+    case time = "Time"
+    case ssidAsc = "SSID ↑"
+    case ssidDesc = "SSID ↓"
+    case grossDesc = "Gross ↓"
+    case soldDesc = "Sold ↓"
+    case occupancyDesc = "Occ % ↓"
+    case atpDesc = "ATP ↓"
+    case onlinePctDesc = "Online % ↓"
+
+    var id: String { rawValue }
+}
+
+private enum DrilldownSorter {
+    static func sort(_ shows: [ShowRecord], by option: DrilldownSortOption) -> [ShowRecord] {
+        switch option {
+        case .time:
+            return shows.sorted { a, b in
+                if a.date != b.date { return a.date < b.date }
+                if a.show_time != b.show_time { return a.show_time < b.show_time }
+                if a.cinema != b.cinema { return a.cinema < b.cinema }
+                if a.hall != b.hall { return a.hall < b.hall }
+                return a.ss_id < b.ss_id
+            }
+        case .ssidAsc:
+            return shows.sorted { a, b in
+                if a.ss_id != b.ss_id { return a.ss_id < b.ss_id }
+                return a.show_time < b.show_time
+            }
+        case .ssidDesc:
+            return shows.sorted { a, b in
+                if a.ss_id != b.ss_id { return a.ss_id > b.ss_id }
+                return a.show_time < b.show_time
+            }
+        case .grossDesc:
+            return shows.sorted { a, b in
+                if a.gross_npr != b.gross_npr { return a.gross_npr > b.gross_npr }
+                return a.sold > b.sold
+            }
+        case .soldDesc:
+            return shows.sorted { a, b in
+                if a.sold != b.sold { return a.sold > b.sold }
+                return a.gross_npr > b.gross_npr
+            }
+        case .occupancyDesc:
+            return shows.sorted { a, b in
+                if a.occupancy_pct != b.occupancy_pct { return a.occupancy_pct > b.occupancy_pct }
+                return a.sold > b.sold
+            }
+        case .atpDesc:
+            return shows.sorted { a, b in
+                let atpA = a.sold > 0 ? (a.gross_npr / Double(a.sold)) : 0
+                let atpB = b.sold > 0 ? (b.gross_npr / Double(b.sold)) : 0
+                if atpA != atpB { return atpA > atpB }
+                return a.gross_npr > b.gross_npr
+            }
+        case .onlinePctDesc:
+            return shows.sorted { a, b in
+                let totA = a.boxoffice_sold + a.online_sold
+                let totB = b.boxoffice_sold + b.online_sold
+                let pctA = totA > 0 ? (Double(a.online_sold) / Double(totA)) : 0
+                let pctB = totB > 0 ? (Double(b.online_sold) / Double(totB)) : 0
+                if pctA != pctB { return pctA > pctB }
+                return a.online_sold > b.online_sold
+            }
+        }
+    }
+}
+
+// MARK: - Main Analytics Tab Container
+
+struct AnalyticsTabsPrimaryView: View {
+    @ObservedObject var vm: AnalyticsViewModel
+    @Binding var selectedShow: ShowRecord?
+    let onClose: () -> Void
+
+    @State private var showDateRangeCalendar = false
+    @State private var calendarStartDate: String = QFXHelpers.todayString()
+    @State private var calendarEndDate: String? = nil
+
+    @State private var drilldownSort: DrilldownSortOption = .time
 
     var body: some View {
-        VStack(spacing: 12) {
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                kpiTile(
-                    title: "TOTAL GROSS",
-                    value: "NPR \(QFXHelpers.fmtNp(kpi.grossNPR))",
-                    sub: "Net: NPR \(QFXHelpers.fmtNp(kpi.netNPR))",
-                    accent: Color(hex: "#34D399")
-                )
-                kpiTile(
-                    title: "TICKETS SOLD",
-                    value: QFXHelpers.fmtNp(kpi.sold),
-                    sub: "Cap: \(QFXHelpers.fmtNp(kpi.capacity)) (\(String(format: "%.1f", kpi.occupancyPct))%)",
-                    accent: Color(hex: "#60A5FA")
-                )
-                kpiTile(
-                    title: "TOTAL SHOWS",
-                    value: QFXHelpers.fmtNp(kpi.showCount),
-                    sub: "\(kpi.dayCount) active day(s)",
-                    accent: Color(hex: "#A78BFA")
-                )
-                kpiTile(
-                    title: "AVG TICKET (ATP)",
-                    value: "NPR \(QFXHelpers.fmtNp(kpi.atp))",
-                    sub: kpi.showCount > 0 ? "NPR \(QFXHelpers.fmtNp(kpi.grossNPR / Double(kpi.showCount)))/show" : "—",
-                    accent: Color(hex: "#FBBF24")
-                )
+        NavigationStack {
+            VStack(spacing: 0) {
+                topFilterHeader
+                Divider().background(Color(hex: "#1F2937"))
+                tabContent
             }
-
-            // Box Office vs Online Channel Split Bar
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("🎟️ Channel Split (Box Office vs Online)")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(.white)
-                    Spacer()
-                    Text("\(Int(kpi.boPct.rounded()))% BO • \(Int(kpi.onlPct.rounded()))% ONL")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundColor(Color(hex: "#93C5FD"))
+            .background(Color(hex: "#0B0F17").ignoresSafeArea())
+            .navigationTitle("Analytics")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Reload") { vm.triggerReload() }
                 }
-
-                GeometryReader { geo in
-                    let total = max(1, kpi.boSold + kpi.onlSold)
-                    let boWidth = geo.size.width * CGFloat(kpi.boSold) / CGFloat(total)
-                    HStack(spacing: 2) {
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color(hex: "#EF4444"))
-                            .frame(width: max(0, boWidth))
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color(hex: "#2563EB"))
-                    }
-                }
-                .frame(height: 12)
-
-                HStack {
-                    Text("Box Office: \(QFXHelpers.fmtNp(kpi.boSold)) tix (NPR \(QFXHelpers.fmtNp(kpi.boGross)))")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(Color(hex: "#FCA5A5"))
-                    Spacer()
-                    Text("Online: \(QFXHelpers.fmtNp(kpi.onlSold)) tix (NPR \(QFXHelpers.fmtNp(kpi.onlGross)))")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(Color(hex: "#93C5FD"))
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Close") { onClose() }
                 }
             }
-            .padding(12)
-            .background(Color(hex: "#131926"))
-            .cornerRadius(12)
-
-            // Top 5 Movies Preview
-            if !topMovies.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("🎬 Top Movies")
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundColor(.white)
-
-                    ForEach(Array(topMovies.prefix(5).enumerated()), id: \.element.id) { idx, row in
-                        Button {
-                            onTapMovie(row.key)
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text("#\(idx + 1)")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundColor(Color(hex: "#FBBF24"))
-                                    .frame(width: 24, alignment: .leading)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(row.key)
-                                        .font(.system(size: 13, weight: .bold))
-                                        .foregroundColor(.white)
-                                        .lineLimit(1)
-                                    Text("\(row.activeDays)d • \(QFXHelpers.fmtNp(row.shows)) shows • \(QFXHelpers.fmtNp(row.sold))/\(QFXHelpers.fmtNp(row.cap)) (\(String(format: "%.1f", row.occ))%)")
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(Color(hex: "#9CA3AF"))
-                                }
-
-                                Spacer()
-
-                                Text("NPR \(QFXHelpers.fmtNp(row.gross))")
-                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                    .foregroundColor(Color(hex: "#34D399"))
-                            }
-                            .padding(.vertical, 4)
+            .sheet(isPresented: $vm.showDrilldownSheet) {
+                DrilldownShowsSheet(
+                    title: vm.drilldownTitle,
+                    shows: vm.drilldownShows,
+                    isLoading: vm.isLoadingDrilldown,
+                    sortOption: $drilldownSort,
+                    onSelectShow: { show in
+                        vm.showDrilldownSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            selectedShow = show
                         }
-                        .buttonStyle(.plain)
+                    },
+                    onClose: {
+                        vm.showDrilldownSheet = false
                     }
-                }
-                .padding(12)
-                .background(Color(hex: "#131926"))
-                .cornerRadius(12)
+                )
             }
-
-            // Top 5 Cinemas Preview
-            if !topCinemas.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("🏢 Top Cinemas")
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundColor(.white)
-
-                    ForEach(Array(topCinemas.prefix(5).enumerated()), id: \.element.id) { idx, row in
-                        Button {
-                            onTapCinema(row.key)
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text("#\(idx + 1)")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundColor(Color(hex: "#60A5FA"))
-                                    .frame(width: 24, alignment: .leading)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(row.key)
-                                        .font(.system(size: 13, weight: .bold))
-                                        .foregroundColor(.white)
-                                        .lineLimit(1)
-                                    Text("\(QFXHelpers.fmtNp(row.shows)) shows • \(QFXHelpers.fmtNp(row.sold)) tix • Occ \(String(format: "%.1f", row.occ))%")
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(Color(hex: "#9CA3AF"))
-                                }
-
-                                Spacer()
-
-                                Text("NPR \(QFXHelpers.fmtNp(row.gross))")
-                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                    .foregroundColor(Color(hex: "#34D399"))
-                            }
-                            .padding(.vertical, 4)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(12)
-                .background(Color(hex: "#131926"))
-                .cornerRadius(12)
+            .sheet(isPresented: $showDateRangeCalendar, onDismiss: applyCalendarSelection) {
+                CalendarModalView(
+                    selectedDate: $calendarStartDate,
+                    rangeEndDate: $calendarEndDate,
+                    cachedDates: Set(vm.availableDates),
+                    allowAllOption: true,
+                    allowRangeOption: true
+                )
+                .presentationDetents([.medium])
             }
         }
     }
 
-    private func kpiTile(title: String, value: String, sub: String, accent: Color) -> some View {
+    private var mergedCalendarPillLabel: String {
+        guard vm.useCustomRange else { return "Calendar" }
+        if !vm.customStartDate.isEmpty,
+           !vm.customEndDate.isEmpty,
+           vm.customStartDate != vm.customEndDate {
+            return "\(vm.customStartDate) → \(vm.customEndDate)"
+        }
+        return vm.customStartDate.isEmpty ? "Calendar" : vm.customStartDate
+    }
+
+    private func openCalendarModal() {
+        calendarStartDate = vm.customStartDate.isEmpty ? QFXHelpers.todayString() : vm.customStartDate
+        if vm.useCustomRange && !vm.customEndDate.isEmpty && vm.customEndDate != vm.customStartDate {
+            calendarEndDate = vm.customEndDate
+        } else {
+            calendarEndDate = nil
+        }
+        showDateRangeCalendar = true
+    }
+
+    private func applyCalendarSelection() {
+        if calendarStartDate == "ALL" {
+            vm.useCustomRange = false
+            vm.selectedFiscalYear = nil
+            vm.datePreset = .all
+            vm.triggerReload()
+        } else if calendarStartDate.count == 10 {
+            vm.selectedFiscalYear = nil
+            vm.useCustomRange = true
+            vm.customStartDate = calendarStartDate
+            vm.customEndDate = calendarEndDate ?? calendarStartDate
+            vm.triggerReload()
+        }
+    }
+
+    private var topFilterHeader: some View {
+        VStack(spacing: 8) {
+            // Sub-tabs
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(AnalyticsSubTab.allCases) { tab in
+                        Button {
+                            vm.selectedTab = tab
+                            vm.triggerReload()
+                        } label: {
+                            Text(tab.rawValue)
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(vm.selectedTab == tab ? .white : Color(hex: "#9CA3AF"))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(vm.selectedTab == tab ? Color(hex: "#2563EB") : Color(hex: "#1F2937"))
+                                .cornerRadius(8)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+
+            // Date presets + merged Calendar/Custom pill (single date or range)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(AnalyticsDatePreset.allCases) { preset in
+                        let isActive = !vm.useCustomRange && vm.selectedFiscalYear == nil && vm.datePreset == preset
+                        Button {
+                            vm.useCustomRange = false
+                            vm.selectedFiscalYear = nil
+                            vm.datePreset = preset
+                            vm.triggerReload()
+                        } label: {
+                            Text(preset.rawValue)
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundColor(isActive ? .white : Color(hex: "#9CA3AF"))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(isActive ? Color(hex: "#0F766E") : Color(hex: "#1F2937"))
+                                .cornerRadius(8)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        openCalendarModal()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "calendar")
+                                .font(.system(size: 11, weight: .bold))
+                            Text(mergedCalendarPillLabel)
+                                .font(.system(size: 11.5, weight: .bold, design: vm.useCustomRange ? .monospaced : .default))
+                                .lineLimit(1)
+                        }
+                        .foregroundColor(vm.useCustomRange ? .white : Color(hex: "#9CA3AF"))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(vm.useCustomRange ? Color(hex: "#2563EB") : Color(hex: "#1F2937"))
+                        .cornerRadius(8)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+            }
+
+            // Dimension filters (City / Cinema / Movie / Slot)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    FilterPickerPill(label: "City", selection: $vm.selectedCity, options: vm.availableCities) {
+                        vm.triggerReload()
+                    }
+                    FilterPickerPill(label: "Cinema", selection: $vm.selectedCinema, options: vm.availableCinemas) {
+                        vm.triggerReload()
+                    }
+                    FilterPickerPill(label: "Movie", selection: $vm.selectedMovie, options: vm.availableMovies) {
+                        vm.triggerReload()
+                    }
+                    FilterPickerPill(label: "Slot", selection: $vm.selectedSlot, options: ["ALL", "Morning", "Matinee", "Evening", "Night"]) {
+                        vm.triggerReload()
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+        }
+        .padding(.vertical, 8)
+        .background(Color(hex: "#131926"))
+    }
+
+    @ViewBuilder
+    private var tabContent: some View {
+        if vm.isLoading && vm.kpi.showCount == 0 {
+            VStack(spacing: 12) {
+                ProgressView()
+                    .tint(Color(hex: "#60A5FA"))
+                Text("Loading analytics...")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Color(hex: "#9CA3AF"))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    kpiStrip
+                    secondaryTabBody
+                }
+                .padding(12)
+            }
+        }
+    }
+
+    private var kpiStrip: some View {
+        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+            kpiCard(title: "Gross", value: "NPR \(QFXHelpers.fmtNp(vm.kpi.grossNPR))", color: "#34D399")
+            kpiCard(title: "Sold / Cap", value: "\(QFXHelpers.fmtNp(vm.kpi.sold)) / \(QFXHelpers.fmtNp(vm.kpi.capacity))", color: "#60A5FA")
+            kpiCard(title: "Occupancy", value: String(format: "%.1f%%", vm.kpi.occupancyPct), color: "#FBBF24")
+            kpiCard(title: "Shows", value: QFXHelpers.fmtNp(vm.kpi.showCount), color: "#A78BFA")
+        }
+    }
+
+    private func kpiCard(title: String, value: String, color: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
-                .font(.system(size: 10, weight: .bold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(Color(hex: "#9CA3AF"))
             Text(value)
-                .font(.system(size: 15, weight: .bold, design: .monospaced))
-                .foregroundColor(accent)
+                .font(.system(size: 14, weight: .bold, design: .monospaced))
+                .foregroundColor(Color(hex: color))
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
-            Text(sub)
-                .font(.system(size: 10.5))
-                .foregroundColor(Color(hex: "#D1D5DB"))
-                .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
         .background(Color(hex: "#131926"))
         .cornerRadius(10)
     }
-}
 
-// MARK: - Sortable Movies Tab
-struct MoviesTabContent: View {
-    let rows: [SQLRankedGroupRow]
-    let sortField: MovieSortField
-    let ascending: Bool
-    let onSelectSort: (MovieSortField) -> Void
-    let onToggleDirection: () -> Void
-    let onTapMovie: (String) -> Void
-
-    private var maxGross: Double {
-        max(1.0, rows.map(\.gross).max() ?? 1.0)
+    @ViewBuilder
+    private var secondaryTabBody: some View {
+        switch vm.selectedTab {
+        case .overview:
+            overviewBody
+        case .movies:
+            rankedRowsSection(title: "Movies", rows: vm.movieRows)
+        case .cinemas:
+            rankedRowsSection(title: "Cinemas", rows: vm.cinemaRows)
+        case .cities:
+            rankedRowsSection(title: "Cities", rows: vm.cityRows)
+        case .slots:
+            rankedRowsSection(title: "Show Slots", rows: vm.slotRows)
+        case .trends:
+            trendsBody
+        case .channels:
+            channelsBody
+        case .calendar:
+            calendarTabBody
+        case .benchmarks:
+            benchmarksBody
+        }
     }
 
-    var body: some View {
+    private var overviewBody: some View {
         VStack(spacing: 10) {
-            MoviesSortHeaderView(
-                count: rows.count,
-                sortField: sortField,
-                ascending: ascending,
-                onSelectSort: onSelectSort,
-                onToggleDirection: onToggleDirection
-            )
-
-            if rows.isEmpty {
-                Text("No movies match the active filter.")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(Color(hex: "#9CA3AF"))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 32)
-                    .background(Color(hex: "#131926"))
-                    .cornerRadius(12)
-            } else {
-                ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
-                    MovieRankRowCard(
-                        rank: idx + 1,
-                        row: row,
-                        maxGross: maxGross,
-                        onTap: { onTapMovie(row.key) }
-                    )
-                }
-            }
-        }
-    }
-}
-
-private struct MoviesSortHeaderView: View {
-    let count: Int
-    let sortField: MovieSortField
-    let ascending: Bool
-    let onSelectSort: (MovieSortField) -> Void
-    let onToggleDirection: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("🎬 Top Movies (\(count))")
-                    .font(.system(size: 13.5, weight: .bold))
-                    .foregroundColor(.white)
-
+                Text("Main Sort:")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Color(hex: "#9CA3AF"))
+                Picker("Sort", selection: $vm.sortMetric) {
+                    ForEach(AnalyticsSortMetric.allCases) { metric in
+                        Text(metric.rawValue).tag(metric)
+                    }
+                }
+                .pickerStyle(.menu)
+                .onChange(of: vm.sortMetric) { _, _ in vm.triggerReload() }
                 Spacer()
-
-                Button(action: onToggleDirection) {
-                    HStack(spacing: 4) {
-                        Image(systemName: ascending ? "arrow.up" : "arrow.down")
-                        Text(ascending ? "Asc" : "Desc")
-                    }
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(Color(hex: "#93C5FD"))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color(hex: "#1E293B"))
-                    .cornerRadius(6)
-                }
-                .buttonStyle(.plain)
             }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(MovieSortField.allCases) { field in
-                        sortChip(for: field)
-                    }
-                }
-            }
+            rankedRowsSection(title: "Top Movies", rows: Array(vm.movieRows.prefix(8)))
         }
-        .padding(10)
-        .background(Color(hex: "#131926"))
-        .cornerRadius(12)
     }
 
-    private func sortChip(for field: MovieSortField) -> some View {
-        let selected = (sortField == field)
-        return Button {
-            onSelectSort(field)
-        } label: {
-            HStack(spacing: 4) {
-                Text(field.rawValue)
-                if selected {
-                    Image(systemName: ascending ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 8.5, weight: .bold))
-                }
-            }
-            .font(.system(size: 11, weight: .bold))
-            .foregroundColor(selected ? .white : Color(hex: "#9CA3AF"))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(selected ? Color(hex: "#2563EB") : Color(hex: "#1F2937"))
-            .cornerRadius(6)
-        }
-        .buttonStyle(.plain)
-    }
-}
+    private func rankedRowsSection(title: String, rows: [SQLRankedGroupRow]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white)
 
-private struct MovieRankRowCard: View {
-    let rank: Int
-    let row: SQLRankedGroupRow
-    let maxGross: Double
-    let onTap: () -> Void
-
-    private var barRatio: Double {
-        min(1.0, max(0.0, row.gross / max(1.0, maxGross)))
-    }
-
-    var body: some View {
-        Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .top, spacing: 8) {
-                    Text("#\(rank)")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundColor(Color(hex: "#FBBF24"))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(Color(hex: "#1E293B"))
-                        .cornerRadius(5)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(row.key)
-                            .font(.system(size: 13.5, weight: .bold))
-                            .foregroundColor(.white)
-                            .lineLimit(2)
-                        Text("\(row.activeDays)d • \(QFXHelpers.fmtNp(row.shows)) shows • \(QFXHelpers.fmtNp(row.sold))/\(QFXHelpers.fmtNp(row.cap)) (\(String(format: "%.1f", row.occ))%)")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(Color(hex: "#9CA3AF"))
-                    }
-
-                    Spacer()
-
-                    VStack(alignment: .trailing, spacing: 2) {
+            ForEach(rows) { row in
+                Button {
+                    vm.openDrilldown(title: row.key, movieFilter: title == "Movies" ? row.key : nil, cinemaFilter: title == "Cinemas" ? row.key : nil, cityFilter: title == "Cities" ? row.key : nil)
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(row.key)
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            Text("\(row.shows) shows • \(QFXHelpers.fmtNp(row.sold))/\(QFXHelpers.fmtNp(row.cap)) (\(String(format: "%.1f%%", row.occ)))")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(hex: "#9CA3AF"))
+                        }
+                        Spacer()
                         Text("NPR \(QFXHelpers.fmtNp(row.gross))")
                             .font(.system(size: 12.5, weight: .bold, design: .monospaced))
                             .foregroundColor(Color(hex: "#34D399"))
-                        Text("ATP \(QFXHelpers.fmtNp(row.atp))")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundColor(Color(hex: "#D1D5DB"))
                     }
+                    .padding(10)
+                    .background(Color(hex: "#131926"))
+                    .cornerRadius(9)
                 }
-
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color(hex: "#1F2937"))
-                            .frame(height: 5)
-                        Capsule()
-                            .fill(Color(hex: "#2563EB"))
-                            .frame(width: geo.size.width * barRatio, height: 5)
-                    }
-                }
-                .frame(height: 5)
-
-                HStack {
-                    Text("BO: \(QFXHelpers.fmtNp(row.bo)) • ONL: \(QFXHelpers.fmtNp(row.onl)) (\(row.onlPct)%)")
-                    Spacer()
-                    Text("Tap for shows")
-                        .foregroundColor(Color(hex: "#93C5FD"))
-                }
-                .font(.system(size: 10.5))
-                .foregroundColor(Color(hex: "#9CA3AF"))
+                .buttonStyle(.plain)
             }
-            .padding(11)
-            .background(Color(hex: "#131926"))
-            .cornerRadius(12)
         }
-        .buttonStyle(.plain)
-    }
-}
-
-// MARK: - Calendar & Heatmap Tab
-struct CalendarPanelView: View {
-    let dailySummaries: [String: SQLDailySummaryRow]
-    let onSelectDate: (String) -> Void
-
-    @State private var displayYear: Int = Calendar.current.component(.year, from: Date())
-    @State private var displayMonth: Int = Calendar.current.component(.month, from: Date())
-
-    private let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-
-    private var maxDailyGross: Double {
-        max(1.0, dailySummaries.values.map(\.gross).max() ?? 1.0)
     }
 
-    var body: some View {
-        VStack(spacing: 12) {
-            // Day 1-14 Run-Day Heatmap Above Calendar
-            DayHeatmapSection(
-                dailySummaries: dailySummaries,
-                onSelectDate: onSelectDate
-            )
-
-            // Monthly Box Office Calendar Heatmap
-            VStack(spacing: 10) {
+    private var trendsBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Daily Trends")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white)
+            ForEach(vm.dailySummaryRows) { day in
                 HStack {
-                    Button("◀") { shiftMonth(-1) }
-                        .frame(width: 36, height: 32)
-                        .background(Color(hex: "#1F2937"))
-                        .cornerRadius(8)
-                    Spacer()
-                    Text("\(Calendar.current.monthSymbols[displayMonth - 1]) \(String(displayYear))")
-                        .font(.system(size: 16, weight: .bold))
+                    Text(day.date)
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
                         .foregroundColor(.white)
                     Spacer()
-                    Button("▶") { shiftMonth(1) }
-                        .frame(width: 36, height: 32)
-                        .background(Color(hex: "#1F2937"))
-                        .cornerRadius(8)
+                    Text("\(day.shows) shows • \(String(format: "%.1f%%", day.occupancy))")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                    Text("NPR \(QFXHelpers.fmtNp(day.gross))")
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .foregroundColor(Color(hex: "#34D399"))
                 }
-
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 7), spacing: 6) {
-                    ForEach(weekdays, id: \.self) { wd in
-                        Text(wd)
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundColor(Color(hex: "#9CA3AF"))
-                    }
-
-                    ForEach(Array(daysInMonth().enumerated()), id: \.offset) { _, day in
-                        if day == 0 {
-                            Color.clear.frame(height: 46)
-                        } else {
-                            let dStr = String(format: "%04d-%02d-%02d", displayYear, displayMonth, day)
-                            let summary = dailySummaries[dStr]
-
-                            Button {
-                                if summary != nil {
-                                    onSelectDate(dStr)
-                                }
-                            } label: {
-                                VStack(spacing: 2) {
-                                    Text("\(day)")
-                                        .font(.system(size: 12, weight: .bold))
-                                        .foregroundColor(.white)
-
-                                    if let sum = summary {
-                                        Text(compactGross(sum.gross))
-                                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                            .foregroundColor(Color(hex: "#D1FAE5"))
-                                            .lineLimit(1)
-                                    } else {
-                                        Text("—")
-                                            .font(.system(size: 8.5))
-                                            .foregroundColor(Color(hex: "#6B7280"))
-                                    }
-                                }
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 46)
-                                .background(heatColor(for: summary?.gross))
-                                .cornerRadius(7)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-
-                Text("Tap any highlighted date to inspect all shows for that day.")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(Color(hex: "#9CA3AF"))
-            }
-            .padding(12)
-            .background(Color(hex: "#131926"))
-            .cornerRadius(12)
-        }
-        .onAppear {
-            if let latest = dailySummaries.keys.sorted(by: >).first {
-                let parts = latest.split(separator: "-")
-                if parts.count == 3, let y = Int(parts[0]), let m = Int(parts[1]) {
-                    displayYear = y
-                    displayMonth = m
-                }
+                .padding(9)
+                .background(Color(hex: "#131926"))
+                .cornerRadius(8)
             }
         }
     }
 
-    private func heatColor(for gross: Double?) -> Color {
-        guard let g = gross, g > 0 else { return Color(hex: "#1F2937") }
-        let ratio = min(1.0, g / maxDailyGross)
-        if ratio >= 0.75 { return Color(hex: "#047857") }
-        if ratio >= 0.45 { return Color(hex: "#059669") }
-        if ratio >= 0.20 { return Color(hex: "#065F46") }
-        return Color(hex: "#064E3B")
+    private var channelsBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Booking Channels")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white)
+            HStack {
+                kpiCard(title: "Box Office Sold", value: QFXHelpers.fmtNp(vm.kpi.boSold), color: "#FBBF24")
+                kpiCard(title: "Online Sold", value: QFXHelpers.fmtNp(vm.kpi.onlSold), color: "#60A5FA")
+            }
+        }
     }
 
-    private func compactGross(_ val: Double) -> String {
-        if val >= 10_000_000 { return String(format: "%.1fCr", val / 10_000_000) }
-        if val >= 100_000 { return String(format: "%.1fL", val / 100_000) }
-        if val >= 1_000 { return String(format: "%.0fK", val / 1_000) }
-        return "\(Int(val))"
+    private var calendarTabBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button("Open Calendar (Single Date or Range)") {
+                openCalendarModal()
+            }
+            .font(.system(size: 13, weight: .bold))
+            .foregroundColor(.white)
+            .padding(10)
+            .frame(maxWidth: .infinity)
+            .background(Color(hex: "#2563EB"))
+            .cornerRadius(9)
+        }
     }
 
-    private func shiftMonth(_ delta: Int) {
-        displayMonth += delta
-        if displayMonth < 1 { displayMonth = 12; displayYear -= 1 }
-        if displayMonth > 12 { displayMonth = 1; displayYear += 1 }
-    }
-
-    private func daysInMonth() -> [Int] {
-        var comps = DateComponents()
-        comps.year = displayYear
-        comps.month = displayMonth
-        comps.day = 1
-        let cal = Calendar.current
-        guard let firstDate = cal.date(from: comps),
-              let range = cal.range(of: .day, in: .month, for: firstDate) else { return [] }
-        let weekday = cal.component(.weekday, from: firstDate)
-        return Array(repeating: 0, count: weekday - 1) + Array(range)
+    private var benchmarksBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("City Benchmarks")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white)
+            ForEach(vm.cityBenchmarks) { b in
+                HStack {
+                    Text(b.city)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Text("Avg NPR \(QFXHelpers.fmtNp(b.avgGrossPerShow))/show")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundColor(Color(hex: "#34D399"))
+                }
+                .padding(9)
+                .background(Color(hex: "#131926"))
+                .cornerRadius(8)
+            }
+        }
     }
 }
 
-// MARK: - Day 1-14 Run-Day Heatmap Section
-struct DayHeatmapSection: View {
-    let dailySummaries: [String: SQLDailySummaryRow]
-    let onSelectDate: (String) -> Void
+// MARK: - Independent Drilldown Shows Sheet
 
-    private var orderedDays: [SQLDailySummaryRow] {
-        dailySummaries.values.sorted { $0.date < $1.date }
+struct DrilldownShowsSheet: View {
+    let title: String
+    let shows: [ShowRecord]
+    let isLoading: Bool
+    @Binding var sortOption: DrilldownSortOption
+    let onSelectShow: (ShowRecord) -> Void
+    let onClose: () -> Void
+
+    private var sortedShows: [ShowRecord] {
+        DrilldownSorter.sort(shows, by: sortOption)
     }
 
     var body: some View {
-        let rows = Array(orderedDays.prefix(14))
-        let maxGross = max(1.0, rows.map(\.gross).max() ?? 1.0)
+        NavigationStack {
+            VStack(spacing: 0) {
+                sortBar
+                Divider().background(Color(hex: "#1F2937"))
 
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("🔥 Heatmap by Day (Day 1–14)")
-                    .font(.system(size: 13.5, weight: .bold))
-                    .foregroundColor(.white)
-                Spacer()
-                Text("\(rows.count) day(s)")
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundColor(Color(hex: "#9CA3AF"))
-            }
-
-            if rows.isEmpty {
-                Text("No daily records available for heatmap.")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(Color(hex: "#9CA3AF"))
-            } else {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 7), spacing: 6) {
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { idx, item in
-                        let ratio = min(1.0, item.gross / maxGross)
-                        let bg: Color = {
-                            if ratio >= 0.75 { return Color(hex: "#DC2626") }
-                            if ratio >= 0.50 { return Color(hex: "#D97706") }
-                            if ratio >= 0.25 { return Color(hex: "#059669") }
-                            return Color(hex: "#1E3A8A")
-                        }()
-
-                        Button {
-                            onSelectDate(item.date)
-                        } label: {
-                            VStack(spacing: 2) {
-                                Text("D\(idx + 1)")
-                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                    .foregroundColor(.white)
-                                Text(shortDay(item.date))
-                                    .font(.system(size: 8.5, design: .monospaced))
-                                    .foregroundColor(Color.white.opacity(0.85))
-                                Text(compactNPR(item.gross))
-                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                    .foregroundColor(.white)
-                                    .lineLimit(1)
+                if isLoading {
+                    Spacer()
+                    ProgressView("Loading shows...")
+                        .tint(Color(hex: "#60A5FA"))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                    Spacer()
+                } else if sortedShows.isEmpty {
+                    Spacer()
+                    Text("No shows found.")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(Color(hex: "#9CA3AF"))
+                    Spacer()
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(sortedShows) { show in
+                                Button {
+                                    onSelectShow(show)
+                                } label: {
+                                    showRow(show)
+                                }
+                                .buttonStyle(.plain)
+                                Divider().background(Color(hex: "#1F2937"))
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(bg)
-                            .cornerRadius(7)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
+            .background(Color(hex: "#0B0F17").ignoresSafeArea())
+            .navigationTitle("🎬 \(title)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Close") { onClose() }
+                }
+            }
         }
-        .padding(12)
+    }
+
+    private var sortBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(DrilldownSortOption.allCases) { option in
+                    let active = sortOption == option
+                    Button {
+                        sortOption = option
+                    } label: {
+                        Text(option.rawValue)
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundColor(active ? .white : Color(hex: "#9CA3AF"))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(active ? Color(hex: "#2563EB") : Color(hex: "#1F2937"))
+                            .cornerRadius(8)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
         .background(Color(hex: "#131926"))
-        .cornerRadius(12)
     }
 
-    private func shortDay(_ ymd: String) -> String {
-        guard ymd.count >= 10 else { return ymd }
-        return String(ymd.suffix(5))
-    }
+    private func showRow(_ show: ShowRecord) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(show.movie)
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Spacer()
+                Text("NPR \(QFXHelpers.fmtNp(show.gross_npr))")
+                    .font(.system(size: 13, weight: .bold, design: .monospaced))
+                    .foregroundColor(Color(hex: "#34D399"))
+            }
 
-    private func compactNPR(_ val: Double) -> String {
-        if val >= 10_000_000 { return String(format: "%.1fCr", val / 10_000_000) }
-        if val >= 100_000 { return String(format: "%.1fL", val / 100_000) }
-        if val >= 1_000 { return String(format: "%.0fK", val / 1_000) }
-        return "\(Int(val))"
+            HStack(spacing: 4) {
+                Text("\(show.date) • \(show.show_time) • \(show.cinema) (\(show.hall))")
+                    .lineLimit(1)
+                if sortOption == .ssidAsc || sortOption == .ssidDesc {
+                    Text("• ID \(show.ss_id)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(Color(hex: "#93C5FD"))
+                }
+            }
+            .font(.system(size: 11.5))
+            .foregroundColor(Color(hex: "#9CA3AF"))
+
+            HStack {
+                Text("Sold: \(QFXHelpers.fmtNp(show.sold))/\(QFXHelpers.fmtNp(show.capacity)) (\(String(format: "%.1f", show.occupancy_pct))%) • BO: \(QFXHelpers.fmtNp(show.boxoffice_sold)) • ONL: \(QFXHelpers.fmtNp(show.online_sold))")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Color(hex: "#D1D5DB"))
+                Spacer()
+                if sortOption == .atpDesc && show.sold > 0 {
+                    Text("ATP \(QFXHelpers.fmtNp(show.gross_npr / Double(show.sold)))")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(Color(hex: "#FBBF24"))
+                } else if sortOption == .onlinePctDesc {
+                    let tot = show.boxoffice_sold + show.online_sold
+                    let pct = tot > 0 ? Int((Double(show.online_sold) / Double(tot) * 100.0).rounded()) : 0
+                    Text("ONL \(pct)%")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(Color(hex: "#60A5FA"))
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct FilterPickerPill: View {
+    let label: String
+    @Binding var selection: String
+    let options: [String]
+    let onChange: () -> Void
+
+    var body: some View {
+        Menu {
+            ForEach(options, id: \.self) { opt in
+                Button(opt) {
+                    selection = opt
+                    onChange()
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text("\(label): \(selection)")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+            }
+            .foregroundColor(selection == "ALL" ? Color(hex: "#D1D5DB") : Color(hex: "#93C5FD"))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(Color(hex: "#1F2937"))
+            .cornerRadius(8)
+        }
     }
 }
