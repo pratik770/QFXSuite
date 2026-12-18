@@ -34,6 +34,25 @@ struct NepaliYearRangeOption: Identifiable, Equatable {
     }
 }
 
+enum DailyTrendSortOption: String, CaseIterable, Identifiable {
+    case dateDesc = "Latest"
+    case dateAsc = "Oldest"
+    case grossDesc = "Gross ↓"
+    case soldDesc = "Tickets ↓"
+    case showsDesc = "Shows ↓"
+
+    var id: String { rawValue }
+}
+
+enum DrilldownSortOption: String, CaseIterable, Identifiable {
+    case grossDesc = "Gross ↓"
+    case occDesc = "Occ ↓"
+    case soldDesc = "Sold ↓"
+    case timeAsc = "Time"
+
+    var id: String { rawValue }
+}
+
 struct AnalyticsView: View {
     let onSelectShow: (ShowRecord) -> Void
 
@@ -47,6 +66,7 @@ struct AnalyticsView: View {
     @State private var selectedDayDetail: DailyTrendBarSelection? = nil
     @State private var isTopCinemasExpanded: Bool = false
     @State private var selectedNepaliYear: NepaliYearRangeOption? = nil
+    @State private var trendSort: DailyTrendSortOption = .dateDesc
 
     var body: some View {
         VStack(spacing: 0) {
@@ -178,6 +198,7 @@ struct AnalyticsView: View {
 
                     DailySalesChartSection(
                         mode: $salesChartMode,
+                        sortOption: $trendSort,
                         points: salesSeriesPoints,
                         isLoading: isLoadingChart,
                         onSelectDay: { item in
@@ -260,13 +281,15 @@ struct AnalyticsView: View {
         salesSeriesPoints = pts
     }
 
+    private var activeDateRangeLabel: String {
+        if let ny = selectedNepaliYear { return ny.label }
+        if vm.useCustomRange { return "\(vm.customStartDate) → \(vm.customEndDate)" }
+        if let fy = vm.selectedFiscalYear { return fy.label }
+        return vm.datePreset.rawValue
+    }
+
     private func exportExecutiveShareCard() {
-        let titleRange: String = {
-            if let ny = selectedNepaliYear { return ny.label }
-            if vm.useCustomRange { return "\(vm.customStartDate) → \(vm.customEndDate)" }
-            if let fy = vm.selectedFiscalYear { return fy.label }
-            return vm.datePreset.rawValue
-        }()
+        let titleRange = activeDateRangeLabel
         let span = vm.kpi.minDate.isEmpty ? "—" : "\(vm.kpi.minDate) to \(vm.kpi.maxDate)"
         let entries = vm.topMovies.map { toStatEntry($0) }
         if let url = AnalyticsAggregator.renderExecutiveCard4x5(
@@ -309,6 +332,8 @@ struct AnalyticsView: View {
         VStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
+                    calendarDatePill
+
                     ForEach(AnalyticsRangePreset.allCases) { preset in
                         let isActive = !vm.useCustomRange && vm.selectedFiscalYear == nil && selectedNepaliYear == nil && vm.datePreset == preset
                         Button {
@@ -468,9 +493,16 @@ struct AnalyticsView: View {
 
                     Menu {
                         ForEach(AnalyticsSortMetric.allCases) { m in
-                            Button(m.rawValue) {
+                            Button {
                                 vm.sortMetric = m
                                 vm.triggerReload()
+                            } label: {
+                                HStack {
+                                    Text(m.rawValue)
+                                    if vm.sortMetric == m {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
                             }
                         }
                     } label: {
@@ -486,6 +518,26 @@ struct AnalyticsView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Color(hex: "#131926"))
+    }
+
+    private var calendarDatePill: some View {
+        Button {
+            showCustomRangeSheet = true
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "calendar")
+                    .font(.system(size: 10.5, weight: .bold))
+                Text(activeDateRangeLabel)
+                    .lineLimit(1)
+            }
+            .font(.system(size: 11, weight: .bold))
+            .foregroundColor(.white)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Color(hex: "#1D4ED8"))
+            .cornerRadius(7)
+        }
+        .buttonStyle(.plain)
     }
 
     private func filterChipLabel(icon: String, text: String, active: Bool) -> some View {
@@ -685,17 +737,18 @@ struct AnalyticsMoviesLeaderboard: View {
     }
 }
 
-// MARK: - Daily Sales Bar Chart (Daily Bars Descending, <10d Individual Days vs >=10d Week Brackets)
+// MARK: - Daily Sales Bar Chart (Daily Bars, <10d Individual Days vs >=10d Week Brackets)
 private struct WeekBracketGroup: Identifiable, Equatable {
     let id: String
     let weekStart: String
     let weekEnd: String
-    let datesDesc: [String]
+    let datesOrdered: [String]
     let label: String
 }
 
 struct DailySalesChartSection: View {
     @Binding var mode: DailySalesSeriesMode
+    @Binding var sortOption: DailyTrendSortOption
     let points: [DailySalesSeriesPoint]
     let isLoading: Bool
     let onSelectDay: (DailyTrendBarSelection) -> Void
@@ -749,12 +802,40 @@ struct DailySalesChartSection: View {
         return Self.monDayFormatter.string(from: date)
     }
 
-    private var orderedDatesDesc: [String] {
-        Array(Set(points.map(\.date))).sorted(by: >)
+    private var orderedDates: [String] {
+        var grossByDate: [String: Double] = [:]
+        var soldByDate: [String: Int] = [:]
+        var showsByDate: [String: Int] = [:]
+        for pt in points {
+            grossByDate[pt.date, default: 0] += pt.gross
+            soldByDate[pt.date, default: 0] += pt.sold
+            showsByDate[pt.date, default: 0] += pt.shows
+        }
+        let uniqueDates = Array(grossByDate.keys)
+        return uniqueDates.sorted { a, b in
+            switch sortOption {
+            case .dateDesc:
+                return a > b
+            case .dateAsc:
+                return a < b
+            case .grossDesc:
+                let ga = grossByDate[a, default: 0]
+                let gb = grossByDate[b, default: 0]
+                return ga != gb ? ga > gb : a > b
+            case .soldDesc:
+                let sa = soldByDate[a, default: 0]
+                let sb = soldByDate[b, default: 0]
+                return sa != sb ? sa > sb : a > b
+            case .showsDesc:
+                let sha = showsByDate[a, default: 0]
+                let shb = showsByDate[b, default: 0]
+                return sha != shb ? sha > shb : a > b
+            }
+        }
     }
 
     private var isShortDateRange: Bool {
-        let dates = orderedDatesDesc
+        let dates = orderedDates.sorted(by: >)
         guard let newestStr = dates.first,
               let oldestStr = dates.last,
               let newest = Self.ymdFormatter.date(from: newestStr),
@@ -767,7 +848,7 @@ struct DailySalesChartSection: View {
 
     private var weekBracketGroups: [WeekBracketGroup] {
         var byWeekStart: [String: (weekEnd: String, dates: [String])] = [:]
-        for d in orderedDatesDesc {
+        for d in orderedDates {
             let bounds = sunSatBounds(for: d)
             var entry = byWeekStart[bounds.start] ?? (bounds.end, [])
             entry.dates.append(d)
@@ -780,7 +861,7 @@ struct DailySalesChartSection: View {
                 id: wkStart,
                 weekStart: wkStart,
                 weekEnd: entry.weekEnd,
-                datesDesc: entry.dates.sorted(by: >),
+                datesOrdered: entry.dates,
                 label: lbl
             )
         }
@@ -815,6 +896,32 @@ struct DailySalesChartSection: View {
                         .tint(Color(hex: "#60A5FA"))
                         .scaleEffect(0.75)
                 }
+                Menu {
+                    ForEach(DailyTrendSortOption.allCases) { opt in
+                        Button {
+                            sortOption = opt
+                        } label: {
+                            HStack {
+                                Text(opt.rawValue)
+                                if sortOption == opt {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text(sortOption.rawValue)
+                    }
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundColor(Color(hex: "#93C5FD"))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color(hex: "#1F2937"))
+                    .cornerRadius(6)
+                }
             }
 
             Picker("Chart Mode", selection: $mode) {
@@ -830,7 +937,7 @@ struct DailySalesChartSection: View {
                     .foregroundColor(Color(hex: "#9CA3AF"))
                     .frame(maxWidth: .infinity, minHeight: 140)
             } else {
-                let datesDesc = orderedDatesDesc
+                let datesOrdered = orderedDates
                 let shortRange = isShortDateRange
                 let groups = weekBracketGroups
                 let orderedSeries = seriesNames
@@ -838,17 +945,17 @@ struct DailySalesChartSection: View {
 
                 let colWidth: CGFloat = {
                     if shortRange {
-                        let minNeeded = CGFloat(datesDesc.count) * 58 + 72
-                        return max(54, minNeeded / CGFloat(max(1, datesDesc.count)))
+                        let minNeeded = CGFloat(datesOrdered.count) * 58 + 72
+                        return max(54, minNeeded / CGFloat(max(1, datesOrdered.count)))
                     } else {
                         return mode == .total ? 32 : 36
                     }
                 }()
-                let chartWidth = max(CGFloat(datesDesc.count) * colWidth + 96, availableW)
+                let chartWidth = max(CGFloat(datesOrdered.count) * colWidth + 96, availableW)
                 let bottomAreaHeight: CGFloat = shortRange ? 22 : 26
 
                 let dayTickStride = max(1, Int(ceil(54.0 / colWidth)))
-                let dayTicks = datesDesc.enumerated().compactMap { idx, d in
+                let dayTicks = datesOrdered.enumerated().compactMap { idx, d in
                     idx % dayTickStride == 0 ? d : nil
                 }
 
@@ -861,7 +968,7 @@ struct DailySalesChartSection: View {
                         .foregroundStyle(by: .value("Series", pt.series))
                         .cornerRadius(3)
                     }
-                    .chartXScale(domain: datesDesc)
+                    .chartXScale(domain: datesOrdered)
                     .chartForegroundStyleScale(
                         domain: orderedSeries,
                         range: orderedSeries.map { colorForSeries($0) }
@@ -922,17 +1029,15 @@ struct DailySalesChartSection: View {
 
                                 if !shortRange, let plotFrame = proxy.plotFrame {
                                     let frame = geo[plotFrame]
-                                    let halfStep: CGFloat = datesDesc.count > 1
-                                        ? abs((proxy.position(forX: datesDesc[1]) ?? 0) - (proxy.position(forX: datesDesc[0]) ?? 0)) * 0.45
+                                    let halfStep: CGFloat = datesOrdered.count > 1
+                                        ? abs((proxy.position(forX: datesOrdered[1]) ?? 0) - (proxy.position(forX: datesOrdered[0]) ?? 0)) * 0.45
                                         : 16
 
                                     ForEach(groups) { grp in
-                                        if let firstD = grp.datesDesc.first,
-                                           let lastD = grp.datesDesc.last,
-                                           let xA = proxy.position(forX: firstD),
-                                           let xB = proxy.position(forX: lastD) {
-                                            let leftX = frame.origin.x + min(xA, xB) - halfStep
-                                            let rightX = frame.origin.x + max(xA, xB) + halfStep
+                                        let xs = grp.datesOrdered.compactMap { proxy.position(forX: $0) }
+                                        if let minX = xs.min(), let maxX = xs.max() {
+                                            let leftX = frame.origin.x + minX - halfStep
+                                            let rightX = frame.origin.x + maxX + halfStep
                                             let spanW = max(24, rightX - leftX)
                                             let topY = frame.maxY + 4
 
@@ -1008,8 +1113,8 @@ struct DailySalesChartSection: View {
 
                 HStack {
                     Text(shortRange
-                         ? "Latest date first • Individual days (<10d span) • Tap any bar"
-                         : "Latest date first • |———(Date)———| Sun–Sat week span • Tap any bar")
+                         ? "Sorted by \(sortOption.rawValue) • Individual days (<10d span) • Tap any bar"
+                         : "Sorted by \(sortOption.rawValue) • |———(Date)———| Sun–Sat week span • Tap any bar")
                         .font(.system(size: 10))
                         .foregroundColor(Color(hex: "#9CA3AF"))
                     Spacer()
@@ -1084,10 +1189,20 @@ struct DailyTrendDetailSheet: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Date: \(detail.date)  •  Week: \(detail.weekStart) → \(detail.weekEnd)")
-                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(Color(hex: "#93C5FD"))
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Label(detail.date, systemImage: "calendar")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color(hex: "#1D4ED8"))
+                            .cornerRadius(6)
+
+                        Text("Week: \(detail.weekStart) → \(detail.weekEnd)")
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundColor(Color(hex: "#93C5FD"))
+                    }
 
                     Text(mode == .total ? "Daily Sales" : detail.series)
                         .font(.system(size: 18, weight: .bold))
@@ -1319,6 +1434,23 @@ struct AnalyticsDrilldownSheet: View {
     let onSelectShow: (ShowRecord) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var sortOption: DrilldownSortOption = .grossDesc
+
+    private var sortedShows: [ShowRecord] {
+        shows.sorted { a, b in
+            switch sortOption {
+            case .grossDesc:
+                return a.gross_npr > b.gross_npr
+            case .occDesc:
+                return a.occupancy_pct > b.occupancy_pct
+            case .soldDesc:
+                return a.sold > b.sold
+            case .timeAsc:
+                if a.date != b.date { return a.date < b.date }
+                return a.show_time < b.show_time
+            }
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -1330,36 +1462,48 @@ struct AnalyticsDrilldownSheet: View {
                     Text("No shows found for this selection.")
                         .foregroundColor(Color(hex: "#9CA3AF"))
                 } else {
-                    List(shows) { show in
-                        Button {
-                            onSelectShow(show)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(show.movie)
-                                        .font(.system(size: 14, weight: .bold))
-                                        .foregroundColor(.white)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text("NPR \(QFXHelpers.fmtNp(show.gross_npr))")
-                                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                        .foregroundColor(Color(hex: "#34D399"))
-                                }
-
-                                Text("\(show.date) • \(show.show_time) • \(show.cinema) (\(show.hall))")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(Color(hex: "#9CA3AF"))
-
-                                Text("Sold: \(show.sold)/\(show.capacity) (\(String(format: "%.1f", show.occupancy_pct))%) • BO: \(show.boxoffice_sold) • ONL: \(show.online_sold)")
-                                    .font(.system(size: 10.5))
-                                    .foregroundColor(Color(hex: "#D1D5DB"))
+                    VStack(spacing: 0) {
+                        Picker("Sort Shows", selection: $sortOption) {
+                            ForEach(DrilldownSortOption.allCases) { opt in
+                                Text(opt.rawValue).tag(opt)
                             }
-                            .padding(.vertical, 3)
                         }
-                        .listRowBackground(Color(hex: "#161B26"))
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color(hex: "#131926"))
+
+                        List(sortedShows) { show in
+                            Button {
+                                onSelectShow(show)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(show.movie)
+                                            .font(.system(size: 14, weight: .bold))
+                                            .foregroundColor(.white)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("NPR \(QFXHelpers.fmtNp(show.gross_npr))")
+                                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                            .foregroundColor(Color(hex: "#34D399"))
+                                    }
+
+                                    Text("\(show.date) • \(show.show_time) • \(show.cinema) (\(show.hall))")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Color(hex: "#9CA3AF"))
+
+                                    Text("Sold: \(show.sold)/\(show.capacity) (\(String(format: "%.1f", show.occupancy_pct))%) • BO: \(show.boxoffice_sold) • ONL: \(show.online_sold)")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(Color(hex: "#D1D5DB"))
+                                }
+                                .padding(.vertical, 3)
+                            }
+                            .listRowBackground(Color(hex: "#161B26"))
+                        }
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
                     }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
                 }
             }
             .background(Color(hex: "#0B0F17").ignoresSafeArea())
