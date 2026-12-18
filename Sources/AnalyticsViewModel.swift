@@ -25,6 +25,30 @@ enum AnalyticsTab: String, CaseIterable, Identifiable {
     }
 }
 
+enum MovieSortField: String, CaseIterable, Identifiable {
+    case gross = "Gross"
+    case sold = "Tickets"
+    case occupancy = "Occ %"
+    case atp = "ATP"
+    case shows = "Shows"
+    case onlinePct = "Online %"
+    case title = "A–Z"
+
+    var id: String { rawValue }
+
+    var sqlSortColumn: SQLSortColumn {
+        switch self {
+        case .gross: return .gross
+        case .sold: return .tickets
+        case .occupancy: return .occupancy
+        case .atp: return .atp
+        case .shows: return .shows
+        case .onlinePct: return .onlineShare
+        case .title: return .gross
+        }
+    }
+}
+
 @MainActor
 final class AnalyticsViewModel: ObservableObject {
     @Published var selectedTab: AnalyticsTab = .overview
@@ -39,6 +63,10 @@ final class AnalyticsViewModel: ObservableObject {
     @Published var selectedSlot: String = "ALL"
     @Published var selectedDayFilter: Int = 0
     @Published var sortMetric: AnalyticsSortMetric = .gross
+
+    // Dedicated Top Movies sort controls
+    @Published var movieSortField: MovieSortField = .gross
+    @Published var movieSortAscending: Bool = false
 
     @Published var isLoading: Bool = false
     @Published var kpi: SQLKPIResult = SQLKPIResult(
@@ -119,6 +147,54 @@ final class AnalyticsViewModel: ObservableObject {
         }
     }
 
+    var sortedTopMovies: [SQLRankedGroupRow] {
+        topMovies.sorted { lhs, rhs in
+            switch movieSortField {
+            case .gross:
+                return movieSortAscending ? lhs.gross < rhs.gross : lhs.gross > rhs.gross
+            case .sold:
+                return movieSortAscending ? lhs.sold < rhs.sold : lhs.sold > rhs.sold
+            case .occupancy:
+                return movieSortAscending ? lhs.occ < rhs.occ : lhs.occ > rhs.occ
+            case .atp:
+                return movieSortAscending ? lhs.atp < rhs.atp : lhs.atp > rhs.atp
+            case .shows:
+                return movieSortAscending ? lhs.shows < rhs.shows : lhs.shows > rhs.shows
+            case .onlinePct:
+                return movieSortAscending ? lhs.onlPct < rhs.onlPct : lhs.onlPct > rhs.onlPct
+            case .title:
+                let order = lhs.key.localizedCaseInsensitiveCompare(rhs.key)
+                return movieSortAscending ? (order == .orderedAscending) : (order == .orderedDescending)
+            }
+        }
+    }
+
+    func setMovieSort(_ field: MovieSortField) {
+        if movieSortField == field {
+            movieSortAscending.toggle()
+        } else {
+            movieSortField = field
+            movieSortAscending = (field == .title)
+        }
+
+        if field != .title {
+            reloadTask?.cancel()
+            reloadTask = Task {
+                await reloadMoviesOnly()
+            }
+        }
+    }
+
+    func toggleMovieSortDirection() {
+        movieSortAscending.toggle()
+        if movieSortField != .title {
+            reloadTask?.cancel()
+            reloadTask = Task {
+                await reloadMoviesOnly()
+            }
+        }
+    }
+
     func bootstrap() async {
         let distinct = await sql.queryDistinctValues()
         availableDates = distinct.dates
@@ -142,16 +218,29 @@ final class AnalyticsViewModel: ObservableObject {
         }
     }
 
+    func reloadMoviesOnly() async {
+        let filter = buildCurrentFilter()
+        let rows = await sql.queryGroupBy(
+            dimension: .movie,
+            filter: filter,
+            sort: movieSortField.sqlSortColumn,
+            limit: 100
+        )
+        if Task.isCancelled { return }
+        topMovies = rows
+    }
+
     func reload() async {
         isLoading = true
         defer { isLoading = false }
 
         let filter = buildCurrentFilter()
         let sort = sqlSortColumn
+        let movieSort = (movieSortField == .title) ? sort : movieSortField.sqlSortColumn
         let singleDate: String? = (filter.allowedDates?.count == 1) ? filter.allowedDates?.first : nil
 
         async let kpiTask = sql.queryKPI(filter: filter)
-        async let moviesTask = sql.queryGroupBy(dimension: .movie, filter: filter, sort: sort, limit: 100)
+        async let moviesTask = sql.queryGroupBy(dimension: .movie, filter: filter, sort: movieSort, limit: 100)
         async let cinemasTask = sql.queryGroupBy(dimension: .cinema, filter: filter, sort: sort, limit: 100)
         async let citiesTask = sql.queryGroupBy(dimension: .city, filter: filter, sort: sort, limit: 50)
         async let slotsTask = sql.queryGroupBy(dimension: .slot, filter: filter, sort: sort, limit: 20)
