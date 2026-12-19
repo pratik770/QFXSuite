@@ -710,6 +710,16 @@ final class QFXScraperEngine: ObservableObject {
         return ""
     }
 
+    private func parseDouble(_ value: Any?) -> Double? {
+        if let d = value as? Double { return d }
+        if let i = value as? Int { return Double(i) }
+        if let n = value as? NSNumber { return n.doubleValue }
+        if let s = value as? String {
+            return Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
     private func buildShowRecordFromSSID(
         ssId: String,
         layoutPayload: [String: Any],
@@ -831,8 +841,14 @@ final class QFXScraperEngine: ObservableObject {
             let seatName = (s["sl_seat_name"] as? String ?? "").trimmingCharacters(in: .whitespaces)
             let tier = (s["sst_seat_type"] as? String ?? "Standard").trimmingCharacters(in: .whitespaces)
             let posPrice = s["posSeatPrice"] as? [String: Any]
-            let price = (s["seat_price"] as? Double) ?? Double("\(s["seat_price"] ?? "")") ?? (posPrice?["seat_price"] as? Double) ?? 0
-            let net = (s["seat_net_price"] as? Double) ?? Double("\(s["seat_net_price"] ?? "")") ?? (posPrice?["seat_net_price"] as? Double) ?? 0
+            let price = parseDouble(s["seat_price"])
+                ?? parseDouble(posPrice?["seat_price"])
+                ?? parseDouble(s["price"])
+                ?? 0
+            let net = parseDouble(s["seat_net_price"])
+                ?? parseDouble(posPrice?["seat_net_price"])
+                ?? parseDouble(s["net_price"])
+                ?? 0
             if price > 0 { tierPrices[tier] = price }
 
             let stStr = "\(s["sl_seat_status"] ?? "0")".trimmingCharacters(in: .whitespaces)
