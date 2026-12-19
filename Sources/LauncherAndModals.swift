@@ -203,6 +203,8 @@ struct LauncherView: View {
                     )
                     .disabled(isRebuildingIndex)
 
+                    ZeroGrossRepairButton()
+
                     Spacer(minLength: 16)
                 }
                 .padding(.horizontal, 20)
