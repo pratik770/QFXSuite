@@ -19,9 +19,7 @@ struct LauncherView: View {
 
     @ObservedObject private var storage = QFXStorage.shared
     @FocusState private var isDateFieldFocused: Bool
-    @State private var showRebuildConfirm = false
-    @State private var isRebuildingIndex = false
-    @State private var rebuildStatusBanner: String? = nil
+    @State private var showToolsSheet = false
 
     private var activeRangeDates: [String] {
         let start = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
@@ -170,16 +168,6 @@ struct LauncherView: View {
                     )
 
                     ActionCardButton(
-                        title: "📦 Port Historical Archive",
-                        subtitle: "Convert raw SSID range folders, ZIPs & JSONs into deduplicated QFXSuite format",
-                        color: Color(hex: "#059669"),
-                        action: {
-                            isDateFieldFocused = false
-                            onOpenPortArchive()
-                        }
-                    )
-
-                    ActionCardButton(
                         title: "☁️ Google Drive Incremental Sync",
                         trailingBadge: Self.formatLastDoneBadge(timestamp: lastBackupTimestamp, now: context.date),
                         subtitle: "Uploads only new/changed files (SHA-256 diff) • \(driveLastSync)",
@@ -191,19 +179,15 @@ struct LauncherView: View {
                     )
 
                     ActionCardButton(
-                        title: isRebuildingIndex ? "⏳ Rebuilding SQLite Index..." : "🔄 Rebuild SQLite Index",
-                        trailingBadge: "\(QFXHelpers.fmtNp(effectiveShowCount)) rows",
-                        subtitle: rebuildStatusBanner ?? "Re-indexes all state/*.json files on disk into qfx_index.sqlite",
-                        color: isRebuildingIndex ? Color(hex: "#374151") : Color(hex: "#334155"),
+                        title: "🛠️ Tools",
+                        trailingBadge: "3 utilities",
+                        subtitle: "Port Historical Archive, Rebuild SQLite Index & Repair NPR 0 Gross",
+                        color: Color(hex: "#334155"),
                         action: {
-                            guard !isRebuildingIndex else { return }
                             isDateFieldFocused = false
-                            showRebuildConfirm = true
+                            showToolsSheet = true
                         }
                     )
-                    .disabled(isRebuildingIndex)
-
-                    ZeroGrossRepairButton()
 
                     Spacer(minLength: 16)
                 }
@@ -224,26 +208,17 @@ struct LauncherView: View {
                     .font(.system(size: 15, weight: .bold))
                 }
             }
-            .alert("Rebuild SQLite Index?", isPresented: $showRebuildConfirm) {
-                Button("Cancel", role: .cancel) {}
-                Button("Rebuild Now") {
-                    isRebuildingIndex = true
-                    rebuildStatusBanner = "Scanning state/*.json and rebuilding qfx_index.sqlite..."
-                    Task {
-                        let rep = await storage.rebuildSQLiteIndex()
-                        isRebuildingIndex = false
-                        if rep.insertedRows > 0 {
-                            rebuildStatusBanner = "✅ Indexed \(QFXHelpers.fmtNp(rep.insertedRows)) shows across \(rep.distinctDates) days (from \(rep.stateFilesFound) state files)"
-                        } else {
-                            let detail = !rep.sqliteError.isEmpty
-                                ? "SQLite: \(rep.sqliteError)"
-                                : (!rep.sampleDecodeError.isEmpty ? "Decode: \(rep.sampleDecodeError)" : "Path: \(rep.searchedPath)")
-                            rebuildStatusBanner = "⚠️ 0 rows (state:\(rep.stateFilesFound), seat:\(rep.seatFilesFound), csv:\(rep.csvFilesFound)) • \(detail)"
+            .sheet(isPresented: $showToolsSheet) {
+                ToolsModalView(
+                    effectiveShowCount: effectiveShowCount,
+                    onOpenPortArchive: {
+                        showToolsSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            onOpenPortArchive()
                         }
                     }
-                }
-            } message: {
-                Text("This safely re-reads all JSON files in your state/ folder and refreshes qfx_index.sqlite without deleting any scraped files.")
+                )
+                .preferredColorScheme(.dark)
             }
         }
     }
@@ -284,6 +259,90 @@ struct LauncherView: View {
             result.append(ch)
         }
         return result
+    }
+}
+
+// MARK: - Tools Modal (Port Archive, Rebuild Index, Repair NPR 0 Gross)
+struct ToolsModalView: View {
+    let effectiveShowCount: Int
+    let onOpenPortArchive: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var storage = QFXStorage.shared
+    @State private var showRebuildConfirm = false
+    @State private var isRebuildingIndex = false
+    @State private var rebuildStatusBanner: String? = nil
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    ActionCardButton(
+                        title: "📦 Port Historical Archive",
+                        subtitle: "Convert raw SSID range folders, ZIPs & JSONs into deduplicated QFXSuite format",
+                        color: Color(hex: "#059669"),
+                        action: {
+                            onOpenPortArchive()
+                        }
+                    )
+
+                    ActionCardButton(
+                        title: isRebuildingIndex ? "⏳ Rebuilding SQLite Index..." : "🔄 Rebuild SQLite Index",
+                        trailingBadge: "\(QFXHelpers.fmtNp(effectiveShowCount)) rows",
+                        subtitle: rebuildStatusBanner ?? "Re-indexes all state/*.json files on disk into qfx_index.sqlite",
+                        color: isRebuildingIndex ? Color(hex: "#374151") : Color(hex: "#334155"),
+                        action: {
+                            guard !isRebuildingIndex else { return }
+                            showRebuildConfirm = true
+                        }
+                    )
+                    .disabled(isRebuildingIndex)
+
+                    VStack(spacing: 5) {
+                        ZeroGrossRepairButton()
+                        Text("Scans cached state/*.json and seat layouts to fix missing NPR 0 gross values")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(hex: "#9CA3AF"))
+                            .multilineTextAlignment(.center)
+                    }
+
+                    Spacer(minLength: 16)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .frame(maxWidth: 480)
+            }
+            .background(Color(hex: "#0B0F17").ignoresSafeArea())
+            .navigationTitle("Tools")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .disabled(isRebuildingIndex)
+                }
+            }
+            .alert("Rebuild SQLite Index?", isPresented: $showRebuildConfirm) {
+                Button("Cancel", role: .cancel) {}
+                Button("Rebuild Now") {
+                    isRebuildingIndex = true
+                    rebuildStatusBanner = "Scanning state/*.json and rebuilding qfx_index.sqlite..."
+                    Task {
+                        let rep = await storage.rebuildSQLiteIndex()
+                        isRebuildingIndex = false
+                        if rep.insertedRows > 0 {
+                            rebuildStatusBanner = "✅ Indexed \(QFXHelpers.fmtNp(rep.insertedRows)) shows across \(rep.distinctDates) days (from \(rep.stateFilesFound) state files)"
+                        } else {
+                            let detail = !rep.sqliteError.isEmpty
+                                ? "SQLite: \(rep.sqliteError)"
+                                : (!rep.sampleDecodeError.isEmpty ? "Decode: \(rep.sampleDecodeError)" : "Path: \(rep.searchedPath)")
+                            rebuildStatusBanner = "⚠️ 0 rows (state:\(rep.stateFilesFound), seat:\(rep.seatFilesFound), csv:\(rep.csvFilesFound)) • \(detail)"
+                        }
+                    }
+                }
+            } message: {
+                Text("This safely re-reads all JSON files in your state/ folder and refreshes qfx_index.sqlite without deleting any scraped files.")
+            }
+        }
     }
 }
 
