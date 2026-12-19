@@ -534,12 +534,7 @@ struct SeatMapView: View {
         guard let cachedAt = parseCachedTimestamp(currentShow.snapshot_saved_at) else { return nil }
         let df = DateFormatter()
         df.locale = Locale.current
-        if Calendar.current.isDateInToday(cachedAt) {
-            df.dateFormat = "yyyy-MM-dd h:mm:ss a
-"
-        } else {
-            df.dateFormat = "yyyy-MM-dd h:mm:ss a"
-        }
+        df.dateFormat = "yyyy-MM-dd h:mm:ss a"
         return df.string(from: cachedAt)
     }
 
