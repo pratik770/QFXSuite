@@ -535,7 +535,8 @@ struct SeatMapView: View {
         let df = DateFormatter()
         df.locale = Locale.current
         if Calendar.current.isDateInToday(cachedAt) {
-            df.dateFormat = "h:mm:ss a"
+            df.dateFormat = "yyyy-MM-dd h:mm:ss a
+"
         } else {
             df.dateFormat = "yyyy-MM-dd h:mm:ss a"
         }
@@ -743,7 +744,7 @@ struct SeatMapView: View {
         self.isLiveSynced = true
 
         let tf = DateFormatter()
-        tf.dateFormat = "h:mm:ss a"
+        tf.dateFormat = "yyyy-MM-dd h:mm:ss a"
         self.statusTitle = "LIVE • SAVED"
         self.statusTimestamp = "Saved \(tf.string(from: Date()))"
     }
