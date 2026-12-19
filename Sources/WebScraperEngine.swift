@@ -9,21 +9,21 @@ final class QFXWebSession: NSObject, ObservableObject, WKNavigationDelegate {
 
     private static let jsFindToken = """
     (function() {
-      const stores = [window.localStorage, window.sessionStorage];
-      for (const store of stores) {
-        if (!store) continue;
-        for (let i = 0; i < store.length; i++) {
-          const val = store.getItem(store.key(i)) || '';
-          if (val.startsWith('eyJ') && val.split('.').length === 3) return val;
-          try {
-            const parsed = JSON.parse(val);
-            for (const v of Object.values(parsed || {})) {
-              if (typeof v === 'string' && v.startsWith('eyJ') && v.split('.').length === 3) return v;
+        const stores = [window.localStorage, window.sessionStorage];
+        for (const store of stores) {
+            if (!store) continue;
+            for (let i = 0; i < store.length; i++) {
+                const val = store.getItem(store.key(i)) || '';
+                if (val.startsWith('eyJ') && val.split('.').length === 3) return val;
+                try {
+                    const parsed = JSON.parse(val);
+                    for (const v of Object.values(parsed || {})) {
+                        if (typeof v === 'string' && v.startsWith('eyJ') && v.split('.').length === 3) return v;
+                    }
+                } catch (e) {}
             }
-          } catch (e) {}
         }
-      }
-      return '';
+        return '';
     })();
     """
 
@@ -72,21 +72,21 @@ final class QFXWebSession: NSObject, ObservableObject, WKNavigationDelegate {
 
             let inject = """
             (function() {
-              window.__qfxbResults = window.__qfxbResults || {};
-              window.__qfxbErrors = window.__qfxbErrors || {};
-              const reqId = \(reqJSON);
-              delete window.__qfxbResults[reqId];
-              delete window.__qfxbErrors[reqId];
-              const headers = { 'Accept': 'application/json, text/plain, */*' };
-              const auth = \(tokenJSON);
-              if (auth) headers['Authorization'] = auth;
-              fetch(\(urlJSON), { method: 'GET', headers: headers })
-                .then(r => {
-                  if (!r.ok) throw new Error('HTTP ' + r.status);
-                  return r.text();
-                })
-                .then(txt => { window.__qfxbResults[reqId] = txt; })
-                .catch(err => { window.__qfxbErrors[reqId] = String(err); });
+                window.__qfxbResults = window.__qfxbResults || {};
+                window.__qfxbErrors = window.__qfxbErrors || {};
+                const reqId = \(reqJSON);
+                delete window.__qfxbResults[reqId];
+                delete window.__qfxbErrors[reqId];
+                const headers = { 'Accept': 'application/json, text/plain, */*' };
+                const auth = \(tokenJSON);
+                if (auth) headers['Authorization'] = auth;
+                fetch(\(urlJSON), { method: 'GET', headers: headers })
+                    .then(r => {
+                        if (!r.ok) throw new Error('HTTP ' + r.status);
+                        return r.text();
+                    })
+                    .then(txt => { window.__qfxbResults[reqId] = txt; })
+                    .catch(err => { window.__qfxbErrors[reqId] = String(err); });
             })();
             """
             _ = try? await webView.evaluateJavaScript(inject)
@@ -562,7 +562,7 @@ final class QFXScraperEngine: ObservableObject {
                                 let movieTitle = ((s["movie_title"] as? String) ?? prev?.movie ?? "Movie_\(movieId)").trimmingCharacters(in: .whitespaces)
                                 let showTime = (s["ss_start_show_time"] as? String) ?? prev?.show_time ?? ""
                                 let cap = max((s["screen_total_seats"] as? Int) ?? 0, prev?.capacity ?? 0)
-                                let sold = max(apiSold, prev?.sold ?? 0)
+                                let sold = (prev?.has_seat_snapshot == true) ? (prev?.sold ?? apiSold) : apiSold
 
                                 sn += 1
                                 let entry = "(\(sn).)\(isNew ? " [NEW]" : "") (\(resolved.city)) (\(movieTitle)) (\(resolved.cinema)) (\(showTime)) (\(hallName)) (\(showsURL))"
@@ -895,22 +895,20 @@ final class QFXScraperEngine: ObservableObject {
         info.cinema = resolved.cinema
         info.city = resolved.city
 
+        // Always sync totals & channel breakdowns directly from the live seat-layout snapshot
         info.capacity = realSeats.count
-        if soldSeats >= info.sold {
-            info.sold = soldSeats
-            info.gross_npr = (max(grossNPR, info.gross_npr) * 100).rounded() / 100
-            info.net_npr = (max(netNPR, info.net_npr) * 100).rounded() / 100
-        }
-        if !chCounts.isEmpty {
-            info.boxoffice_sold = max(boSold, info.boxoffice_sold)
-            info.online_sold = max(onlSold, info.online_sold)
-            info.other_sold = max(otherSold, info.other_sold)
-            info.boxoffice_gross = max(boGross, info.boxoffice_gross)
-            info.online_gross = max(onlGross, info.online_gross)
-            info.channel_counts = chCounts
-            info.channel_gross = chGross
-            info.channel_breakdown = QFXHelpers.formatChannelBreakdown(chCounts)
-        }
+        info.sold = soldSeats
+        info.gross_npr = (grossNPR * 100).rounded() / 100
+        info.net_npr = (netNPR * 100).rounded() / 100
+        info.boxoffice_sold = boSold
+        info.online_sold = onlSold
+        info.other_sold = otherSold
+        info.boxoffice_gross = (boGross * 100).rounded() / 100
+        info.online_gross = (onlGross * 100).rounded() / 100
+        info.channel_counts = chCounts
+        info.channel_gross = chGross
+        info.channel_breakdown = QFXHelpers.formatChannelBreakdown(chCounts)
+
         info.transient_snapshot = snapshot
         info.has_seat_snapshot = true
         info.snapshot_saved_at = isoNow
@@ -950,6 +948,8 @@ final class QFXScraperEngine: ObservableObject {
 
     private func appendLog(_ line: String) {
         logs.append(line)
-        if logs.count > 250 { logs.removeFirst(logs.count - 250) }
+        if logs.count > 400 {
+            logs.removeFirst(logs.count - 400)
+        }
     }
 }
