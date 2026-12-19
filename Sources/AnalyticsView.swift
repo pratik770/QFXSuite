@@ -283,7 +283,12 @@ struct AnalyticsView: View {
 
     private var activeDateRangeLabel: String {
         if let ny = selectedNepaliYear { return ny.label }
-        if vm.useCustomRange { return "\(vm.customStartDate) → \(vm.customEndDate)" }
+        if vm.useCustomRange {
+            if vm.customStartDate == vm.customEndDate {
+                return vm.customStartDate
+            }
+            return "\(vm.customStartDate) → \(vm.customEndDate)"
+        }
         if let fy = vm.selectedFiscalYear { return fy.label }
         return vm.datePreset.rawValue
     }
@@ -332,8 +337,6 @@ struct AnalyticsView: View {
         VStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    calendarDatePill
-
                     ForEach(AnalyticsRangePreset.allCases) { preset in
                         let isActive = !vm.useCustomRange && vm.selectedFiscalYear == nil && selectedNepaliYear == nil && vm.datePreset == preset
                         Button {
@@ -428,7 +431,14 @@ struct AnalyticsView: View {
                         showCustomRangeSheet = true
                     } label: {
                         let isCustomActive = vm.useCustomRange && selectedNepaliYear == nil
-                        Text(isCustomActive ? "Custom ✓" : "Custom")
+                        let customTitle: String = {
+                            guard isCustomActive else { return "Custom" }
+                            if vm.customStartDate == vm.customEndDate && !vm.customStartDate.isEmpty {
+                                return vm.customStartDate
+                            }
+                            return "Custom ✓"
+                        }()
+                        Text(customTitle)
                             .font(.system(size: 11, weight: .bold))
                             .foregroundColor(isCustomActive ? .white : Color(hex: "#9CA3AF"))
                             .padding(.horizontal, 9)
@@ -518,29 +528,6 @@ struct AnalyticsView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Color(hex: "#131926"))
-    }
-
-    private var calendarDatePill: some View {
-        let isCalendarActive = vm.selectedTab == .calendar
-        return Button {
-            withAnimation(.easeInOut(duration: 0.15)) {
-                vm.selectedTab = .calendar
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "calendar")
-                    .font(.system(size: 10.5, weight: .bold))
-                Text(activeDateRangeLabel)
-                    .lineLimit(1)
-            }
-            .font(.system(size: 11, weight: .bold))
-            .foregroundColor(.white)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(isCalendarActive ? Color(hex: "#7C3AED") : Color(hex: "#1D4ED8"))
-            .cornerRadius(7)
-        }
-        .buttonStyle(.plain)
     }
 
     private func filterChipLabel(icon: String, text: String, active: Bool) -> some View {
@@ -1345,6 +1332,8 @@ struct AnalyticsCustomRangeSheet: View {
     let onApply: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var isSingleDate: Bool = false
+    @State private var singlePickerDate: Date = Date()
     @State private var startPickerDate: Date = Date()
     @State private var endPickerDate: Date = Date()
 
@@ -1365,38 +1354,62 @@ struct AnalyticsCustomRangeSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 16) {
+                Picker("Selection Mode", selection: $isSingleDate) {
+                    Text("Single Date").tag(true)
+                    Text("Date Range").tag(false)
+                }
+                .pickerStyle(.segmented)
+
                 VStack(spacing: 12) {
-                    DatePicker(
-                        "Start Date",
-                        selection: $startPickerDate,
-                        in: dateBounds,
-                        displayedComponents: .date
-                    )
-                    .datePickerStyle(.compact)
-                    .tint(Color(hex: "#3B82F6"))
-                    .foregroundColor(.white)
+                    if isSingleDate {
+                        DatePicker(
+                            "Select Date",
+                            selection: $singlePickerDate,
+                            in: dateBounds,
+                            displayedComponents: .date
+                        )
+                        .datePickerStyle(.compact)
+                        .tint(Color(hex: "#3B82F6"))
+                        .foregroundColor(.white)
+                    } else {
+                        DatePicker(
+                            "Start Date",
+                            selection: $startPickerDate,
+                            in: dateBounds,
+                            displayedComponents: .date
+                        )
+                        .datePickerStyle(.compact)
+                        .tint(Color(hex: "#3B82F6"))
+                        .foregroundColor(.white)
 
-                    Divider().background(Color(hex: "#1F2937"))
+                        Divider().background(Color(hex: "#1F2937"))
 
-                    DatePicker(
-                        "End Date",
-                        selection: $endPickerDate,
-                        in: dateBounds,
-                        displayedComponents: .date
-                    )
-                    .datePickerStyle(.compact)
-                    .tint(Color(hex: "#3B82F6"))
-                    .foregroundColor(.white)
+                        DatePicker(
+                            "End Date",
+                            selection: $endPickerDate,
+                            in: dateBounds,
+                            displayedComponents: .date
+                        )
+                        .datePickerStyle(.compact)
+                        .tint(Color(hex: "#3B82F6"))
+                        .foregroundColor(.white)
+                    }
                 }
                 .padding(14)
                 .background(Color(hex: "#161B26"))
                 .cornerRadius(12)
 
-                Button("Apply Custom Date Range") {
-                    let low = min(startPickerDate, endPickerDate)
-                    let high = max(startPickerDate, endPickerDate)
-                    startDate = Self.ymdFormatter.string(from: low)
-                    endDate = Self.ymdFormatter.string(from: high)
+                Button(isSingleDate ? "Apply Selected Date" : "Apply Custom Date Range") {
+                    if isSingleDate {
+                        let chosen = Self.ymdFormatter.string(from: singlePickerDate)
+                        startDate = chosen
+                        endDate = chosen
+                    } else {
+                        let low = min(startPickerDate, endPickerDate)
+                        let high = max(startPickerDate, endPickerDate)
+                        startDate = Self.ymdFormatter.string(from: low)
+                        endDate = Self.ymdFormatter.string(from: high)
+                    }
                     onApply()
                     dismiss()
                 }
@@ -1411,7 +1424,7 @@ struct AnalyticsCustomRangeSheet: View {
             }
             .padding(16)
             .background(Color(hex: "#0B0F17").ignoresSafeArea())
-            .navigationTitle("Custom Date Range")
+            .navigationTitle(isSingleDate ? "Select Date" : "Custom Date Range")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -1420,10 +1433,14 @@ struct AnalyticsCustomRangeSheet: View {
             }
             .onAppear {
                 let bounds = dateBounds
-                let parsedStart = Self.ymdFormatter.date(from: startDate) ?? bounds.lowerBound
+                let parsedStart = Self.ymdFormatter.date(from: startDate) ?? bounds.upperBound
                 let parsedEnd = Self.ymdFormatter.date(from: endDate) ?? bounds.upperBound
-                startPickerDate = min(max(parsedStart, bounds.lowerBound), bounds.upperBound)
-                endPickerDate = min(max(parsedEnd, bounds.lowerBound), bounds.upperBound)
+                let clampedStart = min(max(parsedStart, bounds.lowerBound), bounds.upperBound)
+                let clampedEnd = min(max(parsedEnd, bounds.lowerBound), bounds.upperBound)
+                startPickerDate = clampedStart
+                endPickerDate = clampedEnd
+                singlePickerDate = clampedStart
+                isSingleDate = (!startDate.isEmpty && startDate == endDate)
             }
         }
         .preferredColorScheme(.dark)
@@ -1518,5 +1535,6 @@ struct AnalyticsDrilldownSheet: View {
                 }
             }
         }
+        .preferredColorScheme(.dark)
     }
 }
