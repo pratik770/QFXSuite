@@ -68,9 +68,7 @@ struct QFXSuiteApp: App {
                             navPath.append(AppRoute.seatMap(selectedShow))
                         }
                     case .analytics:
-                        AnalyticsView { selectedShow in
-                            navPath.append(AppRoute.seatMap(selectedShow))
-                        }
+                        QFXCinemaIntelligenceView()
                     case .seatMap(let showRecord):
                         SeatMapView(show: showRecord)
                     }
