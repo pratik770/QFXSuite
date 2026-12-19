@@ -97,7 +97,7 @@ struct QFXCinemaIntelligenceView: View {
             AnalyticsCustomRangeSheet(
                 startDate: $customStart,
                 endDate: $customEnd,
-                availableDates: storage.availableDates,
+                availableDates: Array(storage.availableDates).sorted(),
                 onApply: { preset = .custom }
             )
             .presentationDetents([.medium])
