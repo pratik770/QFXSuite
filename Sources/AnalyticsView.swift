@@ -15,7 +15,7 @@ struct DailyTrendBarSelection: Identifiable, Equatable {
 struct NepaliYearRangeOption: Identifiable, Equatable {
     let bsYear: Int
     let startDate: String // yyyy-MM-dd (Baisakh 1)
-    let endDate: String   // yyyy-MM-dd (Chaitra end)
+    let endDate: String // yyyy-MM-dd (Chaitra end)
 
     var id: Int { bsYear }
     var label: String { "BS \(bsYear)" }
@@ -72,6 +72,7 @@ struct AnalyticsView: View {
         VStack(spacing: 0) {
             filterHeaderBar
             tabStripBar
+            selectedDateBanner
 
             if vm.isLoading && vm.kpi.showCount == 0 {
                 Spacer()
@@ -283,14 +284,72 @@ struct AnalyticsView: View {
 
     private var activeDateRangeLabel: String {
         if let ny = selectedNepaliYear { return ny.label }
-        if vm.useCustomRange {
-            if vm.customStartDate == vm.customEndDate {
-                return vm.customStartDate
-            }
-            return "\(vm.customStartDate) → \(vm.customEndDate)"
-        }
+        if vm.useCustomRange { return "\(vm.customStartDate) → \(vm.customEndDate)" }
         if let fy = vm.selectedFiscalYear { return fy.label }
         return vm.datePreset.rawValue
+    }
+
+    private var selectedDateBannerText: String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+
+        let display = DateFormatter()
+        display.dateFormat = "d MMM yyyy"
+
+        let fmt: (String) -> String = { raw in
+            guard let d = df.date(from: raw) else { return raw }
+            return display.string(from: d)
+        }
+
+        if let ny = selectedNepaliYear {
+            return "\(ny.label): \(fmt(ny.startDate)) – \(fmt(ny.endDate))"
+        }
+        if vm.useCustomRange {
+            let low = min(vm.customStartDate, vm.customEndDate)
+            let high = max(vm.customStartDate, vm.customEndDate)
+            if low == high {
+                return "Selected Date: \(fmt(low))"
+            }
+            return "Range: \(fmt(low)) – \(fmt(high))"
+        }
+        if let fy = vm.selectedFiscalYear {
+            return "\(fy.label): \(fmt(fy.start)) – \(fmt(fy.end))"
+        }
+        if !vm.kpi.minDate.isEmpty && !vm.kpi.maxDate.isEmpty {
+            if vm.kpi.minDate == vm.kpi.maxDate {
+                return "\(vm.datePreset.rawValue): \(fmt(vm.kpi.minDate))"
+            }
+            return "\(vm.datePreset.rawValue): \(fmt(vm.kpi.minDate)) – \(fmt(vm.kpi.maxDate))"
+        }
+        return "Selected: \(vm.datePreset.rawValue)"
+    }
+
+    private var selectedDateBanner: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "calendar")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(Color(hex: "#93C5FD"))
+            Text(selectedDateBannerText)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(Color(hex: "#D1D5DB"))
+                .lineLimit(1)
+            Spacer()
+            if vm.kpi.dayCount > 0 {
+                Text("\(vm.kpi.dayCount)d")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(Color(hex: "#93C5FD"))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color(hex: "#111827"))
+        .overlay(
+            Rectangle()
+                .frame(height: 1)
+                .foregroundColor(Color(hex: "#1F2937")),
+            alignment: .bottom
+        )
     }
 
     private func exportExecutiveShareCard() {
@@ -431,14 +490,7 @@ struct AnalyticsView: View {
                         showCustomRangeSheet = true
                     } label: {
                         let isCustomActive = vm.useCustomRange && selectedNepaliYear == nil
-                        let customTitle: String = {
-                            guard isCustomActive else { return "Custom" }
-                            if vm.customStartDate == vm.customEndDate && !vm.customStartDate.isEmpty {
-                                return vm.customStartDate
-                            }
-                            return "Custom ✓"
-                        }()
-                        Text(customTitle)
+                        Text(isCustomActive ? "Custom ✓" : "Custom")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundColor(isCustomActive ? .white : Color(hex: "#9CA3AF"))
                             .padding(.horizontal, 9)
@@ -1103,8 +1155,8 @@ struct DailySalesChartSection: View {
 
                 HStack {
                     Text(shortRange
-                         ? "Sorted by \(sortOption.rawValue) • Individual days (<10d span) • Tap any bar"
-                         : "Sorted by \(sortOption.rawValue) • |———(Date)———| Sun–Sat week span • Tap any bar")
+                        ? "Sorted by \(sortOption.rawValue) • Individual days (<10d span) • Tap any bar"
+                        : "Sorted by \(sortOption.rawValue) • |———(Date)———| Sun–Sat week span • Tap any bar")
                         .font(.system(size: 10))
                         .foregroundColor(Color(hex: "#9CA3AF"))
                     Spacer()
@@ -1326,13 +1378,19 @@ struct AnalyticsMovieFilterSheet: View {
 }
 
 struct AnalyticsCustomRangeSheet: View {
+    enum SelectionMode: String, CaseIterable, Identifiable {
+        case single = "Single Date"
+        case range = "Date Range"
+        var id: String { rawValue }
+    }
+
     @Binding var startDate: String
     @Binding var endDate: String
     let availableDates: [String]
     let onApply: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var isSingleDate: Bool = false
+    @State private var mode: SelectionMode = .single
     @State private var singlePickerDate: Date = Date()
     @State private var startPickerDate: Date = Date()
     @State private var endPickerDate: Date = Date()
@@ -1346,22 +1404,30 @@ struct AnalyticsCustomRangeSheet: View {
 
     private var dateBounds: ClosedRange<Date> {
         let sorted = availableDates.sorted()
-        let minD = sorted.first.flatMap { Self.ymdFormatter.date(from: $0) } ?? Calendar.current.date(byAdding: .year, value: -5, to: Date())!
-        let maxD = sorted.last.flatMap { Self.ymdFormatter.date(from: $0) } ?? Date()
+        let minD = sorted.first.flatMap { Self.ymdFormatter.date(from: $0) }
+            ?? Calendar.current.date(byAdding: .year, value: -5, to: Date())!
+        let maxD = max(sorted.last.flatMap { Self.ymdFormatter.date(from: $0) } ?? Date(), Date())
         return minD <= maxD ? minD...maxD : maxD...minD
     }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 16) {
-                Picker("Selection Mode", selection: $isSingleDate) {
-                    Text("Single Date").tag(true)
-                    Text("Date Range").tag(false)
+                Picker("Selection Mode", selection: $mode) {
+                    ForEach(SelectionMode.allCases) { m in
+                        Text(m.rawValue).tag(m)
+                    }
                 }
                 .pickerStyle(.segmented)
+                .onChange(of: mode) { _, newMode in
+                    if newMode == .single {
+                        let bounds = dateBounds
+                        singlePickerDate = min(max(Date(), bounds.lowerBound), bounds.upperBound)
+                    }
+                }
 
                 VStack(spacing: 12) {
-                    if isSingleDate {
+                    if mode == .single {
                         DatePicker(
                             "Select Date",
                             selection: $singlePickerDate,
@@ -1399,11 +1465,11 @@ struct AnalyticsCustomRangeSheet: View {
                 .background(Color(hex: "#161B26"))
                 .cornerRadius(12)
 
-                Button(isSingleDate ? "Apply Selected Date" : "Apply Custom Date Range") {
-                    if isSingleDate {
-                        let chosen = Self.ymdFormatter.string(from: singlePickerDate)
-                        startDate = chosen
-                        endDate = chosen
+                Button(mode == .single ? "Apply Selected Date" : "Apply Custom Date Range") {
+                    if mode == .single {
+                        let dStr = Self.ymdFormatter.string(from: singlePickerDate)
+                        startDate = dStr
+                        endDate = dStr
                     } else {
                         let low = min(startPickerDate, endPickerDate)
                         let high = max(startPickerDate, endPickerDate)
@@ -1424,7 +1490,7 @@ struct AnalyticsCustomRangeSheet: View {
             }
             .padding(16)
             .background(Color(hex: "#0B0F17").ignoresSafeArea())
-            .navigationTitle(isSingleDate ? "Select Date" : "Custom Date Range")
+            .navigationTitle("Select Date")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -1433,14 +1499,13 @@ struct AnalyticsCustomRangeSheet: View {
             }
             .onAppear {
                 let bounds = dateBounds
-                let parsedStart = Self.ymdFormatter.date(from: startDate) ?? bounds.upperBound
-                let parsedEnd = Self.ymdFormatter.date(from: endDate) ?? bounds.upperBound
-                let clampedStart = min(max(parsedStart, bounds.lowerBound), bounds.upperBound)
-                let clampedEnd = min(max(parsedEnd, bounds.lowerBound), bounds.upperBound)
-                startPickerDate = clampedStart
-                endPickerDate = clampedEnd
-                singlePickerDate = clampedStart
-                isSingleDate = (!startDate.isEmpty && startDate == endDate)
+                let todayClamped = min(max(Date(), bounds.lowerBound), bounds.upperBound)
+                singlePickerDate = todayClamped
+
+                let parsedStart = Self.ymdFormatter.date(from: startDate) ?? bounds.lowerBound
+                let parsedEnd = Self.ymdFormatter.date(from: endDate) ?? todayClamped
+                startPickerDate = min(max(parsedStart, bounds.lowerBound), bounds.upperBound)
+                endPickerDate = min(max(parsedEnd, bounds.lowerBound), bounds.upperBound)
             }
         }
         .preferredColorScheme(.dark)
@@ -1531,7 +1596,7 @@ struct AnalyticsDrilldownSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Close") { dismiss() }
+                    Button("Done") { dismiss() }
                 }
             }
         }
