@@ -7,6 +7,7 @@ struct ZeroGrossRepairReport: Equatable {
     var repairedShows: Int = 0
     var missingLayouts: Int = 0
     var zeroPriceLayouts: Int = 0
+    var searchedPath: String = ""
 
     var summaryText: String {
         """
@@ -14,30 +15,47 @@ struct ZeroGrossRepairReport: Equatable {
         Fixed \(repairedShows) show(s) across \(repairedDates) date(s)
         Missing layouts: \(missingLayouts)
         Zero-price layouts: \(zeroPriceLayouts)
+        \(scannedDates == 0 ? "\nPath checked: \(searchedPath)" : "")
         """
     }
 }
 
 extension QFXStorage {
-    /// Offline repair: scans every state/qfxb_state_YYYY-MM-DD.json file,
-    /// recalculates gross_npr, net_npr, and channel splits from cached seat-layout JSONs
-    /// for any show where sold > 0 && gross_npr == 0, saves updated CSVs, and rebuilds SQLite.
     @MainActor
     func repairZeroGrossFromCachedLayouts(
         onProgress: ((String) -> Void)? = nil
     ) async -> ZeroGrossRepairReport {
         var report = ZeroGrossRepairReport()
         let fm = FileManager.default
-        let stateDir = exportURL(category: "state", filename: "").deletingLastPathComponent()
 
-        guard let stateFiles = try? fm.contentsOfDirectory(at: stateDir, includingPropertiesForKeys: nil) else {
-            onProgress?("Could not read state directory.")
-            return report
+        // Safe dummy filename guarantees deletingLastPathComponent() stays INSIDE state/
+        let stateDir = exportURL(category: "state", filename: "_placeholder.json")
+            .deletingLastPathComponent()
+        let rootDir = stateDir.deletingLastPathComponent()
+        report.searchedPath = stateDir.path
+
+        var targetFiles: [URL] = []
+
+        if let directFiles = try? fm.contentsOfDirectory(at: stateDir, includingPropertiesForKeys: nil) {
+            targetFiles = directFiles.filter {
+                $0.lastPathComponent.hasPrefix("qfxb_state_") && $0.pathExtension == "json"
+            }
         }
 
-        let targetFiles = stateFiles
-            .filter { $0.lastPathComponent.hasPrefix("qfxb_state_") && $0.pathExtension == "json" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        // Fallback: recursively search rootDir if state/ came back empty
+        if targetFiles.isEmpty,
+           let enumerator = fm.enumerator(at: rootDir, includingPropertiesForKeys: nil) {
+            for case let url as URL in enumerator {
+                if url.lastPathComponent.hasPrefix("qfxb_state_") && url.pathExtension == "json" {
+                    targetFiles.append(url)
+                }
+            }
+            if let firstFound = targetFiles.first {
+                report.searchedPath = firstFound.deletingLastPathComponent().path
+            }
+        }
+
+        targetFiles.sort { $0.lastPathComponent < $1.lastPathComponent }
 
         var anyChanged = false
 
@@ -156,7 +174,6 @@ extension QFXStorage {
     }
 }
 
-/// Drop-in SwiftUI button you can place in Settings, Launcher, or Dashboard.
 struct ZeroGrossRepairButton: View {
     @State private var isRunning = false
     @State private var progressText = ""
