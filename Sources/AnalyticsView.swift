@@ -521,8 +521,11 @@ struct AnalyticsView: View {
     }
 
     private var calendarDatePill: some View {
-        Button {
-            showCustomRangeSheet = true
+        let isCalendarActive = vm.selectedTab == .calendar
+        return Button {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                vm.selectedTab = .calendar
+            }
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "calendar")
@@ -534,7 +537,7 @@ struct AnalyticsView: View {
             .foregroundColor(.white)
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
-            .background(Color(hex: "#1D4ED8"))
+            .background(isCalendarActive ? Color(hex: "#7C3AED") : Color(hex: "#1D4ED8"))
             .cornerRadius(7)
         }
         .buttonStyle(.plain)
