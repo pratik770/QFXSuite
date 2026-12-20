@@ -3,6 +3,7 @@ import SwiftUI
 enum AppRoute: Hashable {
     case dashboard(String)
     case analytics
+    case intelligence
     case seatMap(ShowRecord)
 }
 
@@ -52,6 +53,9 @@ struct QFXSuiteApp: App {
                             onOpenAnalytics: {
                                 navPath.append(AppRoute.analytics)
                             },
+                            onOpenIntelligence: {
+                                navPath.append(AppRoute.intelligence)
+                            },
                             onOpenPortArchive: {
                                 showPortModal = true
                             },
@@ -68,6 +72,10 @@ struct QFXSuiteApp: App {
                             navPath.append(AppRoute.seatMap(selectedShow))
                         }
                     case .analytics:
+                        AnalyticsView { selectedShow in
+                            navPath.append(AppRoute.seatMap(selectedShow))
+                        }
+                    case .intelligence:
                         QFXCinemaIntelligenceView()
                     case .seatMap(let showRecord):
                         SeatMapView(show: showRecord)
