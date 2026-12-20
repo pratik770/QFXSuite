@@ -12,6 +12,20 @@ struct QFXCinemaIntelligenceView: View {
 
     @State private var snapshot: BISnapshot = .empty
     @State private var isComputing = false
+    @State private var exportedCSVURL: URL? = nil
+
+    private var availableCities: [String] {
+        let cities = Set(storage.cachedShowsList.map(\.city).filter { !$0.isEmpty })
+        return ["ALL"] + cities.sorted()
+    }
+
+    private var availableBranches: [String] {
+        let pool = selectedCity == "ALL"
+            ? storage.cachedShowsList
+            : storage.cachedShowsList.filter { $0.city == selectedCity }
+        let branches = Set(pool.map(\.cinema).filter { !$0.isEmpty })
+        return ["ALL"] + branches.sorted()
+    }
 
     private var computeKey: String {
         "\(preset.rawValue)|\(customStart)|\(customEnd)|\(selectedCity)|\(selectedBranch)|\(storage.cachedShowsList.count)"
@@ -23,6 +37,10 @@ struct QFXCinemaIntelligenceView: View {
                 // 1. OVERVIEW
                 BIOverviewTab(
                     preset: $preset,
+                    selectedCity: $selectedCity,
+                    selectedBranch: $selectedBranch,
+                    availableCities: availableCities,
+                    availableBranches: availableBranches,
                     kpi: snapshot.kpi,
                     daily: snapshot.daily,
                     movies: snapshot.movies,
@@ -79,6 +97,27 @@ struct QFXCinemaIntelligenceView: View {
         .navigationTitle("QFX Intelligence")
         .navigationBarTitleDisplayMode(.inline)
         .tint(QFXBITheme.accent)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if let url = exportedCSVURL {
+                    ShareLink(item: url) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                } else {
+                    Button {
+                        exportCurrentCSV()
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .disabled(snapshot.shows.isEmpty)
+                }
+            }
+        }
+        .onChange(of: selectedCity) { _, _ in
+            if selectedBranch != "ALL" && !availableBranches.contains(selectedBranch) {
+                selectedBranch = "ALL"
+            }
+        }
         .task(id: computeKey) {
             await reloadSnapshotAsync()
         }
@@ -95,6 +134,7 @@ struct QFXCinemaIntelligenceView: View {
 
     private func reloadSnapshotAsync() async {
         isComputing = true
+        exportedCSVURL = nil
         let all = storage.cachedShowsList
         let p = preset
         let cs = customStart
@@ -115,23 +155,46 @@ struct QFXCinemaIntelligenceView: View {
 
         if !Task.isCancelled {
             snapshot = result
+            exportedCSVURL = QFXBICSVExporter.writeTempCSV(
+                for: result.shows,
+                label: "\(p.rawValue)_\(city)"
+            )
             isComputing = false
         }
+    }
+
+    private func exportCurrentCSV() {
+        exportedCSVURL = QFXBICSVExporter.writeTempCSV(
+            for: snapshot.shows,
+            label: "\(preset.rawValue)_\(selectedCity)"
+        )
     }
 }
 
 // MARK: - 1. Overview Tab
 private struct BIOverviewTab: View {
     @Binding var preset: BIDatePreset
+    @Binding var selectedCity: String
+    @Binding var selectedBranch: String
+    let availableCities: [String]
+    let availableBranches: [String]
     let kpi: BIOverviewKPI
     let daily: [BIDailyPoint]
     let movies: [BIMovieMetric]
     let branches: [BIBranchMetric]
     let onCustomTap: () -> Void
 
+    @State private var selectedChartDate: String? = nil
+
+    private var activePoint: BIDailyPoint? {
+        guard let d = selectedChartDate else { return nil }
+        return daily.first { $0.date == d }
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
+                // Date Preset Pills
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(BIDatePreset.allCases) { p in
@@ -151,6 +214,66 @@ private struct BIOverviewTab: View {
                     }
                 }
 
+                // City & Branch Filter Pills (Phase 3)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        Menu {
+                            ForEach(availableCities, id: \.self) { city in
+                                Button(city == "ALL" ? "All Cities" : city) {
+                                    selectedCity = city
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "mappin.and.ellipse")
+                                Text(selectedCity == "ALL" ? "City: All" : selectedCity)
+                                Image(systemName: "chevron.down").font(.system(size: 9))
+                            }
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundColor(selectedCity == "ALL" ? .primary : .white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(selectedCity == "ALL" ? QFXBITheme.surface : QFXBITheme.accent)
+                            .cornerRadius(8)
+                        }
+
+                        Menu {
+                            ForEach(availableBranches, id: \.self) { branch in
+                                Button(branch == "ALL" ? "All Branches" : branch) {
+                                    selectedBranch = branch
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "building.2")
+                                Text(selectedBranch == "ALL" ? "Branch: All" : selectedBranch)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down").font(.system(size: 9))
+                            }
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundColor(selectedBranch == "ALL" ? .primary : .white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(selectedBranch == "ALL" ? QFXBITheme.surface : Color.indigo)
+                            .cornerRadius(8)
+                        }
+
+                        if selectedCity != "ALL" || selectedBranch != "ALL" {
+                            Button("Reset") {
+                                selectedCity = "ALL"
+                                selectedBranch = "ALL"
+                            }
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundColor(QFXBITheme.warning)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(QFXBITheme.surface)
+                            .cornerRadius(8)
+                        }
+                    }
+                }
+
+                // KPI Cards
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                     BIKPICard(title: "Total Gross", value: QFXBITheme.fmtNPR(kpi.totalGross, compact: true), subtitle: "Net: \(QFXBITheme.fmtNPR(kpi.totalNet, compact: true))", accentColor: QFXBITheme.positive)
                     BIKPICard(title: "Tickets Sold", value: QFXBITheme.fmtInt(kpi.totalSold), subtitle: "Cap: \(QFXBITheme.fmtInt(kpi.totalCapacity))", accentColor: QFXBITheme.accent)
@@ -163,6 +286,45 @@ private struct BIOverviewTab: View {
                     )
                 }
 
+                // BO vs. Online Channel Split (Phase 3)
+                BISectionCard(title: "BO vs. Online Channel Split", subtitle: "Walk-in Box Office vs Online ticket share") {
+                    VStack(spacing: 8) {
+                        GeometryReader { geo in
+                            let boWidth = geo.size.width * CGFloat(max(0, min(1, kpi.boSharePct / 100.0)))
+                            HStack(spacing: 0) {
+                                Rectangle()
+                                    .fill(Color.orange)
+                                    .frame(width: boWidth)
+                                Rectangle()
+                                    .fill(QFXBITheme.accent)
+                            }
+                            .cornerRadius(6)
+                        }
+                        .frame(height: 12)
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Box Office: \(QFXBITheme.fmtPct(kpi.boSharePct))")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(.orange)
+                                Text("\(QFXBITheme.fmtInt(kpi.boSold)) tix")
+                                    .font(.caption2.monospaced())
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text("Online: \(QFXBITheme.fmtPct(kpi.onlSharePct))")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(QFXBITheme.accent)
+                                Text("\(QFXBITheme.fmtInt(kpi.onlSold)) tix")
+                                    .font(.caption2.monospaced())
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                // Highlights
                 if let bm = kpi.bestMovie {
                     BISectionCard(title: "Highlights") {
                         VStack(spacing: 6) {
@@ -178,17 +340,48 @@ private struct BIOverviewTab: View {
                     }
                 }
 
-                BISectionCard(title: "Daily Gross & Net Trend") {
-                    Chart(daily) { pt in
-                        LineMark(x: .value("Date", pt.date), y: .value("Gross", pt.gross))
-                            .foregroundStyle(QFXBITheme.positive)
-                        LineMark(x: .value("Date", pt.date), y: .value("Net", pt.net))
-                            .foregroundStyle(QFXBITheme.accent)
+                // Interactive Daily Gross & Net Trend (Phase 3 Tooltip)
+                BISectionCard(title: "Daily Gross & Net Trend", subtitle: "Tap or drag across chart to inspect a date") {
+                    VStack(spacing: 8) {
+                        if let pt = activePoint {
+                            HStack {
+                                Text(pt.date)
+                                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                Spacer()
+                                Text("Gross \(QFXBITheme.fmtNPR(pt.gross, compact: true))")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(QFXBITheme.positive)
+                                Text("• \(QFXBITheme.fmtInt(pt.sold)) tix • \(pt.shows) sh")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(QFXBITheme.surfaceElevated)
+                            .cornerRadius(8)
+                        }
+
+                        Chart(daily) { pt in
+                            LineMark(x: .value("Date", pt.date), y: .value("Gross", pt.gross))
+                                .foregroundStyle(QFXBITheme.positive)
+                            LineMark(x: .value("Date", pt.date), y: .value("Net", pt.net))
+                                .foregroundStyle(QFXBITheme.accent)
+                            if let selected = selectedChartDate, selected == pt.date {
+                                RuleMark(x: .value("Selected", selected))
+                                    .foregroundStyle(Color.white.opacity(0.4))
+                                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                                PointMark(x: .value("Date", pt.date), y: .value("Gross", pt.gross))
+                                    .foregroundStyle(QFXBITheme.positive)
+                                    .symbolSize(60)
+                            }
+                        }
+                        .frame(height: 190)
+                        .chartXAxis(.hidden)
+                        .chartXSelection(value: $selectedChartDate)
                     }
-                    .frame(height: 180)
-                    .chartXAxis(.hidden)
                 }
 
+                // Weekday vs Weekend
                 BISectionCard(title: "Weekday vs Weekend (Fri–Sat)") {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading) {
@@ -205,6 +398,7 @@ private struct BIOverviewTab: View {
                     }
                 }
 
+                // Top 10 Movies
                 BISectionCard(title: "Top 10 Movies by Gross") {
                     ForEach(Array(movies.prefix(10).enumerated()), id: \.element.id) { idx, m in
                         HStack {
@@ -288,7 +482,7 @@ private struct BIMoviesTab: View {
                         Spacer()
                         Text(QFXBITheme.fmtNPR(m.totalGross, compact: true)).font(.system(size: 12.5, weight: .bold, design: .monospaced)).foregroundColor(QFXBITheme.positive)
                     }
-                    Text("\(m.activeDays)d • Occ \(QFXBITheme.fmtPct(m.occupancy)) • ATP \(QFXBITheme.fmtNPR(m.atp)) • \(m.classification)")
+                    Text("\(m.activeDays)d • Occ \(QFXBITheme.fmtPct(m.occupancy)) • ATP \(QFXBITheme.fmtNPR(m.atp)) • ONL \(Int(m.onlSharePct.rounded()))% • \(m.classification)")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -422,7 +616,9 @@ private struct BIBranchesTab: View {
                 Text("\(b.city) • \(b.screenCount) screens • Occ \(QFXBITheme.fmtPct(b.occupancy)) • Rev/Screen \(QFXBITheme.fmtNPR(b.revPerScreen, compact: true))")
                     .font(.caption)
                     .foregroundColor(.secondary)
-                Text("Top: \(b.topMovie)").font(.caption2).foregroundColor(QFXBITheme.accent)
+                Text("BO \(Int(b.boSharePct.rounded()))% / ONL \(Int(b.onlSharePct.rounded()))% • Top: \(b.topMovie)")
+                    .font(.caption2)
+                    .foregroundColor(QFXBITheme.accent)
             }
         }
     }
