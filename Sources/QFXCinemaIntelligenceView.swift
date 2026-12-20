@@ -84,6 +84,20 @@ private struct BIChannelMovieRow: Identifiable {
     }
 }
 
+private struct BIScreenEfficiencyRow: Identifiable {
+    var id: String { "\(branch)|\(hall)" }
+    let branch: String
+    let hall: String
+    let shows: Int
+    let sold: Int
+    let capacity: Int
+    let gross: Double
+
+    var occupancy: Double { capacity > 0 ? (Double(sold) / Double(capacity)) * 100.0 : 0 }
+    var revPAS: Double { capacity > 0 ? gross / Double(capacity) : 0 }
+    var revPerShow: Double { shows > 0 ? gross / Double(shows) : 0 }
+}
+
 private func aggregateDailyPoints(_ daily: [BIDailyPoint], by granularity: BIChartGranularity) -> [BIAggregatedPoint] {
     if granularity == .daily {
         return daily.map {
@@ -207,8 +221,21 @@ struct QFXCinemaIntelligenceView: View {
                 BIShowtimeTab(shows: snapshot.shows)
                     .tabItem { Label("Showtimes", systemImage: "clock.fill") }
 
-                // 5. MORE (Channels, Branches, Market Intelligence, Data Explorer)
+                // 5. MORE (Revenue & Seasonality, Channels, Branches, Market Intel, Data Explorer)
                 List {
+                    NavigationLink {
+                        BIRevenueIntelTab(
+                            shows: snapshot.shows,
+                            daily: snapshot.daily,
+                            movies: snapshot.movies,
+                            branches: snapshot.branches,
+                            kpi: snapshot.kpi
+                        )
+                        .navigationTitle("Revenue & Seasonality")
+                    } label: {
+                        Label("Revenue & Seasonality (RevPAS)", systemImage: "chart.pie.fill")
+                    }
+
                     NavigationLink {
                         BIChannelIntelTab(shows: snapshot.shows, kpi: snapshot.kpi)
                             .navigationTitle("Sales Channels")
@@ -1174,7 +1201,105 @@ private struct BIShowtimeTab: View {
     }
 }
 
-// MARK: - 5. Sales Channel Intelligence (Subphase 3D)
+// MARK: - 5. Revenue & Seasonality (Subphase 3E)
+private struct BIRevenueIntelTab: View {
+    let shows: [ShowRecord]
+    let daily: [BIDailyPoint]
+    let movies: [BIMovieMetric]
+    let branches: [BIBranchMetric]
+    let kpi: BIOverviewKPI
+
+    private var monthlyPoints: [BIAggregatedPoint] {
+        aggregateDailyPoints(daily, by: .monthly)
+    }
+
+    private var topScreens: [BIScreenEfficiencyRow] {
+        let deduped = QFXPricingAudit.deduplicate(shows).filter { $0.capacity > 0 }
+        let grouped = Dictionary(grouping: deduped) { "\($0.cinema)|\($0.hall)" }
+        return grouped.compactMap { _, list in
+            guard let first = list.first else { return nil }
+            return BIScreenEfficiencyRow(
+                branch: first.cinema,
+                hall: first.hall,
+                shows: list.count,
+                sold: list.reduce(0) { $0 + $1.sold },
+                capacity: list.reduce(0) { $0 + $1.capacity },
+                gross: list.reduce(0) { $0 + max(0, $1.gross_npr) }
+            )
+        }.sorted { $0.revPAS > $1.revPAS }
+    }
+
+    private func shareOfTop(_ n: Int) -> Double {
+        let total = max(1, kpi.totalGross)
+        let topSum = movies.prefix(n).reduce(0) { $0 + $1.totalGross }
+        return (topSum / total) * 100.0
+    }
+
+    var body: some View {
+        let top5 = shareOfTop(5)
+        let top10 = shareOfTop(10)
+        let top20 = shareOfTop(20)
+
+        ScrollView {
+            VStack(spacing: 12) {
+                BISectionCard(title: "Revenue Concentration (Pareto)", subtitle: "Share of total box office held by top titles") {
+                    VStack(spacing: 10) {
+                        concRow(label: "Top 5 Movies", pct: top5, color: QFXBITheme.positive)
+                        concRow(label: "Top 10 Movies", pct: top10, color: QFXBITheme.accent)
+                        concRow(label: "Top 20 Movies", pct: top20, color: .purple)
+                    }
+                }
+
+                BISectionCard(title: "Monthly Revenue Trend", subtitle: "Aggregated Gross by month (yyyy-MM)") {
+                    Chart(monthlyPoints) { pt in
+                        BarMark(x: .value("Month", pt.label), y: .value("Gross", pt.gross))
+                            .foregroundStyle(QFXBITheme.accent)
+                    }
+                    .frame(height: 180)
+                }
+
+                BISectionCard(title: "Top Screens by RevPAS", subtitle: "Revenue per Available Seat (actual hall capacity)") {
+                    ForEach(topScreens.prefix(12)) { sc in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("\(sc.branch) — \(sc.hall)").font(.system(size: 12, weight: .bold)).lineLimit(1)
+                                Text("\(sc.shows) shows • Occ \(QFXBITheme.fmtPct(sc.occupancy)) • Rev/Sh \(QFXBITheme.fmtNPR(sc.revPerShow, compact: true))")
+                                    .font(.caption2).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Text(QFXBITheme.fmtNPR(sc.revPAS))
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .foregroundColor(QFXBITheme.positive)
+                        }
+                    }
+                }
+            }
+            .padding(12)
+        }
+        .background(QFXBITheme.canvas)
+    }
+
+    @ViewBuilder
+    private func concRow(label: String, pct: Double, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(label).font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text(QFXBITheme.fmtPct(pct)).font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundColor(color)
+            }
+            GeometryReader { geo in
+                let w = geo.size.width * CGFloat(max(0, min(1, pct / 100.0)))
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 4).fill(QFXBITheme.surfaceElevated)
+                    RoundedRectangle(cornerRadius: 4).fill(color).frame(width: w)
+                }
+            }
+            .frame(height: 8)
+        }
+    }
+}
+
+// MARK: - 6. Sales Channel Intelligence (Subphase 3D)
 private struct BIChannelIntelTab: View {
     let shows: [ShowRecord]
     let kpi: BIOverviewKPI
@@ -1258,7 +1383,7 @@ private struct BIChannelIntelTab: View {
     }
 }
 
-// MARK: - 6. Cinema & Branches
+// MARK: - 7. Cinema & Branches
 private struct BIBranchesTab: View {
     let branches: [BIBranchMetric]
 
@@ -1281,7 +1406,7 @@ private struct BIBranchesTab: View {
     }
 }
 
-// MARK: - 7. Market Intelligence (Bubble Scatter)
+// MARK: - 8. Market Intelligence (Bubble Scatter)
 private struct BIMarketIntelTab: View {
     let movies: [BIMovieMetric]
 
@@ -1318,7 +1443,7 @@ private struct BIMarketIntelTab: View {
     }
 }
 
-// MARK: - 8. Paginated Data Explorer
+// MARK: - 9. Paginated Data Explorer
 private struct BIDataExplorerTab: View {
     let shows: [ShowRecord]
     @State private var query = ""
