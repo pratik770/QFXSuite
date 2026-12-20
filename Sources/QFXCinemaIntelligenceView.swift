@@ -221,8 +221,19 @@ struct QFXCinemaIntelligenceView: View {
                 BIShowtimeTab(shows: snapshot.shows)
                     .tabItem { Label("Showtimes", systemImage: "clock.fill") }
 
-                // 5. MORE (Revenue & Seasonality, Channels, Branches, Market Intel, Data Explorer)
+                // 5. MORE (IndraDev Benchmark, Revenue & Seasonality, Channels, Branches, Market Intel, Data Explorer)
                 List {
+                    NavigationLink {
+                        BIIndraDevBenchmarkTab(
+                            shows: snapshot.shows,
+                            branches: snapshot.branches,
+                            kpi: snapshot.kpi
+                        )
+                        .navigationTitle("IndraDev Benchmark")
+                    } label: {
+                        Label("IndraDev Benchmark Simulator", systemImage: "slider.horizontal.below.rectangle")
+                    }
+
                     NavigationLink {
                         BIRevenueIntelTab(
                             shows: snapshot.shows,
@@ -1201,7 +1212,127 @@ private struct BIShowtimeTab: View {
     }
 }
 
-// MARK: - 5. Revenue & Seasonality (Subphase 3E)
+// MARK: - 5. IndraDev Benchmark Simulator (Subphase 3F)
+private struct BIIndraDevBenchmarkTab: View {
+    let shows: [ShowRecord]
+    let branches: [BIBranchMetric]
+    let kpi: BIOverviewKPI
+
+    @State private var indraSeats: Double = 320
+    @State private var indraShowsPerDay: Double = 4
+    @State private var indraATP: Double = 350
+    @State private var benchmarkBranch: String = "ALL"
+
+    private var benchmarkStats: (label: String, occ: Double, revPAS: Double, atp: Double) {
+        if benchmarkBranch == "ALL" {
+            return ("All Filtered QFX", kpi.avgOccupancy, kpi.revPerAvailableSeat, kpi.avgTicketPrice)
+        }
+        if let b = branches.first(where: { $0.branch == benchmarkBranch }) {
+            let bShows = QFXPricingAudit.deduplicate(shows).filter { $0.cinema == b.branch && $0.capacity > 0 }
+            let cap = bShows.reduce(0) { $0 + $1.capacity }
+            let gross = bShows.reduce(0) { $0 + max(0, $1.gross_npr) }
+            let sold = bShows.reduce(0) { $0 + $1.sold }
+            let revPAS = cap > 0 ? gross / Double(cap) : 0
+            let atp = sold > 0 && gross > 0 ? gross / Double(sold) : kpi.avgTicketPrice
+            return (b.branch, b.occupancy, revPAS, atp)
+        }
+        return ("All Filtered QFX", kpi.avgOccupancy, kpi.revPerAvailableSeat, kpi.avgTicketPrice)
+    }
+
+    var body: some View {
+        let bm = benchmarkStats
+        let dailyCap = indraSeats * indraShowsPerDay
+        let parityOcc = max(5, min(100, bm.occ))
+        let consOcc = max(5, parityOcc - 10)
+        let outOcc = min(100, parityOcc + 10)
+
+        let parityDailyGross = dailyCap * (parityOcc / 100.0) * indraATP
+        let consDailyGross = dailyCap * (consOcc / 100.0) * indraATP
+        let outDailyGross = dailyCap * (outOcc / 100.0) * indraATP
+        let indraRevPAS = (parityOcc / 100.0) * indraATP
+
+        ScrollView {
+            VStack(spacing: 12) {
+                BISectionCard(title: "IndraDev Cinema Parameters", subtitle: "Adjust capacity, daily shows, and target ATP") {
+                    VStack(spacing: 10) {
+                        HStack {
+                            Text("Benchmark Baseline")
+                                .font(.caption.bold())
+                            Spacer()
+                            Picker("Branch", selection: $benchmarkBranch) {
+                                Text("All Filtered QFX").tag("ALL")
+                                ForEach(branches) { b in
+                                    Text(b.branch).tag(b.branch)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack { Text("Total Seats"); Spacer(); Text("\(Int(indraSeats)) seats").bold().monospaced() }
+                                .font(.caption)
+                            Slider(value: $indraSeats, in: 100...600, step: 10)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack { Text("Shows / Day"); Spacer(); Text("\(Int(indraShowsPerDay)) shows").bold().monospaced() }
+                                .font(.caption)
+                            Slider(value: $indraShowsPerDay, in: 1...8, step: 1)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack { Text("Target ATP"); Spacer(); Text(QFXBITheme.fmtNPR(indraATP)).bold().monospaced() }
+                                .font(.caption)
+                            Slider(value: $indraATP, in: 150...800, step: 10)
+                        }
+                    }
+                }
+
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    BIKPICard(title: "QFX Benchmark Occ", value: QFXBITheme.fmtPct(bm.occ), subtitle: bm.label, accentColor: QFXBITheme.accent)
+                    BIKPICard(title: "IndraDev RevPAS (Parity)", value: QFXBITheme.fmtNPR(indraRevPAS), subtitle: "QFX: \(QFXBITheme.fmtNPR(bm.revPAS))", accentColor: indraRevPAS >= bm.revPAS ? QFXBITheme.positive : QFXBITheme.warning)
+                }
+
+                BISectionCard(title: "Projected Box Office Scenarios", subtitle: "Based on \(Int(dailyCap)) daily available seats") {
+                    VStack(spacing: 8) {
+                        scenarioRow(label: "Conservative (\(Int(consOcc))% Occ)", daily: consDailyGross, color: .orange)
+                        scenarioRow(label: "Parity (\(Int(parityOcc))% Occ)", daily: parityDailyGross, color: QFXBITheme.accent)
+                        scenarioRow(label: "Outperform (\(Int(outOcc))% Occ)", daily: outDailyGross, color: QFXBITheme.positive)
+                    }
+                }
+
+                BISectionCard(title: "RevPAS Comparison") {
+                    Chart {
+                        BarMark(x: .value("Entity", bm.label), y: .value("RevPAS", bm.revPAS))
+                            .foregroundStyle(QFXBITheme.accent)
+                        BarMark(x: .value("Entity", "IndraDev (Parity)"), y: .value("RevPAS", indraRevPAS))
+                            .foregroundStyle(QFXBITheme.positive)
+                    }
+                    .frame(height: 160)
+                }
+            }
+            .padding(12)
+        }
+        .background(QFXBITheme.canvas)
+    }
+
+    @ViewBuilder
+    private func scenarioRow(label: String, daily: Double, color: Color) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(label).font(.system(size: 12, weight: .bold)).foregroundColor(color)
+                Text("Weekly: \(QFXBITheme.fmtNPR(daily * 7, compact: true)) • Monthly: \(QFXBITheme.fmtNPR(daily * 30, compact: true))")
+                    .font(.caption2.monospaced()).foregroundColor(.secondary)
+            }
+            Spacer()
+            Text(QFXBITheme.fmtNPR(daily, compact: true) + "/d")
+                .font(.system(size: 12, weight: .bold, design: .monospaced))
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+// MARK: - 6. Revenue & Seasonality (Subphase 3E)
 private struct BIRevenueIntelTab: View {
     let shows: [ShowRecord]
     let daily: [BIDailyPoint]
@@ -1299,7 +1430,7 @@ private struct BIRevenueIntelTab: View {
     }
 }
 
-// MARK: - 6. Sales Channel Intelligence (Subphase 3D)
+// MARK: - 7. Sales Channel Intelligence (Subphase 3D)
 private struct BIChannelIntelTab: View {
     let shows: [ShowRecord]
     let kpi: BIOverviewKPI
@@ -1383,7 +1514,7 @@ private struct BIChannelIntelTab: View {
     }
 }
 
-// MARK: - 7. Cinema & Branches
+// MARK: - 8. Cinema & Branches
 private struct BIBranchesTab: View {
     let branches: [BIBranchMetric]
 
@@ -1406,7 +1537,7 @@ private struct BIBranchesTab: View {
     }
 }
 
-// MARK: - 8. Market Intelligence (Bubble Scatter)
+// MARK: - 9. Market Intelligence (Bubble Scatter)
 private struct BIMarketIntelTab: View {
     let movies: [BIMovieMetric]
 
@@ -1443,7 +1574,7 @@ private struct BIMarketIntelTab: View {
     }
 }
 
-// MARK: - 9. Paginated Data Explorer
+// MARK: - 10. Paginated Data Explorer
 private struct BIDataExplorerTab: View {
     let shows: [ShowRecord]
     @State private var query = ""
