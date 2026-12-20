@@ -26,72 +26,55 @@ struct QFXCinemaIntelligenceView: View {
 
         TabView {
             // 1. OVERVIEW
-            NavigationStack {
-                BIOverviewTab(
-                    preset: $preset,
-                    kpi: kpi,
-                    daily: daily,
-                    movies: movies,
-                    branches: branches,
-                    onCustomTap: { showCustomDates = true }
-                )
-                .navigationTitle("QFX Intelligence")
-                .navigationBarTitleDisplayMode(.inline)
-            }
+            BIOverviewTab(
+                preset: $preset,
+                kpi: kpi,
+                daily: daily,
+                movies: movies,
+                branches: branches,
+                onCustomTap: { showCustomDates = true }
+            )
             .tabItem { Label("Overview", systemImage: "chart.xyaxis.line") }
 
             // 2. BOX OFFICE & COMPARISON
-            NavigationStack {
-                BIBoxOfficeTab(shows: shows, movies: movies)
-                    .navigationTitle("Box Office")
-                    .navigationBarTitleDisplayMode(.inline)
-            }
-            .tabItem { Label("Box Office", systemImage: "banknote") }
+            BIBoxOfficeTab(shows: shows, movies: movies)
+                .tabItem { Label("Box Office", systemImage: "banknote") }
 
             // 3. MOVIES & LIFECYCLE
-            NavigationStack {
-                BIMoviesTab(movies: movies, allShows: shows)
-                    .navigationTitle("Movies")
-                    .navigationBarTitleDisplayMode(.inline)
-            }
-            .tabItem { Label("Movies", systemImage: "film") }
+            BIMoviesTab(movies: movies, allShows: shows)
+                .tabItem { Label("Movies", systemImage: "film") }
 
             // 4. SHOWTIME ANALYTICS HEATMAP
-            NavigationStack {
-                BIShowtimeTab(shows: shows)
-                    .navigationTitle("Showtimes")
-                    .navigationBarTitleDisplayMode(.inline)
-            }
-            .tabItem { Label("Showtimes", systemImage: "clock.fill") }
+            BIShowtimeTab(shows: shows)
+                .tabItem { Label("Showtimes", systemImage: "clock.fill") }
 
             // 5. MORE (Branches, Market Intelligence, Data Explorer)
-            NavigationStack {
-                List {
-                    NavigationLink {
-                        BIBranchesTab(branches: branches)
-                            .navigationTitle("Cinema & Branches")
-                    } label: {
-                        Label("Cinema & Branches", systemImage: "building.2.fill")
-                    }
-
-                    NavigationLink {
-                        BIMarketIntelTab(movies: movies)
-                            .navigationTitle("Market Intelligence")
-                    } label: {
-                        Label("Market Intelligence", systemImage: "sparkles.rectangle.stack")
-                    }
-
-                    NavigationLink {
-                        BIDataExplorerTab(shows: shows)
-                            .navigationTitle("Data Explorer")
-                    } label: {
-                        Label("Data Explorer", systemImage: "tablecells")
-                    }
+            List {
+                NavigationLink {
+                    BIBranchesTab(branches: branches)
+                        .navigationTitle("Cinema & Branches")
+                } label: {
+                    Label("Cinema & Branches", systemImage: "building.2.fill")
                 }
-                .navigationTitle("More")
+
+                NavigationLink {
+                    BIMarketIntelTab(movies: movies)
+                        .navigationTitle("Market Intelligence")
+                } label: {
+                    Label("Market Intelligence", systemImage: "sparkles.rectangle.stack")
+                }
+
+                NavigationLink {
+                    BIDataExplorerTab(shows: shows)
+                        .navigationTitle("Data Explorer")
+                } label: {
+                    Label("Data Explorer", systemImage: "tablecells")
+                }
             }
             .tabItem { Label("More", systemImage: "ellipsis.circle") }
         }
+        .navigationTitle("QFX Intelligence")
+        .navigationBarTitleDisplayMode(.inline)
         .tint(QFXBITheme.accent)
         .sheet(isPresented: $showCustomDates) {
             AnalyticsCustomRangeSheet(
