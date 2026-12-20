@@ -1,26 +1,163 @@
 import Foundation
-import SwiftUI
 
-// MARK: - Date Presets (BI Platform)
-enum BIDatePreset: String, CaseIterable, Identifiable {
-    case today = "Today"
-    case yesterday = "Yesterday"
+// MARK: - Pricing Accuracy Classification (Phase 2)
+enum ShowPricingState: String, Sendable {
+    case validPriced       // sold > 0 && gross > 0 (included in ATP)
+    case zeroSold          // sold == 0 && capacity > 0
+    case pricePending      // sold > 0 && gross <= 0 (excluded from ATP; seats preserved)
+    case freeOrComp        // explicit free/comp marker && sold > 0 && gross <= 0
+    case cancelledOrInvalid // capacity <= 0
+}
+
+enum QFXPricingAudit {
+    static func classify(_ show: ShowRecord) -> ShowPricingState {
+        if show.capacity <= 0 {
+            return .cancelledOrInvalid
+        }
+        if show.sold <= 0 {
+            return .zeroSold
+        }
+        if show.gross_npr > 0 {
+            return .validPriced
+        }
+        let meta = (show.ticket_prices + " " + show.channel_breakdown).uppercased()
+        if meta.contains("FREE") || meta.contains("COMP") || meta.contains("COMPLIMENTARY") {
+            return .freeOrComp
+        }
+        return .pricePending
+    }
+
+    /// Deduplicates shows by `ss_id`, keeping the highest-fidelity record.
+    static func deduplicate(_ shows: [ShowRecord]) -> [ShowRecord] {
+        var map: [String: ShowRecord] = [:]
+        map.reserveCapacity(shows.count)
+        for show in shows {
+            let key = show.ss_id.isEmpty ? show.id : show.ss_id
+            guard let existing = map[key] else {
+                map[key] = show
+                continue
+            }
+            if show.has_seat_snapshot && !existing.has_seat_snapshot {
+                map[key] = show
+            } else if show.has_seat_snapshot == existing.has_seat_snapshot {
+                if show.gross_npr > existing.gross_npr {
+                    map[key] = show
+                } else if show.gross_npr == existing.gross_npr && show.sold > existing.sold {
+                    map[key] = show
+                }
+            }
+        }
+        return Array(map.values)
+    }
+}
+
+// MARK: - Date Presets
+enum BIDatePreset: String, CaseIterable, Identifiable, Sendable {
     case last7 = "7D"
     case last30 = "30D"
     case last90 = "90D"
-    case last180 = "6M"
-    case last365 = "1Y"
-    case allTime = "All"
+    case ytd = "YTD"
+    case all = "All"
     case custom = "Custom"
 
     var id: String { rawValue }
 }
 
-// MARK: - Optional Movie Metadata (Never overwrites raw scraped data)
-struct BIMovieMetadata: Codable, Equatable {
-    var language: String = "Unassigned" // e.g., Nepali, Hindi, English
-    var industry: String = "Unassigned" // e.g., Nepali, Bollywood, Hollywood
-    var genre: String = "Unassigned"
+// MARK: - BI Result Models
+struct BIOverviewKPI: Sendable {
+    let totalGross: Double
+    let totalNet: Double
+    let totalSold: Int
+    let totalCapacity: Int
+    let totalShows: Int
+    let moviesTracked: Int
+    let avgOccupancy: Double
+    let avgTicketPrice: Double
+    let avgRevenuePerShow: Double
+    let pricePendingShows: Int
+    let pricePendingSold: Int
+    let freeShows: Int
+    let freeTickets: Int
+    let cancelledShows: Int
+    let weekdayGross: Double
+    let weekdayShows: Int
+    let weekendGross: Double
+    let weekendShows: Int
+    let bestMovie: (name: String, gross: Double)?
+    let bestDay: (date: String, gross: Double)?
+    let bestBranch: (name: String, gross: Double)?
+}
+
+struct BIDailyPoint: Identifiable, Sendable {
+    var id: String { date }
+    let date: String
+    let gross: Double
+    let net: Double
+    let sold: Int
+    let capacity: Int
+    let shows: Int
+}
+
+struct BIMovieMetric: Identifiable, Sendable {
+    var id: String { movie }
+    let movie: String
+    let totalGross: Double
+    let totalNet: Double
+    let totalSold: Int
+    let totalCapacity: Int
+    let totalShows: Int
+    let activeDays: Int
+    let occupancy: Double
+    let atp: Double
+    let pricePendingShows: Int
+    let openingDayGross: Double
+    let openingWeekendGross: Double
+    let week1Gross: Double
+    let week2Gross: Double
+    let week3Gross: Double
+    let remainingGross: Double
+    let wowRetentionPct: Double
+    let longevityScore: Double
+    let classification: String
+    let bestShowtime: String
+    let bestDay: String
+}
+
+struct BIBranchMetric: Identifiable, Sendable {
+    var id: String { branch }
+    let branch: String
+    let city: String
+    let screenCount: Int
+    let totalShows: Int
+    let gross: Double
+    let net: Double
+    let sold: Int
+    let capacity: Int
+    let occupancy: Double
+    let atp: Double
+    let revPerScreen: Double
+    let topMovie: String
+}
+
+struct BICumulativePoint: Identifiable, Sendable {
+    var id: String { "\(movie)|\(dayNumber)" }
+    let movie: String
+    let dayNumber: Int
+    let cumulativeGross: Double
+}
+
+struct BIShowtimeCell: Identifiable, Sendable {
+    var id: String { "\(weekdayIndex)-\(hourBucket)" }
+    let weekdayIndex: Int // 0 = Sun ... 6 = Sat
+    let hourBucket: Int   // 9, 12, 15, 18, 21
+    let showCount: Int
+    let avgOccupancy: Double
+}
+
+struct BIMovieMetadata: Codable, Hashable, Sendable {
+    var language: String = "Unknown"
+    var industry: String = "Unknown"
+    var genre: String = "Unknown"
 }
 
 @MainActor
@@ -48,409 +185,326 @@ final class BIMetadataStore: ObservableObject {
     }
 }
 
-// MARK: - BI Analytics Structs
-struct BIOverviewKPI {
-    let totalGross: Double
-    let totalNet: Double
-    let totalSold: Int
-    let totalCapacity: Int
-    let totalShows: Int
-    let moviesTracked: Int
-    let avgTicketPrice: Double
-    let avgOccupancy: Double
-    let avgRevenuePerShow: Double
-    let pricePendingShows: Int
-    let bestMovie: (name: String, gross: Double)?
-    let bestDay: (date: String, gross: Double)?
-    let bestBranch: (name: String, gross: Double)?
-    let weekdayGross: Double
-    let weekendGross: Double
-    let weekdayShows: Int
-    let weekendShows: Int
+// MARK: - BI Snapshot Payload (Computed Off Main Thread)
+struct BISnapshot: Sendable {
+    let shows: [ShowRecord]
+    let kpi: BIOverviewKPI
+    let daily: [BIDailyPoint]
+    let movies: [BIMovieMetric]
+    let branches: [BIBranchMetric]
+
+    static let empty = BISnapshot(
+        shows: [],
+        kpi: BIOverviewKPI(
+            totalGross: 0, totalNet: 0, totalSold: 0, totalCapacity: 0, totalShows: 0,
+            moviesTracked: 0, avgOccupancy: 0, avgTicketPrice: 0, avgRevenuePerShow: 0,
+            pricePendingShows: 0, pricePendingSold: 0, freeShows: 0, freeTickets: 0, cancelledShows: 0,
+            weekdayGross: 0, weekdayShows: 0, weekendGross: 0, weekendShows: 0,
+            bestMovie: nil, bestDay: nil, bestBranch: nil
+        ),
+        daily: [], movies: [], branches: []
+    )
 }
 
-struct BIDailyPoint: Identifiable {
-    var id: String { date }
-    let date: String
-    let gross: Double
-    let net: Double
-    let sold: Int
-    let capacity: Int
-    let shows: Int
-    var occupancy: Double { capacity > 0 ? (Double(sold) / Double(capacity)) * 100.0 : 0 }
-}
-
-struct BIMovieMetric: Identifiable {
-    var id: String { movie }
-    let movie: String
-    let releaseDate: String
-    let lastDate: String
-    let activeDays: Int
-    let totalGross: Double
-    let totalNet: Double
-    let totalSold: Int
-    let totalCapacity: Int
-    let totalShows: Int
-    let pricedShows: Int
-    let pricedSold: Int
-    let pricedGross: Double
-    let openingDayGross: Double
-    let openingWeekendGross: Double
-    let week1Gross: Double
-    let week2Gross: Double
-    let week3Gross: Double
-    let remainingGross: Double
-    let bestDay: String
-    let bestDayGross: Double
-    let bestShowtime: String
-    let longevityScore: Double // 0–100 based on active days & Week 2+ retention
-
-    var occupancy: Double { totalCapacity > 0 ? (Double(totalSold) / Double(totalCapacity)) * 100.0 : 0 }
-    var atp: Double { pricedSold > 0 ? pricedGross / Double(pricedSold) : 0 }
-    var revPerShow: Double { pricedShows > 0 ? pricedGross / Double(pricedShows) : 0 }
-    var revPerSeat: Double { totalCapacity > 0 ? totalGross / Double(totalCapacity) : 0 }
-    var wowRetentionPct: Double { week1Gross > 0 ? (week2Gross / week1Gross) * 100.0 : 0 }
-    var classification: String {
-        if activeDays >= 14 && wowRetentionPct >= 45 { return "Long-Runner" }
-        if activeDays >= 4 && wowRetentionPct < 25 { return "Front-Loaded" }
-        return "Steady"
-    }
-}
-
-struct BICumulativeDayPoint: Identifiable {
-    var id: String { "\(movie)|\(dayNumber)" }
-    let movie: String
-    let dayNumber: Int // 1 = Release Day, 2 = Day 2, ...
-    let cumulativeGross: Double
-    let dailyGross: Double
-}
-
-struct BIHeatmapCell: Identifiable {
-    var id: String { "\(weekdayIndex)|\(hourBucket)" }
-    let weekdayIndex: Int // 0 = Sun ... 6 = Sat
-    let weekdayLabel: String
-    let hourBucket: Int   // e.g., 9, 12, 15, 18, 21
-    let bucketLabel: String
-    let avgOccupancy: Double
-    let avgGrossPerShow: Double
-    let avgTicketsPerShow: Double
-    let showCount: Int
-}
-
-struct BIBranchMetric: Identifiable {
-    var id: String { branch }
-    let branch: String
-    let city: String
-    let gross: Double
-    let net: Double
-    let sold: Int
-    let capacity: Int
-    let shows: Int
-    let screenCount: Int
-    let topMovie: String
-
-    var occupancy: Double { capacity > 0 ? (Double(sold) / Double(capacity)) * 100.0 : 0 }
-    var revPerShow: Double { shows > 0 ? gross / Double(shows) : 0 }
-    var revPerScreen: Double { screenCount > 0 ? gross / Double(screenCount) : 0 }
-}
-
-// MARK: - Pure Analytics Calculator
+// MARK: - Pure Sendable Analytics Engine (Thread-Safe)
 enum QFXBIEngine {
-    private static let ymd: DateFormatter = {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM-dd"
-        return df
-    }()
-
-    static func isPricePending(_ s: ShowRecord) -> Bool {
-        s.sold > 0 && s.gross_npr == 0
-    }
-
-    static func weekdayIndex(_ dateStr: String) -> Int {
-        guard let d = ymd.date(from: dateStr) else { return 0 }
-        return Calendar.current.component(.weekday, from: d) - 1 // 0=Sun..6=Sat
-    }
-
-    static func isWeekend(_ dateStr: String) -> Bool {
-        let wd = weekdayIndex(dateStr)
-        // Nepal cinema weekend: Friday (5) & Saturday (6)
-        return wd == 5 || wd == 6
+    static func isPricePending(_ show: ShowRecord) -> Bool {
+        QFXPricingAudit.classify(show) == .pricePending
     }
 
     static func filterByDate(_ shows: [ShowRecord], preset: BIDatePreset, customStart: String, customEnd: String) -> [ShowRecord] {
-        let today = QFXHelpers.todayString()
-        guard let todayDate = ymd.date(from: today) else { return shows }
+        let deduped = QFXPricingAudit.deduplicate(shows)
+        guard !deduped.isEmpty else { return [] }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
         let cal = Calendar.current
+        let today = Date()
 
         switch preset {
-        case .allTime:
-            return shows
-        case .today:
-            return shows.filter { $0.date == today }
-        case .yesterday:
-            let yDate = cal.date(byAdding: .day, value: -1, to: todayDate)!
-            let yStr = ymd.string(from: yDate)
-            return shows.filter { $0.date == yStr }
-        case .last7:
-            let start = ymd.string(from: cal.date(byAdding: .day, value: -6, to: todayDate)!)
-            return shows.filter { $0.date >= start && $0.date <= today }
-        case .last30:
-            let start = ymd.string(from: cal.date(byAdding: .day, value: -29, to: todayDate)!)
-            return shows.filter { $0.date >= start && $0.date <= today }
-        case .last90:
-            let start = ymd.string(from: cal.date(byAdding: .day, value: -89, to: todayDate)!)
-            return shows.filter { $0.date >= start && $0.date <= today }
-        case .last180:
-            let start = ymd.string(from: cal.date(byAdding: .day, value: -179, to: todayDate)!)
-            return shows.filter { $0.date >= start && $0.date <= today }
-        case .last365:
-            let start = ymd.string(from: cal.date(byAdding: .day, value: -364, to: todayDate)!)
-            return shows.filter { $0.date >= start && $0.date <= today }
+        case .all:
+            return deduped
         case .custom:
-            let low = min(customStart, customEnd)
-            let high = max(customStart, customEnd)
-            return shows.filter { $0.date >= low && $0.date <= high }
+            let lo = min(customStart, customEnd)
+            let hi = max(customStart, customEnd)
+            return deduped.filter { $0.date >= lo && $0.date <= hi }
+        case .last7:
+            let cutoff = df.string(from: cal.date(byAdding: .day, value: -6, to: today) ?? today)
+            return deduped.filter { $0.date >= cutoff }
+        case .last30:
+            let cutoff = df.string(from: cal.date(byAdding: .day, value: -29, to: today) ?? today)
+            return deduped.filter { $0.date >= cutoff }
+        case .last90:
+            let cutoff = df.string(from: cal.date(byAdding: .day, value: -89, to: today) ?? today)
+            return deduped.filter { $0.date >= cutoff }
+        case .ytd:
+            let year = cal.component(.year, from: today)
+            let start = String(format: "%04d-01-01", year)
+            return deduped.filter { $0.date >= start }
         }
     }
 
-    static func computeOverview(_ shows: [ShowRecord]) -> BIOverviewKPI {
-        var gross = 0.0, net = 0.0
-        var sold = 0, cap = 0, pending = 0
-        var pricedGross = 0.0, pricedSold = 0, pricedShows = 0
-        var wdGross = 0.0, weGross = 0.0, wdShows = 0, weShows = 0
+    static func computeSnapshot(
+        allShows: [ShowRecord],
+        preset: BIDatePreset,
+        customStart: String,
+        customEnd: String,
+        city: String,
+        branch: String
+    ) -> BISnapshot {
+        var list = filterByDate(allShows, preset: preset, customStart: customStart, customEnd: customEnd)
+        if city != "ALL" { list = list.filter { $0.city == city } }
+        if branch != "ALL" { list = list.filter { $0.cinema == branch } }
 
-        var movieGross: [String: Double] = [:]
-        var dayGross: [String: Double] = [:]
-        var branchGross: [String: Double] = [:]
+        let kpi = computeOverview(list)
+        let daily = computeDailySeries(list)
+        let movies = computeMovieMetrics(list)
+        let branches = computeBranchMetrics(list)
+        return BISnapshot(shows: list, kpi: kpi, daily: daily, movies: movies, branches: branches)
+    }
+
+    static func computeOverview(_ rawShows: [ShowRecord]) -> BIOverviewKPI {
+        let shows = QFXPricingAudit.deduplicate(rawShows)
+        var totalGross = 0.0, totalNet = 0.0
+        var totalSold = 0, totalCap = 0
+        var pricedGross = 0.0, pricedSold = 0
+        var pendingShows = 0, pendingSold = 0
+        var freeShows = 0, freeTickets = 0
+        var cancelledShows = 0
+        var wdGross = 0.0, wdShows = 0, weGross = 0.0, weShows = 0
+        var byMovie: [String: Double] = [:]
+        var byDay: [String: Double] = [:]
+        var byBranch: [String: Double] = [:]
+
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+        let cal = Calendar.current
 
         for s in shows {
-            gross += s.gross_npr
-            net += s.net_npr
-            sold += s.sold
-            cap += s.capacity
-            if isPricePending(s) {
-                pending += 1
-            } else if s.gross_npr > 0 {
+            let state = QFXPricingAudit.classify(s)
+            switch state {
+            case .validPriced:
                 pricedGross += s.gross_npr
                 pricedSold += s.sold
-                pricedShows += 1
+                totalGross += s.gross_npr
+                totalNet += s.net_npr
+                totalSold += s.sold
+                totalCap += s.capacity
+            case .zeroSold:
+                totalCap += s.capacity
+            case .pricePending:
+                pendingShows += 1
+                pendingSold += s.sold
+                totalSold += s.sold
+                totalCap += s.capacity
+            case .freeOrComp:
+                freeShows += 1
+                freeTickets += s.sold
+                totalSold += s.sold
+                totalCap += s.capacity
+            case .cancelledOrInvalid:
+                cancelledShows += 1
             }
 
-            if isWeekend(s.date) {
-                weGross += s.gross_npr; weShows += 1
-            } else {
-                wdGross += s.gross_npr; wdShows += 1
-            }
+            byMovie[s.movie, default: 0] += s.gross_npr
+            byDay[s.date, default: 0] += s.gross_npr
+            byBranch[s.cinema, default: 0] += s.gross_npr
 
-            movieGross[s.movie, default: 0] += s.gross_npr
-            dayGross[s.date, default: 0] += s.gross_npr
-            branchGross[s.cinema, default: 0] += s.gross_npr
+            if let d = df.date(from: s.date) {
+                let wd = cal.component(.weekday, from: d) // 1=Sun ... 6=Fri, 7=Sat
+                if wd == 6 || wd == 7 {
+                    weGross += s.gross_npr
+                    weShows += 1
+                } else {
+                    wdGross += s.gross_npr
+                    wdShows += 1
+                }
+            }
         }
 
+        let avgOcc = totalCap > 0 ? (Double(totalSold) / Double(totalCap)) * 100.0 : 0
+        let avgATP = pricedSold > 0 ? (pricedGross / Double(pricedSold)) : 0
+        let validShows = max(0, shows.count - cancelledShows)
+        let avgRevShow = validShows > 0 ? (totalGross / Double(validShows)) : 0
+
+        let bm = byMovie.max { $0.value < $1.value }.map { ($0.key, $0.value) }
+        let bd = byDay.max { $0.value < $1.value }.map { ($0.key, $0.value) }
+        let bb = byBranch.max { $0.value < $1.value }.map { ($0.key, $0.value) }
+
         return BIOverviewKPI(
-            totalGross: gross,
-            totalNet: net,
-            totalSold: sold,
-            totalCapacity: cap,
-            totalShows: shows.count,
-            moviesTracked: movieGross.count,
-            avgTicketPrice: pricedSold > 0 ? pricedGross / Double(pricedSold) : 0,
-            avgOccupancy: cap > 0 ? (Double(sold) / Double(cap)) * 100.0 : 0,
-            avgRevenuePerShow: pricedShows > 0 ? pricedGross / Double(pricedShows) : 0,
-            pricePendingShows: pending,
-            bestMovie: movieGross.max(by: { $0.value < $1.value }).map { ($0.key, $0.value) },
-            bestDay: dayGross.max(by: { $0.value < $1.value }).map { ($0.key, $0.value) },
-            bestBranch: branchGross.max(by: { $0.value < $1.value }).map { ($0.key, $0.value) },
-            weekdayGross: wdGross,
-            weekendGross: weGross,
-            weekdayShows: wdShows,
-            weekendShows: weShows
+            totalGross: totalGross, totalNet: totalNet,
+            totalSold: totalSold, totalCapacity: totalCap,
+            totalShows: validShows, moviesTracked: byMovie.count,
+            avgOccupancy: avgOcc, avgTicketPrice: avgATP, avgRevenuePerShow: avgRevShow,
+            pricePendingShows: pendingShows, pricePendingSold: pendingSold,
+            freeShows: freeShows, freeTickets: freeTickets,
+            cancelledShows: cancelledShows,
+            weekdayGross: wdGross, weekdayShows: wdShows,
+            weekendGross: weGross, weekendShows: weShows,
+            bestMovie: bm, bestDay: bd, bestBranch: bb
         )
     }
 
-    static func computeDailySeries(_ shows: [ShowRecord]) -> [BIDailyPoint] {
+    static func computeDailySeries(_ rawShows: [ShowRecord]) -> [BIDailyPoint] {
+        let shows = QFXPricingAudit.deduplicate(rawShows)
         let grouped = Dictionary(grouping: shows, by: \.date)
-        return grouped.keys.sorted().map { d in
-            let list = grouped[d]!
+        return grouped.map { date, list in
+            let valid = list.filter { $0.capacity > 0 }
             return BIDailyPoint(
-                date: d,
-                gross: list.reduce(0) { $0 + $1.gross_npr },
-                net: list.reduce(0) { $0 + $1.net_npr },
-                sold: list.reduce(0) { $0 + $1.sold },
-                capacity: list.reduce(0) { $0 + $1.capacity },
-                shows: list.count
+                date: date,
+                gross: list.reduce(0) { $0 + max(0, $1.gross_npr) },
+                net: list.reduce(0) { $0 + max(0, $1.net_npr) },
+                sold: valid.reduce(0) { $0 + $1.sold },
+                capacity: valid.reduce(0) { $0 + $1.capacity },
+                shows: valid.count
             )
-        }
+        }.sorted { $0.date < $1.date }
     }
 
-    static func computeMovieMetrics(_ shows: [ShowRecord]) -> [BIMovieMetric] {
+    static func computeMovieMetrics(_ rawShows: [ShowRecord]) -> [BIMovieMetric] {
+        let shows = QFXPricingAudit.deduplicate(rawShows)
         let grouped = Dictionary(grouping: shows, by: \.movie)
+        let dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+        let cal = Calendar.current
+
         return grouped.map { movie, list in
-            let byDate = Dictionary(grouping: list, by: \.date)
-            let sortedDates = byDate.keys.sorted()
-            let releaseStr = sortedDates.first ?? ""
-            let lastStr = sortedDates.last ?? ""
-            let releaseDateObj = ymd.date(from: releaseStr)
+            let valid = list.filter { $0.capacity > 0 }
+            let gross = list.reduce(0) { $0 + max(0, $1.gross_npr) }
+            let net = list.reduce(0) { $0 + max(0, $1.net_npr) }
+            let sold = valid.reduce(0) { $0 + $1.sold }
+            let cap = valid.reduce(0) { $0 + $1.capacity }
+            let priced = list.filter { QFXPricingAudit.classify($0) == .validPriced }
+            let pSold = priced.reduce(0) { $0 + $1.sold }
+            let pGross = priced.reduce(0) { $0 + $1.gross_npr }
+            let pendingCount = list.filter { QFXPricingAudit.classify($0) == .pricePending }.count
 
-            var gross = 0.0, net = 0.0
-            var sold = 0, cap = 0
-            var pShows = 0, pSold = 0, pGross = 0.0
-            var w1 = 0.0, w2 = 0.0, w3 = 0.0, rem = 0.0
-            var openDay = 0.0, openWknd = 0.0
-            var timeGross: [String: Double] = [:]
+            let occ = cap > 0 ? (Double(sold) / Double(cap)) * 100.0 : 0
+            let atp = pSold > 0 ? pGross / Double(pSold) : 0
 
-            for (idx, d) in sortedDates.enumerated() {
-                let dayShows = byDate[d]!
-                let dGross = dayShows.reduce(0) { $0 + $1.gross_npr }
-                if idx == 0 { openDay = dGross }
-                if idx < 3 { openWknd += dGross }
+            let daily = Dictionary(grouping: list, by: \.date)
+                .map { ($0.key, $0.value.reduce(0) { $0 + max(0, $1.gross_npr) }) }
+                .sorted { $0.0 < $1.0 }
+            let openDay = daily.first?.1 ?? 0
+            let openWknd = daily.prefix(3).reduce(0) { $0 + $1.1 }
+            let w1 = daily.prefix(7).reduce(0) { $0 + $1.1 }
+            let w2 = daily.dropFirst(7).prefix(7).reduce(0) { $0 + $1.1 }
+            let w3 = daily.dropFirst(14).prefix(7).reduce(0) { $0 + $1.1 }
+            let rem = daily.dropFirst(21).reduce(0) { $0 + $1.1 }
+            let wow = w1 > 0 ? (w2 / w1) * 100.0 : 0
 
-                let dayOffset: Int = {
-                    guard let r = releaseDateObj, let cur = ymd.date(from: d) else { return idx }
-                    return max(0, Calendar.current.dateComponents([.day], from: r, to: cur).day ?? idx)
-                }()
+            let score = min(100, Double(daily.count) * 2.5 + wow * 0.45)
+            let cls: String
+            if daily.count >= 21 || wow >= 60 { cls = "Long-Runner" }
+            else if daily.count >= 10 { cls = "Steady Performer" }
+            else { cls = "Front-Loaded" }
 
-                if dayOffset < 7 { w1 += dGross }
-                else if dayOffset < 14 { w2 += dGross }
-                else if dayOffset < 21 { w3 += dGross }
-                else { rem += dGross }
-
-                for s in dayShows {
-                    gross += s.gross_npr; net += s.net_npr
-                    sold += s.sold; cap += s.capacity
-                    if !isPricePending(s) && s.gross_npr > 0 {
-                        pShows += 1; pSold += s.sold; pGross += s.gross_npr
-                    }
-                    timeGross[s.show_time, default: 0] += s.gross_npr
+            var bySlot: [String: Double] = [:]
+            var byWD: [Int: Double] = [:]
+            for s in list {
+                let mins = QFXHelpers.parseTimeMinutes(s.show_time)
+                let slot = mins < 720 ? "Morning" : (mins < 960 ? "Matinee" : (mins < 1200 ? "Evening" : "Night"))
+                bySlot[slot, default: 0] += max(0, s.gross_npr)
+                if let d = df.date(from: s.date) {
+                    let idx = cal.component(.weekday, from: d) - 1
+                    byWD[idx, default: 0] += max(0, s.gross_npr)
                 }
             }
-
-            let bestDayPair = byDate.map { ($0.key, $0.value.reduce(0) { $0 + $1.gross_npr }) }.max(by: { $0.1 < $1.1 })
-            let bestTime = timeGross.max(by: { $0.value < $1.value })?.key ?? "—"
-            let retention = w1 > 0 ? min(100, (w2 / w1) * 100.0) : 0
-            let daysFactor = min(100, (Double(sortedDates.count) / 28.0) * 100.0)
-            let longevity = (retention * 0.55) + (daysFactor * 0.45)
+            let bestSlot = bySlot.max { $0.value < $1.value }?.key ?? "—"
+            let bestWDIdx = byWD.max { $0.value < $1.value }?.key ?? 0
 
             return BIMovieMetric(
-                movie: movie,
-                releaseDate: releaseStr,
-                lastDate: lastStr,
-                activeDays: sortedDates.count,
-                totalGross: gross,
-                totalNet: net,
-                totalSold: sold,
-                totalCapacity: cap,
-                totalShows: list.count,
-                pricedShows: pShows,
-                pricedSold: pSold,
-                pricedGross: pGross,
-                openingDayGross: openDay,
-                openingWeekendGross: openWknd,
-                week1Gross: w1,
-                week2Gross: w2,
-                week3Gross: w3,
-                remainingGross: rem,
-                bestDay: bestDayPair?.0 ?? "—",
-                bestDayGross: bestDayPair?.1 ?? 0,
-                bestShowtime: bestTime,
-                longevityScore: longevity
+                movie: movie, totalGross: gross, totalNet: net,
+                totalSold: sold, totalCapacity: cap, totalShows: valid.count,
+                activeDays: daily.count, occupancy: occ, atp: atp,
+                pricePendingShows: pendingCount,
+                openingDayGross: openDay, openingWeekendGross: openWknd,
+                week1Gross: w1, week2Gross: w2, week3Gross: w3, remainingGross: rem,
+                wowRetentionPct: wow, longevityScore: score, classification: cls,
+                bestShowtime: bestSlot, bestDay: dayNames[max(0, min(6, bestWDIdx))]
             )
         }.sorted { $0.totalGross > $1.totalGross }
     }
 
-    static func computeNormalizedCumulative(_ shows: [ShowRecord], movies: [String]) -> [BICumulativeDayPoint] {
-        var result: [BICumulativeDayPoint] = []
-        let targetSet = Set(movies)
-        let filtered = shows.filter { targetSet.contains($0.movie) }
-        let byMovie = Dictionary(grouping: filtered, by: \.movie)
-
-        for (movie, list) in byMovie {
-            let byDate = Dictionary(grouping: list, by: \.date)
-            let sortedDates = byDate.keys.sorted()
-            guard let firstDateStr = sortedDates.first, let firstDate = ymd.date(from: firstDateStr) else { continue }
-
-            var running = 0.0
-            for d in sortedDates {
-                let dGross = byDate[d]!.reduce(0) { $0 + $1.gross_npr }
-                running += dGross
-                let dayNum: Int = {
-                    guard let cur = ymd.date(from: d) else { return 1 }
-                    return max(1, (Calendar.current.dateComponents([.day], from: firstDate, to: cur).day ?? 0) + 1)
-                }()
-                result.append(BICumulativeDayPoint(movie: movie, dayNumber: dayNum, cumulativeGross: running, dailyGross: dGross))
-            }
-        }
-        return result.sorted { $0.dayNumber < $1.dayNumber }
-    }
-
-    static func computeShowtimeHeatmap(_ shows: [ShowRecord]) -> [BIHeatmapCell] {
-        let dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-        let buckets: [(Int, String)] = [(9, "Morn"), (12, "Matinee"), (15, "Aftn"), (18, "Eve"), (21, "Night")]
-
-        func bucketFor(time: String) -> Int {
-            let mins = QFXHelpers.parseTimeMinutes(time)
-            let hr = mins / 60
-            if hr < 12 { return 9 }
-            if hr < 15 { return 12 }
-            if hr < 18 { return 15 }
-            if hr < 21 { return 18 }
-            return 21
-        }
-
-        var map: [String: (occSum: Double, grossSum: Double, tixSum: Int, count: Int)] = [:]
-        for s in shows {
-            let wd = weekdayIndex(s.date)
-            let b = bucketFor(time: s.show_time)
-            let k = "\(wd)|\(b)"
-            var cur = map[k] ?? (0, 0, 0, 0)
-            cur.occSum += s.occupancy_pct
-            cur.grossSum += s.gross_npr
-            cur.tixSum += s.sold
-            cur.count += 1
-            map[k] = cur
-        }
-
-        var cells: [BIHeatmapCell] = []
-        for wd in 0..<7 {
-            for (b, label) in buckets {
-                let k = "\(wd)|\(b)"
-                let stat = map[k] ?? (0, 0, 0, 0)
-                let cnt = stat.count
-                cells.append(BIHeatmapCell(
-                    weekdayIndex: wd,
-                    weekdayLabel: dayNames[wd],
-                    hourBucket: b,
-                    bucketLabel: label,
-                    avgOccupancy: cnt > 0 ? stat.occSum / Double(cnt) : 0,
-                    avgGrossPerShow: cnt > 0 ? stat.grossSum / Double(cnt) : 0,
-                    avgTicketsPerShow: cnt > 0 ? Double(stat.tixSum) / Double(cnt) : 0,
-                    showCount: cnt
-                ))
-            }
-        }
-        return cells
-    }
-
-    static func computeBranchMetrics(_ shows: [ShowRecord]) -> [BIBranchMetric] {
+    static func computeBranchMetrics(_ rawShows: [ShowRecord]) -> [BIBranchMetric] {
+        let shows = QFXPricingAudit.deduplicate(rawShows)
         let grouped = Dictionary(grouping: shows, by: \.cinema)
         return grouped.map { branch, list in
-            let city = list.first?.city ?? "—"
-            let screens = Set(list.map(\.hall)).count
-            var byMovie: [String: Double] = [:]
-            for s in list { byMovie[s.movie, default: 0] += s.gross_npr }
-            let topMovie = byMovie.max(by: { $0.value < $1.value })?.key ?? "—"
+            let valid = list.filter { $0.capacity > 0 }
+            let city = list.first?.city ?? "Unknown"
+            let screens = max(1, Set(list.map(\.hall)).count)
+            let gross = list.reduce(0) { $0 + max(0, $1.gross_npr) }
+            let net = list.reduce(0) { $0 + max(0, $1.net_npr) }
+            let sold = valid.reduce(0) { $0 + $1.sold }
+            let cap = valid.reduce(0) { $0 + $1.capacity }
+            let priced = list.filter { QFXPricingAudit.classify($0) == .validPriced }
+            let pSold = priced.reduce(0) { $0 + $1.sold }
+            let pGross = priced.reduce(0) { $0 + $1.gross_npr }
+            let topMov = Dictionary(grouping: list, by: \.movie)
+                .mapValues { $0.reduce(0) { $0 + max(0, $1.gross_npr) } }
+                .max { $0.value < $1.value }?.key ?? "—"
+
             return BIBranchMetric(
-                branch: branch,
-                city: city,
-                gross: list.reduce(0) { $0 + $1.gross_npr },
-                net: list.reduce(0) { $0 + $1.net_npr },
-                sold: list.reduce(0) { $0 + $1.sold },
-                capacity: list.reduce(0) { $0 + $1.capacity },
-                shows: list.count,
-                screenCount: max(1, screens),
-                topMovie: topMovie
+                branch: branch, city: city, screenCount: screens,
+                totalShows: valid.count, gross: gross, net: net,
+                sold: sold, capacity: cap,
+                occupancy: cap > 0 ? (Double(sold) / Double(cap)) * 100.0 : 0,
+                atp: pSold > 0 ? pGross / Double(pSold) : 0,
+                revPerScreen: gross / Double(screens),
+                topMovie: topMov
             )
         }.sorted { $0.gross > $1.gross }
+    }
+
+    static func computeNormalizedCumulative(_ rawShows: [ShowRecord], movies: [String]) -> [BICumulativePoint] {
+        let shows = QFXPricingAudit.deduplicate(rawShows)
+        var out: [BICumulativePoint] = []
+        for m in movies {
+            let list = shows.filter { $0.movie == m }
+            let daily = Dictionary(grouping: list, by: \.date)
+                .map { ($0.key, $0.value.reduce(0) { $0 + max(0, $1.gross_npr) }) }
+                .sorted { $0.0 < $1.0 }
+            var running = 0.0
+            for (idx, item) in daily.enumerated() {
+                running += item.1
+                out.append(BICumulativePoint(movie: m, dayNumber: idx + 1, cumulativeGross: running))
+            }
+        }
+        return out
+    }
+
+    static func computeShowtimeHeatmap(_ rawShows: [ShowRecord]) -> [BIShowtimeCell] {
+        let shows = QFXPricingAudit.deduplicate(rawShows).filter { $0.capacity > 0 }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+        let cal = Calendar.current
+
+        var buckets: [String: (count: Int, occSum: Double)] = [:]
+        for s in shows {
+            guard let d = df.date(from: s.date) else { continue }
+            let wd = cal.component(.weekday, from: d) - 1
+            let mins = QFXHelpers.parseTimeMinutes(s.show_time)
+            let b: Int
+            if mins < 11 * 60 { b = 9 }
+            else if mins < 14 * 60 { b = 12 }
+            else if mins < 17 * 60 { b = 15 }
+            else if mins < 20 * 60 { b = 18 }
+            else { b = 21 }
+            let key = "\(wd)-\(b)"
+            var cur = buckets[key] ?? (0, 0)
+            cur.count += 1
+            cur.occSum += (Double(s.sold) / Double(s.capacity)) * 100.0
+            buckets[key] = cur
+        }
+
+        return buckets.compactMap { k, v in
+            let parts = k.split(separator: "-")
+            guard parts.count == 2, let wd = Int(parts[0]), let b = Int(parts[1]) else { return nil }
+            return BIShowtimeCell(weekdayIndex: wd, hourBucket: b, showCount: v.count, avgOccupancy: v.count > 0 ? v.occSum / Double(v.count) : 0)
+        }
     }
 }
