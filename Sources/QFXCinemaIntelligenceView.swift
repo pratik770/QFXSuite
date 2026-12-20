@@ -9,6 +9,13 @@ private enum BIChartGranularity: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum BIMovieCompareMode: String, CaseIterable, Identifiable {
+    case cumulative = "Cumulative"
+    case daily = "Daily"
+    case decay = "Decay"
+    var id: String { rawValue }
+}
+
 private struct BIAggregatedPoint: Identifiable {
     var id: String { label }
     let label: String
@@ -22,6 +29,14 @@ private struct BIAggregatedPoint: Identifiable {
     var occupancy: Double {
         capacity > 0 ? (Double(sold) / Double(capacity)) * 100.0 : 0
     }
+}
+
+private struct BINormalizedDayPoint: Identifiable {
+    var id: String { "\(movie)|\(dayNumber)" }
+    let movie: String
+    let dayNumber: Int
+    let dailyGross: Double
+    let cumulativeGross: Double
 }
 
 private func aggregateDailyPoints(_ daily: [BIDailyPoint], by granularity: BIChartGranularity) -> [BIAggregatedPoint] {
@@ -78,6 +93,28 @@ private func aggregateDailyPoints(_ daily: [BIDailyPoint], by granularity: BICha
     }.sorted { $0.label < $1.label }
 }
 
+private func computeNormalizedLifecycle(_ shows: [ShowRecord], movies: [String]) -> [BINormalizedDayPoint] {
+    let deduped = QFXPricingAudit.deduplicate(shows)
+    var out: [BINormalizedDayPoint] = []
+    for movie in movies {
+        let list = deduped.filter { $0.movie == movie }
+        let daily = Dictionary(grouping: list, by: \.date)
+            .map { ($0.key, $0.value.reduce(0) { $0 + max(0, $1.gross_npr) }) }
+            .sorted { $0.0 < $1.0 }
+        var running = 0.0
+        for (idx, item) in daily.enumerated() {
+            running += item.1
+            out.append(BINormalizedDayPoint(
+                movie: movie,
+                dayNumber: idx + 1,
+                dailyGross: item.1,
+                cumulativeGross: running
+            ))
+        }
+    }
+    return out
+}
+
 // MARK: - Main View
 struct QFXCinemaIntelligenceView: View {
     @ObservedObject private var storage = QFXStorage.shared
@@ -113,11 +150,11 @@ struct QFXCinemaIntelligenceView: View {
                 )
                 .tabItem { Label("Overview", systemImage: "chart.xyaxis.line") }
 
-                // 2. BOX OFFICE & COMPARISON
+                // 2. BOX OFFICE & COMPARISON (Subphase 3C)
                 BIBoxOfficeTab(shows: snapshot.shows, movies: snapshot.movies)
                     .tabItem { Label("Box Office", systemImage: "banknote") }
 
-                // 3. MOVIES & LIFECYCLE
+                // 3. MOVIES & LIFECYCLE (Subphase 3C)
                 BIMoviesTab(movies: snapshot.movies, allShows: snapshot.shows)
                     .tabItem { Label("Movies", systemImage: "film") }
 
@@ -519,7 +556,7 @@ private struct BIOverviewTab: View {
                     }
                 }
 
-                // Interactive Trend Chart (Daily/Weekly/Monthly + Series Toggle + Full Screen + Drill-Down)
+                // Interactive Trend Chart
                 BISectionCard(title: "Gross & Net Trend", subtitle: "Scrub chart to inspect • Tap 'View Shows' to drill down") {
                     VStack(spacing: 8) {
                         HStack(spacing: 8) {
@@ -732,30 +769,73 @@ private struct BIOverviewTab: View {
     }
 }
 
-// MARK: - 2. Box Office & Day-1 Cumulative Comparison
+// MARK: - 2. Box Office & 10-Movie Comparison (Subphase 3C)
 private struct BIBoxOfficeTab: View {
     let shows: [ShowRecord]
     let movies: [BIMovieMetric]
     @State private var selectedCompare: Set<String> = []
+    @State private var mode: BIMovieCompareMode = .cumulative
 
     var body: some View {
         let compareList = selectedCompare.isEmpty ? Array(movies.prefix(3).map(\.movie)) : Array(selectedCompare)
-        let cumPoints = QFXBIEngine.computeNormalizedCumulative(shows, movies: compareList)
+        let compareMetrics = movies.filter { compareList.contains($0.movie) }
+        let normPoints = computeNormalizedLifecycle(shows, movies: compareList)
 
         ScrollView {
             VStack(spacing: 12) {
-                BISectionCard(title: "Normalized Cumulative Curve (Day 1, Day 2…)", subtitle: "Compares movies regardless of actual release date") {
-                    Chart(cumPoints) { pt in
-                        LineMark(x: .value("Day", pt.dayNumber), y: .value("Cumulative", pt.cumulativeGross))
-                            .foregroundStyle(by: .value("Movie", pt.movie))
+                Picker("Mode", selection: $mode) {
+                    ForEach(BIMovieCompareMode.allCases) { m in
+                        Text(m.rawValue).tag(m)
                     }
-                    .frame(height: 220)
+                }
+                .pickerStyle(.segmented)
+
+                if mode == .cumulative {
+                    BISectionCard(title: "Normalized Cumulative Curve (Day 1, Day 2…)", subtitle: "Aligned by each movie's first recorded day") {
+                        Chart(normPoints) { pt in
+                            LineMark(x: .value("Day", pt.dayNumber), y: .value("Cumulative", pt.cumulativeGross))
+                                .foregroundStyle(by: .value("Movie", pt.movie))
+                        }
+                        .frame(height: 220)
+                    }
+                } else if mode == .daily {
+                    BISectionCard(title: "Normalized Daily Collection (Day 1, Day 2…)", subtitle: "Compares day-by-day velocity since release") {
+                        Chart(normPoints) { pt in
+                            LineMark(x: .value("Day", pt.dayNumber), y: .value("Daily", pt.dailyGross))
+                                .foregroundStyle(by: .value("Movie", pt.movie))
+                        }
+                        .frame(height: 220)
+                    }
+                } else {
+                    BISectionCard(title: "Weekly Revenue Decay", subtitle: "Week 1 → Week 2 → Week 3 → Remaining") {
+                        VStack(spacing: 10) {
+                            ForEach(compareMetrics) { m in
+                                let maxW = max(1, m.week1Gross)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(m.movie).font(.system(size: 12, weight: .bold)).lineLimit(1)
+                                        Spacer()
+                                        Text("WoW \(QFXBITheme.fmtPct(m.wowRetentionPct))")
+                                            .font(.caption2.monospaced().bold())
+                                            .foregroundColor(m.wowRetentionPct >= 50 ? QFXBITheme.positive : QFXBITheme.warning)
+                                    }
+                                    HStack(spacing: 4) {
+                                        decayBar(label: "W1", val: m.week1Gross, maxVal: maxW, color: QFXBITheme.positive)
+                                        decayBar(label: "W2", val: m.week2Gross, maxVal: maxW, color: QFXBITheme.accent)
+                                        decayBar(label: "W3", val: m.week3Gross, maxVal: maxW, color: .orange)
+                                        decayBar(label: "Rem", val: m.remainingGross, maxVal: maxW, color: .purple)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
-                BISectionCard(title: "Select Movies to Compare (up to 10)") {
+                // Movie Selector (up to 10)
+                BISectionCard(title: "Select Movies to Compare (\(compareList.count)/10)") {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack {
-                            ForEach(movies.prefix(15)) { m in
+                            ForEach(movies.prefix(20)) { m in
                                 let isOn = compareList.contains(m.movie)
                                 Button {
                                     if isOn {
@@ -777,38 +857,122 @@ private struct BIBoxOfficeTab: View {
                         }
                     }
                 }
+
+                // Side-by-Side Comparison Matrix
+                BISectionCard(title: "Comparison Matrix", subtitle: "Scroll horizontally for all metrics") {
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 12) {
+                                Text("Movie").frame(width: 120, alignment: .leading).bold()
+                                Text("Op. Day").frame(width: 68, alignment: .trailing).bold()
+                                Text("Op. Wknd").frame(width: 68, alignment: .trailing).bold()
+                                Text("Week 1").frame(width: 68, alignment: .trailing).bold()
+                                Text("Total Gross").frame(width: 74, alignment: .trailing).bold()
+                                Text("Net").frame(width: 70, alignment: .trailing).bold()
+                                Text("Sold").frame(width: 56, alignment: .trailing).bold()
+                                Text("Occ%").frame(width: 48, alignment: .trailing).bold()
+                                Text("ATP").frame(width: 56, alignment: .trailing).bold()
+                                Text("Shows").frame(width: 46, alignment: .trailing).bold()
+                                Text("Rev/Sh").frame(width: 66, alignment: .trailing).bold()
+                                Text("WoW%").frame(width: 50, alignment: .trailing).bold()
+                            }
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(.secondary)
+
+                            Divider()
+
+                            ForEach(compareMetrics) { m in
+                                let revShow = m.totalShows > 0 ? m.totalGross / Double(m.totalShows) : 0
+                                HStack(spacing: 12) {
+                                    Text(m.movie).frame(width: 120, alignment: .leading).lineLimit(1).bold()
+                                    Text(QFXBITheme.fmtNPR(m.openingDayGross, compact: true)).frame(width: 68, alignment: .trailing)
+                                    Text(QFXBITheme.fmtNPR(m.openingWeekendGross, compact: true)).frame(width: 68, alignment: .trailing)
+                                    Text(QFXBITheme.fmtNPR(m.week1Gross, compact: true)).frame(width: 68, alignment: .trailing)
+                                    Text(QFXBITheme.fmtNPR(m.totalGross, compact: true)).frame(width: 74, alignment: .trailing).foregroundColor(QFXBITheme.positive).bold()
+                                    Text(QFXBITheme.fmtNPR(m.totalNet, compact: true)).frame(width: 70, alignment: .trailing)
+                                    Text(QFXBITheme.fmtInt(m.totalSold)).frame(width: 56, alignment: .trailing)
+                                    Text(QFXBITheme.fmtPct(m.occupancy)).frame(width: 48, alignment: .trailing)
+                                    Text(QFXBITheme.fmtNPR(m.atp)).frame(width: 56, alignment: .trailing)
+                                    Text("\(m.totalShows)").frame(width: 46, alignment: .trailing)
+                                    Text(QFXBITheme.fmtNPR(revShow, compact: true)).frame(width: 66, alignment: .trailing)
+                                    Text(QFXBITheme.fmtPct(m.wowRetentionPct)).frame(width: 50, alignment: .trailing)
+                                }
+                                .font(.system(size: 11, design: .monospaced))
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
             }
             .padding(12)
         }
         .background(QFXBITheme.canvas)
     }
+
+    @ViewBuilder
+    private func decayBar(label: String, val: Double, maxVal: Double, color: Color) -> some View {
+        let ratio = max(0, min(1, val / maxVal))
+        VStack(spacing: 2) {
+            ZStack(alignment: .bottom) {
+                RoundedRectangle(cornerRadius: 3).fill(QFXBITheme.surfaceElevated).frame(height: 28)
+                RoundedRectangle(cornerRadius: 3).fill(color).frame(height: max(2, 28 * ratio))
+            }
+            Text(label).font(.system(size: 8.5, weight: .bold)).foregroundColor(.secondary)
+            Text(QFXBITheme.fmtNPR(val, compact: true)).font(.system(size: 8, design: .monospaced))
+        }
+        .frame(maxWidth: .infinity)
+    }
 }
 
-// MARK: - 3. Movies & Lifecycle Profiles
+// MARK: - 3. Movies & Lifecycle Profiles (Subphase 3C Longevity Filter)
 private struct BIMoviesTab: View {
     let movies: [BIMovieMetric]
     let allShows: [ShowRecord]
     @State private var search = ""
+    @State private var longevityFilter: String = "All"
+
+    private let classes = ["All", "Long-Runner", "Steady Performer", "Front-Loaded"]
 
     var body: some View {
-        let filtered = search.isEmpty ? movies : movies.filter { $0.movie.localizedCaseInsensitiveContains(search) }
-        List(filtered) { m in
-            NavigationLink {
-                BIMovieProfileView(metric: m, shows: allShows.filter { $0.movie == m.movie })
-            } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack {
-                        Text(m.movie).font(.system(size: 14, weight: .bold)).lineLimit(1)
-                        Spacer()
-                        Text(QFXBITheme.fmtNPR(m.totalGross, compact: true)).font(.system(size: 12.5, weight: .bold, design: .monospaced)).foregroundColor(QFXBITheme.positive)
+        let byClass = longevityFilter == "All" ? movies : movies.filter { $0.classification == longevityFilter }
+        let filtered = search.isEmpty ? byClass : byClass.filter { $0.movie.localizedCaseInsensitiveContains(search) }
+
+        VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(classes, id: \.self) { cls in
+                        let active = longevityFilter == cls
+                        Button(cls) { longevityFilter = cls }
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(active ? .white : .secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(active ? QFXBITheme.accent : QFXBITheme.surface)
+                            .cornerRadius(7)
                     }
-                    Text("\(m.activeDays)d • Occ \(QFXBITheme.fmtPct(m.occupancy)) • ATP \(QFXBITheme.fmtNPR(m.atp)) • ONL \(Int(m.onlSharePct.rounded()))% • \(m.classification)")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+            }
+
+            List(filtered) { m in
+                NavigationLink {
+                    BIMovieProfileView(metric: m, shows: allShows.filter { $0.movie == m.movie })
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(m.movie).font(.system(size: 14, weight: .bold)).lineLimit(1)
+                            Spacer()
+                            Text(QFXBITheme.fmtNPR(m.totalGross, compact: true)).font(.system(size: 12.5, weight: .bold, design: .monospaced)).foregroundColor(QFXBITheme.positive)
+                        }
+                        Text("\(m.activeDays)d • Occ \(QFXBITheme.fmtPct(m.occupancy)) • ATP \(QFXBITheme.fmtNPR(m.atp)) • ONL \(Int(m.onlSharePct.rounded()))% • \(m.classification)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
                 }
             }
+            .searchable(text: $search, prompt: "Search movies")
         }
-        .searchable(text: $search, prompt: "Search movies")
     }
 }
 
