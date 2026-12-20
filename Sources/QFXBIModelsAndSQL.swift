@@ -2,10 +2,10 @@ import Foundation
 
 // MARK: - Pricing Accuracy Classification (Phase 2)
 enum ShowPricingState: String, Sendable {
-    case validPriced       // sold > 0 && gross > 0 (included in ATP)
-    case zeroSold          // sold == 0 && capacity > 0
-    case pricePending      // sold > 0 && gross <= 0 (excluded from ATP; seats preserved)
-    case freeOrComp        // explicit free/comp marker && sold > 0 && gross <= 0
+    case validPriced        // sold > 0 && gross > 0 (included in ATP)
+    case zeroSold           // sold == 0 && capacity > 0
+    case pricePending       // sold > 0 && gross <= 0 (excluded from ATP; seats preserved)
+    case freeOrComp         // explicit free/comp marker && sold > 0 && gross <= 0
     case cancelledOrInvalid // capacity <= 0
 }
 
@@ -74,6 +74,11 @@ struct BIOverviewKPI: Sendable {
     let avgOccupancy: Double
     let avgTicketPrice: Double
     let avgRevenuePerShow: Double
+    let boSold: Int
+    let onlSold: Int
+    let otherSold: Int
+    let boGross: Double
+    let onlGross: Double
     let pricePendingShows: Int
     let pricePendingSold: Int
     let freeShows: Int
@@ -86,6 +91,16 @@ struct BIOverviewKPI: Sendable {
     let bestMovie: (name: String, gross: Double)?
     let bestDay: (date: String, gross: Double)?
     let bestBranch: (name: String, gross: Double)?
+
+    var boSharePct: Double {
+        let tot = boSold + onlSold
+        return tot > 0 ? (Double(boSold) / Double(tot)) * 100.0 : 0
+    }
+
+    var onlSharePct: Double {
+        let tot = boSold + onlSold
+        return tot > 0 ? (Double(onlSold) / Double(tot)) * 100.0 : 0
+    }
 }
 
 struct BIDailyPoint: Identifiable, Sendable {
@@ -109,6 +124,8 @@ struct BIMovieMetric: Identifiable, Sendable {
     let activeDays: Int
     let occupancy: Double
     let atp: Double
+    let boSold: Int
+    let onlSold: Int
     let pricePendingShows: Int
     let openingDayGross: Double
     let openingWeekendGross: Double
@@ -121,6 +138,11 @@ struct BIMovieMetric: Identifiable, Sendable {
     let classification: String
     let bestShowtime: String
     let bestDay: String
+
+    var onlSharePct: Double {
+        let tot = boSold + onlSold
+        return tot > 0 ? (Double(onlSold) / Double(tot)) * 100.0 : 0
+    }
 }
 
 struct BIBranchMetric: Identifiable, Sendable {
@@ -135,8 +157,20 @@ struct BIBranchMetric: Identifiable, Sendable {
     let capacity: Int
     let occupancy: Double
     let atp: Double
+    let boSold: Int
+    let onlSold: Int
     let revPerScreen: Double
     let topMovie: String
+
+    var boSharePct: Double {
+        let tot = boSold + onlSold
+        return tot > 0 ? (Double(boSold) / Double(tot)) * 100.0 : 0
+    }
+
+    var onlSharePct: Double {
+        let tot = boSold + onlSold
+        return tot > 0 ? (Double(onlSold) / Double(tot)) * 100.0 : 0
+    }
 }
 
 struct BICumulativePoint: Identifiable, Sendable {
@@ -198,6 +232,7 @@ struct BISnapshot: Sendable {
         kpi: BIOverviewKPI(
             totalGross: 0, totalNet: 0, totalSold: 0, totalCapacity: 0, totalShows: 0,
             moviesTracked: 0, avgOccupancy: 0, avgTicketPrice: 0, avgRevenuePerShow: 0,
+            boSold: 0, onlSold: 0, otherSold: 0, boGross: 0, onlGross: 0,
             pricePendingShows: 0, pricePendingSold: 0, freeShows: 0, freeTickets: 0, cancelledShows: 0,
             weekdayGross: 0, weekdayShows: 0, weekendGross: 0, weekendShows: 0,
             bestMovie: nil, bestDay: nil, bestBranch: nil
@@ -267,6 +302,8 @@ enum QFXBIEngine {
         let shows = QFXPricingAudit.deduplicate(rawShows)
         var totalGross = 0.0, totalNet = 0.0
         var totalSold = 0, totalCap = 0
+        var boSold = 0, onlSold = 0, otherSold = 0
+        var boGross = 0.0, onlGross = 0.0
         var pricedGross = 0.0, pricedSold = 0
         var pendingShows = 0, pendingSold = 0
         var freeShows = 0, freeTickets = 0
@@ -291,6 +328,11 @@ enum QFXBIEngine {
                 totalNet += s.net_npr
                 totalSold += s.sold
                 totalCap += s.capacity
+                boSold += s.boxoffice_sold
+                onlSold += s.online_sold
+                otherSold += s.other_sold
+                boGross += max(0, s.boxoffice_gross)
+                onlGross += max(0, s.online_gross)
             case .zeroSold:
                 totalCap += s.capacity
             case .pricePending:
@@ -298,11 +340,17 @@ enum QFXBIEngine {
                 pendingSold += s.sold
                 totalSold += s.sold
                 totalCap += s.capacity
+                boSold += s.boxoffice_sold
+                onlSold += s.online_sold
+                otherSold += s.other_sold
             case .freeOrComp:
                 freeShows += 1
                 freeTickets += s.sold
                 totalSold += s.sold
                 totalCap += s.capacity
+                boSold += s.boxoffice_sold
+                onlSold += s.online_sold
+                otherSold += s.other_sold
             case .cancelledOrInvalid:
                 cancelledShows += 1
             }
@@ -337,6 +385,8 @@ enum QFXBIEngine {
             totalSold: totalSold, totalCapacity: totalCap,
             totalShows: validShows, moviesTracked: byMovie.count,
             avgOccupancy: avgOcc, avgTicketPrice: avgATP, avgRevenuePerShow: avgRevShow,
+            boSold: boSold, onlSold: onlSold, otherSold: otherSold,
+            boGross: boGross, onlGross: onlGross,
             pricePendingShows: pendingShows, pricePendingSold: pendingSold,
             freeShows: freeShows, freeTickets: freeTickets,
             cancelledShows: cancelledShows,
@@ -377,6 +427,8 @@ enum QFXBIEngine {
             let net = list.reduce(0) { $0 + max(0, $1.net_npr) }
             let sold = valid.reduce(0) { $0 + $1.sold }
             let cap = valid.reduce(0) { $0 + $1.capacity }
+            let boSold = valid.reduce(0) { $0 + $1.boxoffice_sold }
+            let onlSold = valid.reduce(0) { $0 + $1.online_sold }
             let priced = list.filter { QFXPricingAudit.classify($0) == .validPriced }
             let pSold = priced.reduce(0) { $0 + $1.sold }
             let pGross = priced.reduce(0) { $0 + $1.gross_npr }
@@ -420,6 +472,7 @@ enum QFXBIEngine {
                 movie: movie, totalGross: gross, totalNet: net,
                 totalSold: sold, totalCapacity: cap, totalShows: valid.count,
                 activeDays: daily.count, occupancy: occ, atp: atp,
+                boSold: boSold, onlSold: onlSold,
                 pricePendingShows: pendingCount,
                 openingDayGross: openDay, openingWeekendGross: openWknd,
                 week1Gross: w1, week2Gross: w2, week3Gross: w3, remainingGross: rem,
@@ -440,6 +493,8 @@ enum QFXBIEngine {
             let net = list.reduce(0) { $0 + max(0, $1.net_npr) }
             let sold = valid.reduce(0) { $0 + $1.sold }
             let cap = valid.reduce(0) { $0 + $1.capacity }
+            let boSold = valid.reduce(0) { $0 + $1.boxoffice_sold }
+            let onlSold = valid.reduce(0) { $0 + $1.online_sold }
             let priced = list.filter { QFXPricingAudit.classify($0) == .validPriced }
             let pSold = priced.reduce(0) { $0 + $1.sold }
             let pGross = priced.reduce(0) { $0 + $1.gross_npr }
@@ -453,6 +508,7 @@ enum QFXBIEngine {
                 sold: sold, capacity: cap,
                 occupancy: cap > 0 ? (Double(sold) / Double(cap)) * 100.0 : 0,
                 atp: pSold > 0 ? pGross / Double(pSold) : 0,
+                boSold: boSold, onlSold: onlSold,
                 revPerScreen: gross / Double(screens),
                 topMovie: topMov
             )
@@ -505,6 +561,55 @@ enum QFXBIEngine {
             let parts = k.split(separator: "-")
             guard parts.count == 2, let wd = Int(parts[0]), let b = Int(parts[1]) else { return nil }
             return BIShowtimeCell(weekdayIndex: wd, hourBucket: b, showCount: v.count, avgOccupancy: v.count > 0 ? v.occSum / Double(v.count) : 0)
+        }
+    }
+}
+
+// MARK: - CSV Export Helper (Phase 3)
+enum QFXBICSVExporter {
+    static func writeTempCSV(for shows: [ShowRecord], label: String) -> URL? {
+        let safeLabel = label.replacingOccurrences(of: " ", with: "_")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("QFX_Intelligence_\(safeLabel).csv")
+        var lines: [String] = []
+        lines.reserveCapacity(shows.count + 1)
+        lines.append("date,ss_id,city,cinema,hall,movie,show_time,capacity,sold,boxoffice_sold,online_sold,other_sold,occupancy_pct,gross_npr,net_npr,pricing_status")
+
+        func esc(_ s: String) -> String {
+            if s.contains(",") || s.contains("\"") || s.contains("\n") {
+                return "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+            }
+            return s
+        }
+
+        for s in shows {
+            let status = QFXPricingAudit.classify(s).rawValue
+            let row = [
+                s.date,
+                s.ss_id,
+                esc(s.city),
+                esc(s.cinema),
+                esc(s.hall),
+                esc(s.movie),
+                esc(s.show_time),
+                String(s.capacity),
+                String(s.sold),
+                String(s.boxoffice_sold),
+                String(s.online_sold),
+                String(s.other_sold),
+                String(format: "%.1f", s.occupancy_pct),
+                String(format: "%.2f", s.gross_npr),
+                String(format: "%.2f", s.net_npr),
+                status
+            ].joined(separator: ",")
+            lines.append(row)
+        }
+
+        let csv = lines.joined(separator: "\n")
+        do {
+            try csv.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            return nil
         }
     }
 }
