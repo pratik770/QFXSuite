@@ -39,6 +39,51 @@ private struct BINormalizedDayPoint: Identifiable {
     let cumulativeGross: Double
 }
 
+private struct BISlotSummary: Identifiable {
+    var id: String { slot }
+    let slot: String
+    let shows: Int
+    let sold: Int
+    let capacity: Int
+    let gross: Double
+
+    var occupancy: Double { capacity > 0 ? (Double(sold) / Double(capacity)) * 100.0 : 0 }
+    var revPerShow: Double { shows > 0 ? gross / Double(shows) : 0 }
+}
+
+private struct BIChannelBranchRow: Identifiable {
+    var id: String { branch }
+    let branch: String
+    let boSold: Int
+    let onlSold: Int
+    let otherSold: Int
+    let boGross: Double
+    let onlGross: Double
+    let totalGross: Double
+
+    var onlPct: Double {
+        let tot = boSold + onlSold
+        return tot > 0 ? (Double(onlSold) / Double(tot)) * 100.0 : 0
+    }
+    var boPct: Double {
+        let tot = boSold + onlSold
+        return tot > 0 ? (Double(boSold) / Double(tot)) * 100.0 : 0
+    }
+}
+
+private struct BIChannelMovieRow: Identifiable {
+    var id: String { movie }
+    let movie: String
+    let boSold: Int
+    let onlSold: Int
+    let totalGross: Double
+
+    var onlPct: Double {
+        let tot = boSold + onlSold
+        return tot > 0 ? (Double(onlSold) / Double(tot)) * 100.0 : 0
+    }
+}
+
 private func aggregateDailyPoints(_ daily: [BIDailyPoint], by granularity: BIChartGranularity) -> [BIAggregatedPoint] {
     if granularity == .daily {
         return daily.map {
@@ -158,12 +203,19 @@ struct QFXCinemaIntelligenceView: View {
                 BIMoviesTab(movies: snapshot.movies, allShows: snapshot.shows)
                     .tabItem { Label("Movies", systemImage: "film") }
 
-                // 4. SHOWTIME ANALYTICS HEATMAP
+                // 4. SHOWTIME INTELLIGENCE (Subphase 3D)
                 BIShowtimeTab(shows: snapshot.shows)
                     .tabItem { Label("Showtimes", systemImage: "clock.fill") }
 
-                // 5. MORE (Branches, Market Intelligence, Data Explorer)
+                // 5. MORE (Channels, Branches, Market Intelligence, Data Explorer)
                 List {
+                    NavigationLink {
+                        BIChannelIntelTab(shows: snapshot.shows, kpi: snapshot.kpi)
+                            .navigationTitle("Sales Channels")
+                    } label: {
+                        Label("Sales Channels (BO vs Online)", systemImage: "arrow.left.arrow.right.circle.fill")
+                    }
+
                     NavigationLink {
                         BIBranchesTab(branches: snapshot.branches)
                             .navigationTitle("Cinema & Branches")
@@ -429,7 +481,7 @@ private struct BIGlobalFilterSheet: View {
     }
 }
 
-// MARK: - 1. Overview Tab (Interactive Chart Engine — Subphase 3B)
+// MARK: - 1. Overview Tab
 private struct BIOverviewTab: View {
     @Binding var filter: BIGlobalFilter
     let allShowsForFilter: [ShowRecord]
@@ -461,7 +513,6 @@ private struct BIOverviewTab: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
-                // Date Preset Pills + Filter Trigger
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(BIDatePreset.allCases) { p in
@@ -508,7 +559,6 @@ private struct BIOverviewTab: View {
                     }
                 }
 
-                // KPI Cards
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                     BIKPICard(title: "Total Gross", value: QFXBITheme.fmtNPR(kpi.totalGross, compact: true), subtitle: "Net: \(QFXBITheme.fmtNPR(kpi.totalNet, compact: true))", accentColor: QFXBITheme.positive)
                     BIKPICard(title: "Tickets Sold", value: QFXBITheme.fmtInt(kpi.totalSold), subtitle: "Cap: \(QFXBITheme.fmtInt(kpi.totalCapacity))", accentColor: QFXBITheme.accent)
@@ -521,7 +571,6 @@ private struct BIOverviewTab: View {
                     )
                 }
 
-                // BO vs. Online Channel Split
                 BISectionCard(title: "BO vs. Online Channel Split", subtitle: "Walk-in Box Office vs Online ticket share") {
                     VStack(spacing: 8) {
                         GeometryReader { geo in
@@ -556,7 +605,6 @@ private struct BIOverviewTab: View {
                     }
                 }
 
-                // Interactive Trend Chart
                 BISectionCard(title: "Gross & Net Trend", subtitle: "Scrub chart to inspect • Tap 'View Shows' to drill down") {
                     VStack(spacing: 8) {
                         HStack(spacing: 8) {
@@ -579,18 +627,13 @@ private struct BIOverviewTab: View {
                             }
                         }
 
-                        // Series Toggles
                         HStack(spacing: 8) {
-                            Button {
-                                showGrossSeries.toggle()
-                            } label: {
+                            Button { showGrossSeries.toggle() } label: {
                                 Label("Gross", systemImage: showGrossSeries ? "checkmark.circle.fill" : "circle")
                                     .font(.system(size: 11, weight: .bold))
                                     .foregroundColor(showGrossSeries ? QFXBITheme.positive : .secondary)
                             }
-                            Button {
-                                showNetSeries.toggle()
-                            } label: {
+                            Button { showNetSeries.toggle() } label: {
                                 Label("Net", systemImage: showNetSeries ? "checkmark.circle.fill" : "circle")
                                     .font(.system(size: 11, weight: .bold))
                                     .foregroundColor(showNetSeries ? QFXBITheme.accent : .secondary)
@@ -601,8 +644,7 @@ private struct BIOverviewTab: View {
                         if let pt = activePoint {
                             VStack(spacing: 6) {
                                 HStack {
-                                    Text(pt.label)
-                                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                    Text(pt.label).font(.system(size: 11.5, weight: .bold, design: .monospaced))
                                     Spacer()
                                     Text("Gross \(QFXBITheme.fmtNPR(pt.gross, compact: true))")
                                         .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -613,11 +655,9 @@ private struct BIOverviewTab: View {
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundColor(.secondary)
                                     Spacer()
-                                    Button("View Shows") {
-                                        drillDownPoint = pt
-                                    }
-                                    .font(.system(size: 10.5, weight: .bold))
-                                    .foregroundColor(QFXBITheme.accent)
+                                    Button("View Shows") { drillDownPoint = pt }
+                                        .font(.system(size: 10.5, weight: .bold))
+                                        .foregroundColor(QFXBITheme.accent)
                                 }
                             }
                             .padding(.horizontal, 10)
@@ -630,7 +670,6 @@ private struct BIOverviewTab: View {
                     }
                 }
 
-                // Highlights
                 if let bm = kpi.bestMovie {
                     BISectionCard(title: "Highlights") {
                         VStack(spacing: 6) {
@@ -646,7 +685,6 @@ private struct BIOverviewTab: View {
                     }
                 }
 
-                // Weekday vs Weekend
                 BISectionCard(title: "Weekday vs Weekend (Fri–Sat)") {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading) {
@@ -663,7 +701,6 @@ private struct BIOverviewTab: View {
                     }
                 }
 
-                // Top 10 Movies
                 BISectionCard(title: "Top 10 Movies by Gross") {
                     ForEach(Array(movies.prefix(10).enumerated()), id: \.element.id) { idx, m in
                         HStack {
@@ -700,8 +737,7 @@ private struct BIOverviewTab: View {
                         .padding(.horizontal)
                     }
 
-                    trendChartBody(height: 360)
-                        .padding()
+                    trendChartBody(height: 360).padding()
                     Spacer()
                 }
                 .navigationTitle("Trend Explorer")
@@ -831,7 +867,6 @@ private struct BIBoxOfficeTab: View {
                     }
                 }
 
-                // Movie Selector (up to 10)
                 BISectionCard(title: "Select Movies to Compare (\(compareList.count)/10)") {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack {
@@ -858,7 +893,6 @@ private struct BIBoxOfficeTab: View {
                     }
                 }
 
-                // Side-by-Side Comparison Matrix
                 BISectionCard(title: "Comparison Matrix", subtitle: "Scroll horizontally for all metrics") {
                     ScrollView(.horizontal, showsIndicators: true) {
                         VStack(alignment: .leading, spacing: 6) {
@@ -924,7 +958,7 @@ private struct BIBoxOfficeTab: View {
     }
 }
 
-// MARK: - 3. Movies & Lifecycle Profiles (Subphase 3C Longevity Filter)
+// MARK: - 3. Movies & Lifecycle Profiles (Subphase 3C)
 private struct BIMoviesTab: View {
     let movies: [BIMovieMetric]
     let allShows: [ShowRecord]
@@ -1036,17 +1070,72 @@ private struct BIMovieProfileView: View {
     }
 }
 
-// MARK: - 4. Showtime Analytics Heatmap
+// MARK: - 4. Showtime Intelligence (Subphase 3D)
 private struct BIShowtimeTab: View {
     let shows: [ShowRecord]
 
+    private var slotSummaries: [BISlotSummary] {
+        let deduped = QFXPricingAudit.deduplicate(shows).filter { $0.capacity > 0 }
+        let order = ["Morning", "Matinee", "Evening", "Night"]
+        var map: [String: (shows: Int, sold: Int, cap: Int, gross: Double)] = [:]
+        for s in deduped {
+            let slot = BIShowtimeSlotFilter.classify(showTime: s.show_time).rawValue
+            var cur = map[slot] ?? (0, 0, 0, 0)
+            cur.shows += 1
+            cur.sold += s.sold
+            cur.cap += s.capacity
+            cur.gross += max(0, s.gross_npr)
+            map[slot] = cur
+        }
+        return order.compactMap { key in
+            guard let v = map[key] else { return nil }
+            return BISlotSummary(slot: key, shows: v.shows, sold: v.sold, capacity: v.cap, gross: v.gross)
+        }
+    }
+
     var body: some View {
         let cells = QFXBIEngine.computeShowtimeHeatmap(shows)
+        let slots = slotSummaries
         let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
         let buckets = ["Morn", "Matinee", "Aftn", "Eve", "Night"]
 
         ScrollView {
             VStack(spacing: 12) {
+                BISectionCard(title: "Revenue by Time of Day", subtitle: "Uses actual screen capacity for occupancy %") {
+                    Chart(slots) { item in
+                        BarMark(x: .value("Slot", item.slot), y: .value("Gross", item.gross))
+                            .foregroundStyle(QFXBITheme.positive)
+                    }
+                    .frame(height: 170)
+                }
+
+                BISectionCard(title: "Showtime Slot Performance") {
+                    VStack(spacing: 6) {
+                        HStack {
+                            Text("Slot").frame(maxWidth: .infinity, alignment: .leading).bold()
+                            Text("Shows").frame(width: 48, alignment: .trailing).bold()
+                            Text("Occ%").frame(width: 48, alignment: .trailing).bold()
+                            Text("Rev/Sh").frame(width: 66, alignment: .trailing).bold()
+                            Text("Gross").frame(width: 68, alignment: .trailing).bold()
+                        }
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(.secondary)
+
+                        Divider()
+
+                        ForEach(slots) { s in
+                            HStack {
+                                Text(s.slot).frame(maxWidth: .infinity, alignment: .leading).bold()
+                                Text("\(s.shows)").frame(width: 48, alignment: .trailing)
+                                Text(QFXBITheme.fmtPct(s.occupancy)).frame(width: 48, alignment: .trailing)
+                                Text(QFXBITheme.fmtNPR(s.revPerShow, compact: true)).frame(width: 66, alignment: .trailing)
+                                Text(QFXBITheme.fmtNPR(s.gross, compact: true)).frame(width: 68, alignment: .trailing).foregroundColor(QFXBITheme.positive).bold()
+                            }
+                            .font(.system(size: 11, design: .monospaced))
+                        }
+                    }
+                }
+
                 BISectionCard(title: "Occupancy Heatmap (Day × Time)", subtitle: "Color intensity reflects average seat occupancy %") {
                     VStack(spacing: 6) {
                         HStack(spacing: 4) {
@@ -1085,7 +1174,91 @@ private struct BIShowtimeTab: View {
     }
 }
 
-// MARK: - 5. Cinema & Branches
+// MARK: - 5. Sales Channel Intelligence (Subphase 3D)
+private struct BIChannelIntelTab: View {
+    let shows: [ShowRecord]
+    let kpi: BIOverviewKPI
+
+    private var branchRows: [BIChannelBranchRow] {
+        let deduped = QFXPricingAudit.deduplicate(shows).filter { $0.capacity > 0 }
+        let grouped = Dictionary(grouping: deduped, by: \.cinema)
+        return grouped.map { branch, list in
+            BIChannelBranchRow(
+                branch: branch,
+                boSold: list.reduce(0) { $0 + $1.boxoffice_sold },
+                onlSold: list.reduce(0) { $0 + $1.online_sold },
+                otherSold: list.reduce(0) { $0 + $1.other_sold },
+                boGross: list.reduce(0) { $0 + max(0, $1.boxoffice_gross) },
+                onlGross: list.reduce(0) { $0 + max(0, $1.online_gross) },
+                totalGross: list.reduce(0) { $0 + max(0, $1.gross_npr) }
+            )
+        }.sorted { $0.totalGross > $1.totalGross }
+    }
+
+    private var movieRows: [BIChannelMovieRow] {
+        let deduped = QFXPricingAudit.deduplicate(shows).filter { $0.capacity > 0 }
+        let grouped = Dictionary(grouping: deduped, by: \.movie)
+        return grouped.map { movie, list in
+            BIChannelMovieRow(
+                movie: movie,
+                boSold: list.reduce(0) { $0 + $1.boxoffice_sold },
+                onlSold: list.reduce(0) { $0 + $1.online_sold },
+                totalGross: list.reduce(0) { $0 + max(0, $1.gross_npr) }
+            )
+        }.sorted { $0.totalGross > $1.totalGross }
+    }
+
+    var body: some View {
+        let channelSum = kpi.boSold + kpi.onlSold + kpi.otherSold
+        let boATP = kpi.boSold > 0 && kpi.boGross > 0 ? kpi.boGross / Double(kpi.boSold) : 0
+        let onlATP = kpi.onlSold > 0 && kpi.onlGross > 0 ? kpi.onlGross / Double(kpi.onlSold) : 0
+
+        ScrollView {
+            VStack(spacing: 12) {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    BIKPICard(title: "Box Office (Walk-in)", value: QFXBITheme.fmtPct(kpi.boSharePct), subtitle: "\(QFXBITheme.fmtInt(kpi.boSold)) tix • ATP \(QFXBITheme.fmtNPR(boATP))", accentColor: .orange)
+                    BIKPICard(title: "Online Channel", value: QFXBITheme.fmtPct(kpi.onlSharePct), subtitle: "\(QFXBITheme.fmtInt(kpi.onlSold)) tix • ATP \(QFXBITheme.fmtNPR(onlATP))", accentColor: QFXBITheme.accent)
+                }
+
+                BISectionCard(title: "Reconciliation Check (No Double-Counting)") {
+                    VStack(spacing: 4) {
+                        HStack { Text("BO + Online + Other"); Spacer(); Text(QFXBITheme.fmtInt(channelSum)).bold().monospaced() }
+                        HStack { Text("Total Tickets Sold"); Spacer(); Text(QFXBITheme.fmtInt(kpi.totalSold)).bold().monospaced() }
+                    }
+                    .font(.caption)
+                }
+
+                BISectionCard(title: "Branch-wise Channel Split") {
+                    ForEach(branchRows.prefix(15)) { b in
+                        HStack {
+                            Text(b.branch).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                            Spacer()
+                            Text("BO \(Int(b.boPct.rounded()))% / ONL \(Int(b.onlPct.rounded()))%")
+                                .font(.caption.monospaced().bold())
+                                .foregroundColor(QFXBITheme.accent)
+                        }
+                    }
+                }
+
+                BISectionCard(title: "Movie-wise Online Share (Top 15)") {
+                    ForEach(movieRows.prefix(15)) { m in
+                        HStack {
+                            Text(m.movie).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                            Spacer()
+                            Text("ONL \(Int(m.onlPct.rounded()))%")
+                                .font(.caption.monospaced().bold())
+                                .foregroundColor(QFXBITheme.positive)
+                        }
+                    }
+                }
+            }
+            .padding(12)
+        }
+        .background(QFXBITheme.canvas)
+    }
+}
+
+// MARK: - 6. Cinema & Branches
 private struct BIBranchesTab: View {
     let branches: [BIBranchMetric]
 
@@ -1108,7 +1281,7 @@ private struct BIBranchesTab: View {
     }
 }
 
-// MARK: - 6. Market Intelligence (Bubble Scatter)
+// MARK: - 7. Market Intelligence (Bubble Scatter)
 private struct BIMarketIntelTab: View {
     let movies: [BIMovieMetric]
 
@@ -1145,7 +1318,7 @@ private struct BIMarketIntelTab: View {
     }
 }
 
-// MARK: - 7. Paginated Data Explorer
+// MARK: - 8. Paginated Data Explorer
 private struct BIDataExplorerTab: View {
     let shows: [ShowRecord]
     @State private var query = ""
