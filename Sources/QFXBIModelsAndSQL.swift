@@ -51,7 +51,7 @@ enum QFXPricingAudit {
     }
 }
 
-// MARK: - Date Presets
+// MARK: - Date Presets & Global Filter System (Subphase 3A)
 enum BIDatePreset: String, CaseIterable, Identifiable, Sendable {
     case last7 = "7D"
     case last30 = "30D"
@@ -61,6 +61,77 @@ enum BIDatePreset: String, CaseIterable, Identifiable, Sendable {
     case custom = "Custom"
 
     var id: String { rawValue }
+}
+
+enum BISalesChannelFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "ALL"
+    case boxOffice = "Box Office"
+    case online = "Online"
+
+    var id: String { rawValue }
+}
+
+enum BIShowtimeSlotFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "ALL"
+    case morning = "Morning"
+    case matinee = "Matinee"
+    case evening = "Evening"
+    case night = "Night"
+
+    var id: String { rawValue }
+
+    static func classify(showTime: String) -> BIShowtimeSlotFilter {
+        let mins = QFXHelpers.parseTimeMinutes(showTime)
+        if mins < 12 * 60 { return .morning }
+        if mins < 16 * 60 { return .matinee }
+        if mins < 20 * 60 { return .evening }
+        return .night
+    }
+}
+
+struct BIGlobalFilter: Equatable, Sendable {
+    var preset: BIDatePreset = .last30
+    var customStart: String = QFXHelpers.todayString()
+    var customEnd: String = QFXHelpers.todayString()
+    var city: String = "ALL"
+    var branch: String = "ALL"
+    var movie: String = "ALL"
+    var language: String = "ALL"
+    var genre: String = "ALL"
+    var screen: String = "ALL"
+    var showtime: BIShowtimeSlotFilter = .all
+    var channel: BISalesChannelFilter = .all
+
+    var activeFilterCount: Int {
+        var c = 0
+        if city != "ALL" { c += 1 }
+        if branch != "ALL" { c += 1 }
+        if movie != "ALL" { c += 1 }
+        if language != "ALL" { c += 1 }
+        if genre != "ALL" { c += 1 }
+        if screen != "ALL" { c += 1 }
+        if showtime != .all { c += 1 }
+        if channel != .all { c += 1 }
+        return c
+    }
+
+    var signature: String {
+        "\(preset.rawValue)|\(customStart)|\(customEnd)|\(city)|\(branch)|\(movie)|\(language)|\(genre)|\(screen)|\(showtime.rawValue)|\(channel.rawValue)"
+    }
+
+    mutating func clearAll(keepDatePreset: Bool = true) {
+        if !keepDatePreset {
+            preset = .last30
+        }
+        city = "ALL"
+        branch = "ALL"
+        movie = "ALL"
+        language = "ALL"
+        genre = "ALL"
+        screen = "ALL"
+        showtime = .all
+        channel = .all
+    }
 }
 
 // MARK: - BI Result Models
@@ -74,6 +145,7 @@ struct BIOverviewKPI: Sendable {
     let avgOccupancy: Double
     let avgTicketPrice: Double
     let avgRevenuePerShow: Double
+    let revPerAvailableSeat: Double
     let boSold: Int
     let onlSold: Int
     let otherSold: Int
@@ -232,6 +304,7 @@ struct BISnapshot: Sendable {
         kpi: BIOverviewKPI(
             totalGross: 0, totalNet: 0, totalSold: 0, totalCapacity: 0, totalShows: 0,
             moviesTracked: 0, avgOccupancy: 0, avgTicketPrice: 0, avgRevenuePerShow: 0,
+            revPerAvailableSeat: 0,
             boSold: 0, onlSold: 0, otherSold: 0, boGross: 0, onlGross: 0,
             pricePendingShows: 0, pricePendingSold: 0, freeShows: 0, freeTickets: 0, cancelledShows: 0,
             weekdayGross: 0, weekdayShows: 0, weekendGross: 0, weekendShows: 0,
@@ -279,6 +352,47 @@ enum QFXBIEngine {
         }
     }
 
+    static func applyGlobalFilter(
+        _ shows: [ShowRecord],
+        filter: BIGlobalFilter,
+        metadataMap: [String: BIMovieMetadata]
+    ) -> [ShowRecord] {
+        var list = filterByDate(shows, preset: filter.preset, customStart: filter.customStart, customEnd: filter.customEnd)
+        if filter.city != "ALL" { list = list.filter { $0.city == filter.city } }
+        if filter.branch != "ALL" { list = list.filter { $0.cinema == filter.branch } }
+        if filter.movie != "ALL" { list = list.filter { $0.movie == filter.movie } }
+        if filter.screen != "ALL" { list = list.filter { $0.hall == filter.screen } }
+        if filter.language != "ALL" {
+            list = list.filter { (metadataMap[$0.movie]?.language ?? "Unknown") == filter.language }
+        }
+        if filter.genre != "ALL" {
+            list = list.filter { (metadataMap[$0.movie]?.genre ?? "Unknown") == filter.genre }
+        }
+        if filter.showtime != .all {
+            list = list.filter { BIShowtimeSlotFilter.classify(showTime: $0.show_time) == filter.showtime }
+        }
+        switch filter.channel {
+        case .all: break
+        case .boxOffice: list = list.filter { $0.boxoffice_sold > 0 }
+        case .online: list = list.filter { $0.online_sold > 0 }
+        }
+        return list
+    }
+
+    static func computeSnapshot(
+        allShows: [ShowRecord],
+        filter: BIGlobalFilter,
+        metadataMap: [String: BIMovieMetadata]
+    ) -> BISnapshot {
+        let list = applyGlobalFilter(allShows, filter: filter, metadataMap: metadataMap)
+        let kpi = computeOverview(list)
+        let daily = computeDailySeries(list)
+        let movies = computeMovieMetrics(list)
+        let branches = computeBranchMetrics(list)
+        return BISnapshot(shows: list, kpi: kpi, daily: daily, movies: movies, branches: branches)
+    }
+
+    /// Legacy overload kept for compatibility with earlier callers.
     static func computeSnapshot(
         allShows: [ShowRecord],
         preset: BIDatePreset,
@@ -287,15 +401,13 @@ enum QFXBIEngine {
         city: String,
         branch: String
     ) -> BISnapshot {
-        var list = filterByDate(allShows, preset: preset, customStart: customStart, customEnd: customEnd)
-        if city != "ALL" { list = list.filter { $0.city == city } }
-        if branch != "ALL" { list = list.filter { $0.cinema == branch } }
-
-        let kpi = computeOverview(list)
-        let daily = computeDailySeries(list)
-        let movies = computeMovieMetrics(list)
-        let branches = computeBranchMetrics(list)
-        return BISnapshot(shows: list, kpi: kpi, daily: daily, movies: movies, branches: branches)
+        var f = BIGlobalFilter()
+        f.preset = preset
+        f.customStart = customStart
+        f.customEnd = customEnd
+        f.city = city
+        f.branch = branch
+        return computeSnapshot(allShows: allShows, filter: f, metadataMap: [:])
     }
 
     static func computeOverview(_ rawShows: [ShowRecord]) -> BIOverviewKPI {
@@ -375,6 +487,7 @@ enum QFXBIEngine {
         let avgATP = pricedSold > 0 ? (pricedGross / Double(pricedSold)) : 0
         let validShows = max(0, shows.count - cancelledShows)
         let avgRevShow = validShows > 0 ? (totalGross / Double(validShows)) : 0
+        let revPAS = totalCap > 0 ? (totalGross / Double(totalCap)) : 0
 
         let bm = byMovie.max { $0.value < $1.value }.map { ($0.key, $0.value) }
         let bd = byDay.max { $0.value < $1.value }.map { ($0.key, $0.value) }
@@ -385,6 +498,7 @@ enum QFXBIEngine {
             totalSold: totalSold, totalCapacity: totalCap,
             totalShows: validShows, moviesTracked: byMovie.count,
             avgOccupancy: avgOcc, avgTicketPrice: avgATP, avgRevenuePerShow: avgRevShow,
+            revPerAvailableSeat: revPAS,
             boSold: boSold, onlSold: onlSold, otherSold: otherSold,
             boGross: boGross, onlGross: onlGross,
             pricePendingShows: pendingShows, pricePendingSold: pendingSold,
@@ -565,7 +679,7 @@ enum QFXBIEngine {
     }
 }
 
-// MARK: - CSV Export Helper (Phase 3)
+// MARK: - CSV Export Helper
 enum QFXBICSVExporter {
     static func writeTempCSV(for shows: [ShowRecord], label: String) -> URL? {
         let safeLabel = label.replacingOccurrences(of: " ", with: "_")
