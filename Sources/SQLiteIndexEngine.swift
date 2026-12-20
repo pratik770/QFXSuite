@@ -23,7 +23,7 @@ struct SQLAnalyticsQueryFilter: Sendable {
     var cinema: String = "ALL"
     var movie: String = "ALL"
     var slot: String = "ALL" // "ALL", "Morning", "Matinee", "Evening", "Night"
-    var dayNumber: Int = 0    // 0 = ALL
+    var dayNumber: Int = 0 // 0 = ALL
 }
 
 struct SQLKPIResult: Sendable {
@@ -40,13 +40,50 @@ struct SQLKPIResult: Sendable {
     let otherSold: Int
     let boGross: Double
     let onlGross: Double
+    // Phase 2 accuracy fields
+    let pricedSold: Int
+    let pricedGrossNPR: Double
+    let pricePendingShows: Int
+    let pricePendingSold: Int
+    let cancelledShows: Int
+
+    init(
+        dayCount: Int, minDate: String, maxDate: String, showCount: Int,
+        sold: Int, capacity: Int, grossNPR: Double, netNPR: Double,
+        boSold: Int, onlSold: Int, otherSold: Int, boGross: Double, onlGross: Double,
+        pricedSold: Int = 0, pricedGrossNPR: Double = 0,
+        pricePendingShows: Int = 0, pricePendingSold: Int = 0, cancelledShows: Int = 0
+    ) {
+        self.dayCount = dayCount
+        self.minDate = minDate
+        self.maxDate = maxDate
+        self.showCount = showCount
+        self.sold = sold
+        self.capacity = capacity
+        self.grossNPR = grossNPR
+        self.netNPR = netNPR
+        self.boSold = boSold
+        self.onlSold = onlSold
+        self.otherSold = otherSold
+        self.boGross = boGross
+        self.onlGross = onlGross
+        self.pricedSold = pricedSold
+        self.pricedGrossNPR = pricedGrossNPR
+        self.pricePendingShows = pricePendingShows
+        self.pricePendingSold = pricePendingSold
+        self.cancelledShows = cancelledShows
+    }
 
     var occupancyPct: Double {
         capacity > 0 ? (Double(sold) / Double(capacity)) * 100.0 : 0.0
     }
 
+    /// True paid ATP: excludes shows with sold > 0 and gross <= 0 (pending/missing prices).
     var atp: Int {
-        sold > 0 ? Int((grossNPR / Double(sold)).rounded()) : 0
+        if pricedSold > 0 {
+            return Int((pricedGrossNPR / Double(pricedSold)).rounded())
+        }
+        return sold > 0 && grossNPR > 0 ? Int((grossNPR / Double(sold)).rounded()) : 0
     }
 
     var boPct: Double {
@@ -73,6 +110,30 @@ struct SQLRankedGroupRow: Identifiable, Sendable {
     let onl: Int
     let boGross: Double
     let onlGross: Double
+    let pricedSold: Int
+    let pricedGross: Double
+    let pricePendingShows: Int
+
+    init(
+        key: String, activeDays: Int, shows: Int, sold: Int, cap: Int,
+        gross: Double, net: Double, bo: Int, onl: Int, boGross: Double, onlGross: Double,
+        pricedSold: Int = 0, pricedGross: Double = 0, pricePendingShows: Int = 0
+    ) {
+        self.key = key
+        self.activeDays = activeDays
+        self.shows = shows
+        self.sold = sold
+        self.cap = cap
+        self.gross = gross
+        self.net = net
+        self.bo = bo
+        self.onl = onl
+        self.boGross = boGross
+        self.onlGross = onlGross
+        self.pricedSold = pricedSold
+        self.pricedGross = pricedGross
+        self.pricePendingShows = pricePendingShows
+    }
 
     var occ: Double {
         cap > 0 ? (Double(sold) / Double(cap)) * 100.0 : 0.0
@@ -83,7 +144,10 @@ struct SQLRankedGroupRow: Identifiable, Sendable {
     }
 
     var atp: Int {
-        sold > 0 ? Int((gross / Double(sold)).rounded()) : 0
+        if pricedSold > 0 {
+            return Int((pricedGross / Double(pricedSold)).rounded())
+        }
+        return sold > 0 && gross > 0 ? Int((gross / Double(sold)).rounded()) : 0
     }
 
     var onlPct: Int {
@@ -102,13 +166,37 @@ struct SQLDailySummaryRow: Identifiable, Sendable {
     let net: Double
     let bo: Int
     let onl: Int
+    let pricedSold: Int
+    let pricedGross: Double
+    let pricePendingShows: Int
+
+    init(
+        date: String, shows: Int, sold: Int, cap: Int,
+        gross: Double, net: Double, bo: Int, onl: Int,
+        pricedSold: Int = 0, pricedGross: Double = 0, pricePendingShows: Int = 0
+    ) {
+        self.date = date
+        self.shows = shows
+        self.sold = sold
+        self.cap = cap
+        self.gross = gross
+        self.net = net
+        self.bo = bo
+        self.onl = onl
+        self.pricedSold = pricedSold
+        self.pricedGross = pricedGross
+        self.pricePendingShows = pricePendingShows
+    }
 
     var occupancy: Double {
         cap > 0 ? (Double(sold) / Double(cap)) * 100.0 : 0.0
     }
 
     var atp: Int {
-        sold > 0 ? Int((gross / Double(sold)).rounded()) : 0
+        if pricedSold > 0 {
+            return Int((pricedGross / Double(pricedSold)).rounded())
+        }
+        return sold > 0 && gross > 0 ? Int((gross / Double(sold)).rounded()) : 0
     }
 
     var boPct: Int {
@@ -298,6 +386,8 @@ final class SQLiteIndexEngine: @unchecked Sendable {
 
         execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_shows_ss_id_unique ON shows(ss_id);")
         execSQL("CREATE INDEX IF NOT EXISTS idx_shows_date_city_cinema ON shows(date, city, cinema);")
+        execSQL("CREATE INDEX IF NOT EXISTS idx_shows_city_cinema_date ON shows(city, cinema, date);")
+        execSQL("CREATE INDEX IF NOT EXISTS idx_shows_date_gross_sold ON shows(date, gross_npr, sold, capacity);")
         execSQL("CREATE INDEX IF NOT EXISTS idx_shows_movie_date ON shows(movie, date);")
         execSQL("CREATE INDEX IF NOT EXISTS idx_shows_cinema_date ON shows(cinema, date);")
         execSQL("CREATE INDEX IF NOT EXISTS idx_shows_city_date ON shows(city, date);")
@@ -432,9 +522,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
     }
 
     func rowCount(dbURL: URL? = nil) -> Int {
-        queue.sync {
-            rowCountSync()
-        }
+        queue.sync { rowCountSync() }
     }
 
     private func rowCountSync() -> Int {
@@ -451,9 +539,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
     }
 
     func fetchDistinctDates(dbURL: URL? = nil) -> Set<String> {
-        queue.sync {
-            fetchDistinctDatesSync()
-        }
+        queue.sync { fetchDistinctDatesSync() }
     }
 
     private func fetchDistinctDatesSync() -> Set<String> {
@@ -489,21 +575,15 @@ final class SQLiteIndexEngine: @unchecked Sendable {
     }
 
     func fetchAllShows(dbURL: URL? = nil) -> [ShowRecord] {
-        queue.sync {
-            fetchShowsSync(whereSQL: "", bindings: [], limit: 250_000)
-        }
+        queue.sync { fetchShowsSync(whereSQL: "", bindings: [], limit: 250_000) }
     }
 
     func fetchShowsSince(minDate: String, dbURL: URL? = nil) -> [ShowRecord] {
-        queue.sync {
-            fetchShowsSync(whereSQL: "WHERE date >= ?", bindings: [.text(minDate)], limit: 250_000)
-        }
+        queue.sync { fetchShowsSync(whereSQL: "WHERE date >= ?", bindings: [.text(minDate)], limit: 250_000) }
     }
 
     func fetchShowsList(forDate date: String, dbURL: URL? = nil) -> [ShowRecord] {
-        queue.sync {
-            fetchShowsSync(whereSQL: "WHERE date = ?", bindings: [.text(date)], limit: 5_000)
-        }
+        queue.sync { fetchShowsSync(whereSQL: "WHERE date = ?", bindings: [.text(date)], limit: 5_000) }
     }
 
     func fetchShows(forDate date: String, dbURL: URL? = nil) -> [String: ShowRecord] {
@@ -786,6 +866,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                 }
             }
 
+            execSQL("ANALYZE;")
             execSQL("PRAGMA wal_checkpoint(TRUNCATE);")
 
             let finalRows = rowCountSync()
@@ -850,6 +931,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
 
         execSQL("BEGIN IMMEDIATE TRANSACTION;")
 
+        // Phase 2 pricing safety: never overwrite a known positive gross/net with 0 from a pending snapshot.
         let sql = """
         INSERT INTO shows (
             ss_id, date, city, cinema, hall, movie, show_time, slot_label,
@@ -871,10 +953,26 @@ final class SQLiteIndexEngine: @unchecked Sendable {
             boxoffice_sold = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.boxoffice_sold ELSE MAX(shows.boxoffice_sold, excluded.boxoffice_sold) END,
             online_sold = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.online_sold ELSE MAX(shows.online_sold, excluded.online_sold) END,
             other_sold = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.other_sold ELSE MAX(shows.other_sold, excluded.other_sold) END,
-            gross_npr = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.gross_npr ELSE MAX(shows.gross_npr, excluded.gross_npr) END,
-            net_npr = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.net_npr ELSE MAX(shows.net_npr, excluded.net_npr) END,
-            boxoffice_gross = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.boxoffice_gross ELSE MAX(shows.boxoffice_gross, excluded.boxoffice_gross) END,
-            online_gross = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.online_gross ELSE MAX(shows.online_gross, excluded.online_gross) END,
+            gross_npr = CASE
+                WHEN excluded.gross_npr > 0 THEN excluded.gross_npr
+                WHEN shows.gross_npr > 0 THEN shows.gross_npr
+                ELSE 0
+            END,
+            net_npr = CASE
+                WHEN excluded.net_npr > 0 THEN excluded.net_npr
+                WHEN shows.net_npr > 0 THEN shows.net_npr
+                ELSE 0
+            END,
+            boxoffice_gross = CASE
+                WHEN excluded.boxoffice_gross > 0 THEN excluded.boxoffice_gross
+                WHEN shows.boxoffice_gross > 0 THEN shows.boxoffice_gross
+                ELSE 0
+            END,
+            online_gross = CASE
+                WHEN excluded.online_gross > 0 THEN excluded.online_gross
+                WHEN shows.online_gross > 0 THEN shows.online_gross
+                ELSE 0
+            END,
             occupancy_pct = CASE WHEN excluded.has_seat_snapshot = 1 THEN excluded.occupancy_pct ELSE MAX(shows.occupancy_pct, excluded.occupancy_pct) END,
             ticket_prices = CASE WHEN excluded.ticket_prices != '' THEN excluded.ticket_prices ELSE shows.ticket_prices END,
             channel_breakdown = CASE WHEN excluded.channel_breakdown != '' THEN excluded.channel_breakdown ELSE shows.channel_breakdown END,
@@ -1001,17 +1099,18 @@ final class SQLiteIndexEngine: @unchecked Sendable {
         sqlite3_finalize(updateStmt)
     }
 
-    // MARK: - Direct SQL Analytics Queries
+    // MARK: - Direct SQL Analytics Queries (Accurate Paid ATP)
 
     func queryKPI(filter: SQLAnalyticsQueryFilter) async -> SQLKPIResult {
         await withCheckedContinuation { continuation in
             queue.async { [weak self] in
+                let empty = SQLKPIResult(
+                    dayCount: 0, minDate: "", maxDate: "", showCount: 0,
+                    sold: 0, capacity: 0, grossNPR: 0, netNPR: 0,
+                    boSold: 0, onlSold: 0, otherSold: 0, boGross: 0, onlGross: 0
+                )
                 guard let self = self, let db = self.db else {
-                    continuation.resume(returning: SQLKPIResult(
-                        dayCount: 0, minDate: "", maxDate: "", showCount: 0,
-                        sold: 0, capacity: 0, grossNPR: 0, netNPR: 0,
-                        boSold: 0, onlSold: 0, otherSold: 0, boGross: 0, onlGross: 0
-                    ))
+                    continuation.resume(returning: empty)
                     return
                 }
 
@@ -1030,29 +1129,25 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                     COALESCE(SUM(online_sold), 0),
                     COALESCE(SUM(other_sold), 0),
                     COALESCE(SUM(boxoffice_gross), 0.0),
-                    COALESCE(SUM(online_gross), 0.0)
+                    COALESCE(SUM(online_gross), 0.0),
+                    COALESCE(SUM(CASE WHEN sold > 0 AND gross_npr > 0 THEN sold ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN sold > 0 AND gross_npr > 0 THEN gross_npr ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN sold > 0 AND gross_npr <= 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN sold > 0 AND gross_npr <= 0 THEN sold ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN capacity <= 0 THEN 1 ELSE 0 END), 0)
                 FROM shows
                 \(whereClause);
                 """
 
                 var stmt: OpaquePointer?
                 guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                    continuation.resume(returning: SQLKPIResult(
-                        dayCount: 0, minDate: "", maxDate: "", showCount: 0,
-                        sold: 0, capacity: 0, grossNPR: 0, netNPR: 0,
-                        boSold: 0, onlSold: 0, otherSold: 0, boGross: 0, onlGross: 0
-                    ))
+                    continuation.resume(returning: empty)
                     return
                 }
 
                 self.applyBindings(bindings, to: stmt)
 
-                var result = SQLKPIResult(
-                    dayCount: 0, minDate: "", maxDate: "", showCount: 0,
-                    sold: 0, capacity: 0, grossNPR: 0, netNPR: 0,
-                    boSold: 0, onlSold: 0, otherSold: 0, boGross: 0, onlGross: 0
-                )
-
+                var result = empty
                 if sqlite3_step(stmt) == SQLITE_ROW {
                     result = SQLKPIResult(
                         dayCount: Int(sqlite3_column_int(stmt, 0)),
@@ -1067,7 +1162,12 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                         onlSold: Int(sqlite3_column_int64(stmt, 9)),
                         otherSold: Int(sqlite3_column_int64(stmt, 10)),
                         boGross: sqlite3_column_double(stmt, 11),
-                        onlGross: sqlite3_column_double(stmt, 12)
+                        onlGross: sqlite3_column_double(stmt, 12),
+                        pricedSold: Int(sqlite3_column_int64(stmt, 13)),
+                        pricedGrossNPR: sqlite3_column_double(stmt, 14),
+                        pricePendingShows: Int(sqlite3_column_int64(stmt, 15)),
+                        pricePendingSold: Int(sqlite3_column_int64(stmt, 16)),
+                        cancelledShows: Int(sqlite3_column_int64(stmt, 17))
                     )
                 }
 
@@ -1106,15 +1206,18 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                     COALESCE(SUM(online_sold), 0) AS onl_sum,
                     COALESCE(SUM(boxoffice_gross), 0.0) AS bo_gross_sum,
                     COALESCE(SUM(online_gross), 0.0) AS onl_gross_sum,
+                    COALESCE(SUM(CASE WHEN sold > 0 AND gross_npr > 0 THEN sold ELSE 0 END), 0) AS priced_sold_sum,
+                    COALESCE(SUM(CASE WHEN sold > 0 AND gross_npr > 0 THEN gross_npr ELSE 0.0 END), 0.0) AS priced_gross_sum,
+                    COALESCE(SUM(CASE WHEN sold > 0 AND gross_npr <= 0 THEN 1 ELSE 0 END), 0) AS pending_cnt,
                     CASE WHEN COALESCE(SUM(capacity), 0) > 0
-                         THEN (CAST(SUM(sold) AS REAL) / SUM(capacity)) * 100.0
-                         ELSE 0.0 END AS occ_val,
-                    CASE WHEN COALESCE(SUM(sold), 0) > 0
-                         THEN SUM(gross_npr) / SUM(sold)
-                         ELSE 0.0 END AS atp_val,
+                        THEN (CAST(SUM(sold) AS REAL) / SUM(capacity)) * 100.0
+                        ELSE 0.0 END AS occ_val,
+                    CASE WHEN COALESCE(SUM(CASE WHEN sold > 0 AND gross_npr > 0 THEN sold ELSE 0 END), 0) > 0
+                        THEN SUM(CASE WHEN sold > 0 AND gross_npr > 0 THEN gross_npr ELSE 0.0 END) / SUM(CASE WHEN sold > 0 AND gross_npr > 0 THEN sold ELSE 0 END)
+                        ELSE 0.0 END AS atp_val,
                     CASE WHEN (COALESCE(SUM(boxoffice_sold), 0) + COALESCE(SUM(online_sold), 0)) > 0
-                         THEN CAST(SUM(online_sold) AS REAL) / (SUM(boxoffice_sold) + SUM(online_sold))
-                         ELSE 0.0 END AS onl_share
+                        THEN CAST(SUM(online_sold) AS REAL) / (SUM(boxoffice_sold) + SUM(online_sold))
+                        ELSE 0.0 END AS onl_share
                 FROM shows
                 \(whereClause)
                 GROUP BY \(col)
@@ -1145,7 +1248,10 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                         bo: Int(sqlite3_column_int64(stmt, 7)),
                         onl: Int(sqlite3_column_int64(stmt, 8)),
                         boGross: sqlite3_column_double(stmt, 9),
-                        onlGross: sqlite3_column_double(stmt, 10)
+                        onlGross: sqlite3_column_double(stmt, 10),
+                        pricedSold: Int(sqlite3_column_int64(stmt, 11)),
+                        pricedGross: sqlite3_column_double(stmt, 12),
+                        pricePendingShows: Int(sqlite3_column_int64(stmt, 13))
                     ))
                 }
 
@@ -1176,7 +1282,10 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                     COALESCE(SUM(gross_npr), 0.0),
                     COALESCE(SUM(net_npr), 0.0),
                     COALESCE(SUM(boxoffice_sold), 0),
-                    COALESCE(SUM(online_sold), 0)
+                    COALESCE(SUM(online_sold), 0),
+                    COALESCE(SUM(CASE WHEN sold > 0 AND gross_npr > 0 THEN sold ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN sold > 0 AND gross_npr > 0 THEN gross_npr ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN sold > 0 AND gross_npr <= 0 THEN 1 ELSE 0 END), 0)
                 FROM shows
                 \(whereClause)
                 GROUP BY date
@@ -1202,7 +1311,10 @@ final class SQLiteIndexEngine: @unchecked Sendable {
                         gross: sqlite3_column_double(stmt, 4),
                         net: sqlite3_column_double(stmt, 5),
                         bo: Int(sqlite3_column_int64(stmt, 6)),
-                        onl: Int(sqlite3_column_int64(stmt, 7))
+                        onl: Int(sqlite3_column_int64(stmt, 7)),
+                        pricedSold: Int(sqlite3_column_int64(stmt, 8)),
+                        pricedGross: sqlite3_column_double(stmt, 9),
+                        pricePendingShows: Int(sqlite3_column_int64(stmt, 10))
                     )
                 }
 
@@ -1352,7 +1464,7 @@ final class SQLiteIndexEngine: @unchecked Sendable {
     private func fetchShowsSync(whereSQL: String, bindings: [SQLBindValue], limit: Int?) -> [ShowRecord] {
         guard let db = db else { return [] }
         let hasLimit = (limit ?? 0) > 0
-        let limitClause = hasLimit ? "\n        LIMIT ?;" : ";"
+        let limitClause = hasLimit ? "\n LIMIT ?;" : ";"
         let sql = """
         SELECT
             ss_id, date, city, cinema, hall, movie, show_time,
