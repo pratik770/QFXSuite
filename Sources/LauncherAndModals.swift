@@ -14,6 +14,7 @@ struct LauncherView: View {
     let onOpenSSIDScan: () -> Void
     let onOpenDashboard: () -> Void
     let onOpenAnalytics: () -> Void
+    let onOpenIntelligence: () -> Void
     let onOpenPortArchive: () -> Void
     let onOpenDriveSync: () -> Void
 
@@ -164,6 +165,17 @@ struct LauncherView: View {
                         action: {
                             isDateFieldFocused = false
                             onOpenAnalytics()
+                        }
+                    )
+
+                    ActionCardButton(
+                        title: "🧠 QFX Intelligence",
+                        trailingBadge: "NEW BI",
+                        subtitle: "Overview, Day-1 curves, movie lifecycles, showtime heatmap & data explorer",
+                        color: Color(hex: "#4F46E5"),
+                        action: {
+                            isDateFieldFocused = false
+                            onOpenIntelligence()
                         }
                     )
 
