@@ -1,34 +1,98 @@
 import SwiftUI
 import Charts
 
+// MARK: - Chart Aggregation Granularity (Subphase 3B)
+private enum BIChartGranularity: String, CaseIterable, Identifiable {
+    case daily = "Daily"
+    case weekly = "Weekly"
+    case monthly = "Monthly"
+    var id: String { rawValue }
+}
+
+private struct BIAggregatedPoint: Identifiable {
+    var id: String { label }
+    let label: String
+    let dateKeys: Set<String>
+    let gross: Double
+    let net: Double
+    let sold: Int
+    let capacity: Int
+    let shows: Int
+
+    var occupancy: Double {
+        capacity > 0 ? (Double(sold) / Double(capacity)) * 100.0 : 0
+    }
+}
+
+private func aggregateDailyPoints(_ daily: [BIDailyPoint], by granularity: BIChartGranularity) -> [BIAggregatedPoint] {
+    if granularity == .daily {
+        return daily.map {
+            BIAggregatedPoint(
+                label: $0.date,
+                dateKeys: [$0.date],
+                gross: $0.gross,
+                net: $0.net,
+                sold: $0.sold,
+                capacity: $0.capacity,
+                shows: $0.shows
+            )
+        }
+    }
+
+    let df = DateFormatter()
+    df.locale = Locale(identifier: "en_US_POSIX")
+    df.dateFormat = "yyyy-MM-dd"
+    let cal = Calendar.current
+
+    var buckets: [String: (keys: Set<String>, gross: Double, net: Double, sold: Int, cap: Int, shows: Int)] = [:]
+    for pt in daily {
+        let key: String
+        if granularity == .monthly {
+            key = String(pt.date.prefix(7)) // yyyy-MM
+        } else if let d = df.date(from: pt.date) {
+            let comps = cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: d)
+            key = String(format: "%04d-W%02d", comps.yearForWeekOfYear ?? 0, comps.weekOfYear ?? 0)
+        } else {
+            key = pt.date
+        }
+        var cur = buckets[key] ?? ([], 0, 0, 0, 0, 0)
+        cur.keys.insert(pt.date)
+        cur.gross += pt.gross
+        cur.net += pt.net
+        cur.sold += pt.sold
+        cur.cap += pt.capacity
+        cur.shows += pt.shows
+        buckets[key] = cur
+    }
+
+    return buckets.map { k, v in
+        BIAggregatedPoint(
+            label: k,
+            dateKeys: v.keys,
+            gross: v.gross,
+            net: v.net,
+            sold: v.sold,
+            capacity: v.cap,
+            shows: v.shows
+        )
+    }.sorted { $0.label < $1.label }
+}
+
+// MARK: - Main View
 struct QFXCinemaIntelligenceView: View {
     @ObservedObject private var storage = QFXStorage.shared
-    @State private var preset: BIDatePreset = .last30
-    @State private var customStart: String = QFXHelpers.todayString()
-    @State private var customEnd: String = QFXHelpers.todayString()
-    @State private var selectedCity: String = "ALL"
-    @State private var selectedBranch: String = "ALL"
+    @ObservedObject private var metaStore = BIMetadataStore.shared
+
+    @State private var filter = BIGlobalFilter()
+    @State private var showFilterSheet = false
     @State private var showCustomDates = false
 
     @State private var snapshot: BISnapshot = .empty
     @State private var isComputing = false
     @State private var exportedCSVURL: URL? = nil
 
-    private var availableCities: [String] {
-        let cities = Set(storage.cachedShowsList.map(\.city).filter { !$0.isEmpty })
-        return ["ALL"] + cities.sorted()
-    }
-
-    private var availableBranches: [String] {
-        let pool = selectedCity == "ALL"
-            ? storage.cachedShowsList
-            : storage.cachedShowsList.filter { $0.city == selectedCity }
-        let branches = Set(pool.map(\.cinema).filter { !$0.isEmpty })
-        return ["ALL"] + branches.sorted()
-    }
-
     private var computeKey: String {
-        "\(preset.rawValue)|\(customStart)|\(customEnd)|\(selectedCity)|\(selectedBranch)|\(storage.cachedShowsList.count)"
+        "\(filter.signature)|\(storage.cachedShowsList.count)|\(metaStore.map.count)"
     }
 
     var body: some View {
@@ -36,16 +100,16 @@ struct QFXCinemaIntelligenceView: View {
             TabView {
                 // 1. OVERVIEW
                 BIOverviewTab(
-                    preset: $preset,
-                    selectedCity: $selectedCity,
-                    selectedBranch: $selectedBranch,
-                    availableCities: availableCities,
-                    availableBranches: availableBranches,
+                    filter: $filter,
+                    allShowsForFilter: storage.cachedShowsList,
+                    metaMap: metaStore.map,
                     kpi: snapshot.kpi,
                     daily: snapshot.daily,
                     movies: snapshot.movies,
                     branches: snapshot.branches,
-                    onCustomTap: { showCustomDates = true }
+                    filteredShows: snapshot.shows,
+                    onCustomTap: { showCustomDates = true },
+                    onOpenFilters: { showFilterSheet = true }
                 )
                 .tabItem { Label("Overview", systemImage: "chart.xyaxis.line") }
 
@@ -98,7 +162,24 @@ struct QFXCinemaIntelligenceView: View {
         .navigationBarTitleDisplayMode(.inline)
         .tint(QFXBITheme.accent)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showFilterSheet = true
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: filter.activeFilterCount > 0 ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                        if filter.activeFilterCount > 0 {
+                            Text("\(filter.activeFilterCount)")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(3)
+                                .background(QFXBITheme.warning)
+                                .clipShape(Circle())
+                                .offset(x: 6, y: -5)
+                        }
+                    }
+                }
+
                 if let url = exportedCSVURL {
                     ShareLink(item: url) {
                         Image(systemName: "square.and.arrow.up")
@@ -113,20 +194,29 @@ struct QFXCinemaIntelligenceView: View {
                 }
             }
         }
-        .onChange(of: selectedCity) { _, _ in
-            if selectedBranch != "ALL" && !availableBranches.contains(selectedBranch) {
-                selectedBranch = "ALL"
-            }
-        }
         .task(id: computeKey) {
             await reloadSnapshotAsync()
         }
+        .sheet(isPresented: $showFilterSheet) {
+            BIGlobalFilterSheet(
+                filter: $filter,
+                allShows: storage.cachedShowsList,
+                metaMap: metaStore.map,
+                onCustomDateTap: {
+                    showFilterSheet = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        showCustomDates = true
+                    }
+                }
+            )
+            .presentationDetents([.medium, .large])
+        }
         .sheet(isPresented: $showCustomDates) {
             AnalyticsCustomRangeSheet(
-                startDate: $customStart,
-                endDate: $customEnd,
+                startDate: $filter.customStart,
+                endDate: $filter.customEnd,
                 availableDates: Array(storage.availableDates).sorted(),
-                onApply: { preset = .custom }
+                onApply: { filter.preset = .custom }
             )
             .presentationDetents([.medium])
         }
@@ -136,20 +226,14 @@ struct QFXCinemaIntelligenceView: View {
         isComputing = true
         exportedCSVURL = nil
         let all = storage.cachedShowsList
-        let p = preset
-        let cs = customStart
-        let ce = customEnd
-        let city = selectedCity
-        let branch = selectedBranch
+        let activeFilter = filter
+        let mMap = metaStore.map
 
         let result = await Task.detached(priority: .userInitiated) {
             QFXBIEngine.computeSnapshot(
                 allShows: all,
-                preset: p,
-                customStart: cs,
-                customEnd: ce,
-                city: city,
-                branch: branch
+                filter: activeFilter,
+                metadataMap: mMap
             )
         }.value
 
@@ -157,7 +241,7 @@ struct QFXCinemaIntelligenceView: View {
             snapshot = result
             exportedCSVURL = QFXBICSVExporter.writeTempCSV(
                 for: result.shows,
-                label: "\(p.rawValue)_\(city)"
+                label: "\(activeFilter.preset.rawValue)_\(activeFilter.city)"
             )
             isComputing = false
         }
@@ -166,41 +250,187 @@ struct QFXCinemaIntelligenceView: View {
     private func exportCurrentCSV() {
         exportedCSVURL = QFXBICSVExporter.writeTempCSV(
             for: snapshot.shows,
-            label: "\(preset.rawValue)_\(selectedCity)"
+            label: "\(filter.preset.rawValue)_\(filter.city)"
         )
     }
 }
 
-// MARK: - 1. Overview Tab
+// MARK: - Reusable Global Filter Sheet (Subphase 3A UI)
+private struct BIGlobalFilterSheet: View {
+    @Binding var filter: BIGlobalFilter
+    let allShows: [ShowRecord]
+    let metaMap: [String: BIMovieMetadata]
+    let onCustomDateTap: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var cities: [String] {
+        ["ALL"] + Set(allShows.map(\.city).filter { !$0.isEmpty }).sorted()
+    }
+
+    private var branches: [String] {
+        let pool = filter.city == "ALL" ? allShows : allShows.filter { $0.city == filter.city }
+        return ["ALL"] + Set(pool.map(\.cinema).filter { !$0.isEmpty }).sorted()
+    }
+
+    private var screens: [String] {
+        var pool = allShows
+        if filter.city != "ALL" { pool = pool.filter { $0.city == filter.city } }
+        if filter.branch != "ALL" { pool = pool.filter { $0.cinema == filter.branch } }
+        return ["ALL"] + Set(pool.map(\.hall).filter { !$0.isEmpty }).sorted()
+    }
+
+    private var movies: [String] {
+        ["ALL"] + Set(allShows.map(\.movie).filter { !$0.isEmpty }).sorted()
+    }
+
+    private var languages: [String] {
+        ["ALL"] + Set(metaMap.values.map(\.language).filter { !$0.isEmpty && $0 != "Unknown" }).sorted()
+    }
+
+    private var genres: [String] {
+        ["ALL"] + Set(metaMap.values.map(\.genre).filter { !$0.isEmpty && $0 != "Unknown" }).sorted()
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Date Range") {
+                    Picker("Preset", selection: $filter.preset) {
+                        ForEach(BIDatePreset.allCases) { p in
+                            Text(p.rawValue).tag(p)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    if filter.preset == .custom {
+                        Button("Edit Custom Range (\(filter.customStart) → \(filter.customEnd))") {
+                            onCustomDateTap()
+                        }
+                        .font(.caption.bold())
+                    }
+                }
+
+                Section("Location & Screen") {
+                    Picker("City", selection: $filter.city) {
+                        ForEach(cities, id: \.self) { Text($0 == "ALL" ? "All Cities" : $0).tag($0) }
+                    }
+                    .onChange(of: filter.city) { _, _ in
+                        if filter.branch != "ALL" && !branches.contains(filter.branch) {
+                            filter.branch = "ALL"
+                        }
+                        if filter.screen != "ALL" && !screens.contains(filter.screen) {
+                            filter.screen = "ALL"
+                        }
+                    }
+
+                    Picker("Branch", selection: $filter.branch) {
+                        ForEach(branches, id: \.self) { Text($0 == "ALL" ? "All Branches" : $0).tag($0) }
+                    }
+                    .onChange(of: filter.branch) { _, _ in
+                        if filter.screen != "ALL" && !screens.contains(filter.screen) {
+                            filter.screen = "ALL"
+                        }
+                    }
+
+                    Picker("Screen", selection: $filter.screen) {
+                        ForEach(screens, id: \.self) { Text($0 == "ALL" ? "All Screens" : $0).tag($0) }
+                    }
+                }
+
+                Section("Content") {
+                    Picker("Movie", selection: $filter.movie) {
+                        ForEach(movies, id: \.self) { Text($0 == "ALL" ? "All Movies" : $0).tag($0) }
+                    }
+
+                    if languages.count > 1 {
+                        Picker("Language", selection: $filter.language) {
+                            ForEach(languages, id: \.self) { Text($0 == "ALL" ? "All Languages" : $0).tag($0) }
+                        }
+                    }
+
+                    if genres.count > 1 {
+                        Picker("Genre", selection: $filter.genre) {
+                            ForEach(genres, id: \.self) { Text($0 == "ALL" ? "All Genres" : $0).tag($0) }
+                        }
+                    }
+                }
+
+                Section("Showtime & Channel") {
+                    Picker("Showtime", selection: $filter.showtime) {
+                        ForEach(BIShowtimeSlotFilter.allCases) { slot in
+                            Text(slot == .all ? "All Slots" : slot.rawValue).tag(slot)
+                        }
+                    }
+
+                    Picker("Sales Channel", selection: $filter.channel) {
+                        ForEach(BISalesChannelFilter.allCases) { ch in
+                            Text(ch == .all ? "All Channels" : ch.rawValue).tag(ch)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                if filter.activeFilterCount > 0 {
+                    Section {
+                        Button(role: .destructive) {
+                            filter.clearAll(keepDatePreset: true)
+                        } label: {
+                            Label("Clear All Filters (\(filter.activeFilterCount))", systemImage: "xmark.circle")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Global Filters")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .bold()
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 1. Overview Tab (Interactive Chart Engine — Subphase 3B)
 private struct BIOverviewTab: View {
-    @Binding var preset: BIDatePreset
-    @Binding var selectedCity: String
-    @Binding var selectedBranch: String
-    let availableCities: [String]
-    let availableBranches: [String]
+    @Binding var filter: BIGlobalFilter
+    let allShowsForFilter: [ShowRecord]
+    let metaMap: [String: BIMovieMetadata]
     let kpi: BIOverviewKPI
     let daily: [BIDailyPoint]
     let movies: [BIMovieMetric]
     let branches: [BIBranchMetric]
+    let filteredShows: [ShowRecord]
     let onCustomTap: () -> Void
+    let onOpenFilters: () -> Void
 
-    @State private var selectedChartDate: String? = nil
+    @State private var granularity: BIChartGranularity = .daily
+    @State private var showGrossSeries = true
+    @State private var showNetSeries = true
+    @State private var selectedLabel: String? = nil
+    @State private var showFullScreenChart = false
+    @State private var drillDownPoint: BIAggregatedPoint? = nil
 
-    private var activePoint: BIDailyPoint? {
-        guard let d = selectedChartDate else { return nil }
-        return daily.first { $0.date == d }
+    private var chartPoints: [BIAggregatedPoint] {
+        aggregateDailyPoints(daily, by: granularity)
+    }
+
+    private var activePoint: BIAggregatedPoint? {
+        guard let lbl = selectedLabel else { return nil }
+        return chartPoints.first { $0.label == lbl }
     }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
-                // Date Preset Pills
+                // Date Preset Pills + Filter Trigger
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(BIDatePreset.allCases) { p in
-                            let active = preset == p
+                            let active = filter.preset == p
                             Button {
-                                if p == .custom { onCustomTap() } else { preset = p }
+                                if p == .custom { onCustomTap() } else { filter.preset = p }
                             } label: {
                                 Text(p.rawValue)
                                     .font(.system(size: 11.5, weight: .bold))
@@ -211,57 +441,25 @@ private struct BIOverviewTab: View {
                                     .cornerRadius(8)
                             }
                         }
-                    }
-                }
 
-                // City & Branch Filter Pills (Phase 3)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        Menu {
-                            ForEach(availableCities, id: \.self) { city in
-                                Button(city == "ALL" ? "All Cities" : city) {
-                                    selectedCity = city
-                                }
-                            }
+                        Button {
+                            onOpenFilters()
                         } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: "mappin.and.ellipse")
-                                Text(selectedCity == "ALL" ? "City: All" : selectedCity)
-                                Image(systemName: "chevron.down").font(.system(size: 9))
+                                Image(systemName: "slider.horizontal.3")
+                                Text(filter.activeFilterCount > 0 ? "Filters (\(filter.activeFilterCount))" : "Filters")
                             }
                             .font(.system(size: 11.5, weight: .bold))
-                            .foregroundColor(selectedCity == "ALL" ? .primary : .white)
+                            .foregroundColor(filter.activeFilterCount > 0 ? .white : .primary)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
-                            .background(selectedCity == "ALL" ? QFXBITheme.surface : QFXBITheme.accent)
+                            .background(filter.activeFilterCount > 0 ? Color.indigo : QFXBITheme.surface)
                             .cornerRadius(8)
                         }
 
-                        Menu {
-                            ForEach(availableBranches, id: \.self) { branch in
-                                Button(branch == "ALL" ? "All Branches" : branch) {
-                                    selectedBranch = branch
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "building.2")
-                                Text(selectedBranch == "ALL" ? "Branch: All" : selectedBranch)
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.down").font(.system(size: 9))
-                            }
-                            .font(.system(size: 11.5, weight: .bold))
-                            .foregroundColor(selectedBranch == "ALL" ? .primary : .white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(selectedBranch == "ALL" ? QFXBITheme.surface : Color.indigo)
-                            .cornerRadius(8)
-                        }
-
-                        if selectedCity != "ALL" || selectedBranch != "ALL" {
-                            Button("Reset") {
-                                selectedCity = "ALL"
-                                selectedBranch = "ALL"
+                        if filter.activeFilterCount > 0 {
+                            Button("Clear") {
+                                filter.clearAll(keepDatePreset: true)
                             }
                             .font(.system(size: 11.5, weight: .bold))
                             .foregroundColor(QFXBITheme.warning)
@@ -281,22 +479,19 @@ private struct BIOverviewTab: View {
                     BIKPICard(
                         title: "Avg Ticket (ATP)",
                         value: QFXBITheme.fmtNPR(kpi.avgTicketPrice),
-                        subtitle: "Rev/show: \(QFXBITheme.fmtNPR(kpi.avgRevenuePerShow, compact: true))",
+                        subtitle: "RevPAS: \(QFXBITheme.fmtNPR(kpi.revPerAvailableSeat))",
                         badge: kpi.pricePendingShows > 0 ? "\(kpi.pricePendingShows) pending" : nil
                     )
                 }
 
-                // BO vs. Online Channel Split (Phase 3)
+                // BO vs. Online Channel Split
                 BISectionCard(title: "BO vs. Online Channel Split", subtitle: "Walk-in Box Office vs Online ticket share") {
                     VStack(spacing: 8) {
                         GeometryReader { geo in
                             let boWidth = geo.size.width * CGFloat(max(0, min(1, kpi.boSharePct / 100.0)))
                             HStack(spacing: 0) {
-                                Rectangle()
-                                    .fill(Color.orange)
-                                    .frame(width: boWidth)
-                                Rectangle()
-                                    .fill(QFXBITheme.accent)
+                                Rectangle().fill(Color.orange).frame(width: boWidth)
+                                Rectangle().fill(QFXBITheme.accent)
                             }
                             .cornerRadius(6)
                         }
@@ -324,6 +519,80 @@ private struct BIOverviewTab: View {
                     }
                 }
 
+                // Interactive Trend Chart (Daily/Weekly/Monthly + Series Toggle + Full Screen + Drill-Down)
+                BISectionCard(title: "Gross & Net Trend", subtitle: "Scrub chart to inspect • Tap 'View Shows' to drill down") {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            Picker("Granularity", selection: $granularity) {
+                                ForEach(BIChartGranularity.allCases) { g in
+                                    Text(g.rawValue).tag(g)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .onChange(of: granularity) { _, _ in selectedLabel = nil }
+
+                            Button {
+                                showFullScreenChart = true
+                            } label: {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .padding(6)
+                                    .background(QFXBITheme.surfaceElevated)
+                                    .cornerRadius(6)
+                            }
+                        }
+
+                        // Series Toggles
+                        HStack(spacing: 8) {
+                            Button {
+                                showGrossSeries.toggle()
+                            } label: {
+                                Label("Gross", systemImage: showGrossSeries ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(showGrossSeries ? QFXBITheme.positive : .secondary)
+                            }
+                            Button {
+                                showNetSeries.toggle()
+                            } label: {
+                                Label("Net", systemImage: showNetSeries ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(showNetSeries ? QFXBITheme.accent : .secondary)
+                            }
+                            Spacer()
+                        }
+
+                        if let pt = activePoint {
+                            VStack(spacing: 6) {
+                                HStack {
+                                    Text(pt.label)
+                                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                    Spacer()
+                                    Text("Gross \(QFXBITheme.fmtNPR(pt.gross, compact: true))")
+                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                        .foregroundColor(QFXBITheme.positive)
+                                }
+                                HStack {
+                                    Text("Net \(QFXBITheme.fmtNPR(pt.net, compact: true)) • \(QFXBITheme.fmtInt(pt.sold)) tix • \(QFXBITheme.fmtPct(pt.occupancy))")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    Button("View Shows") {
+                                        drillDownPoint = pt
+                                    }
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundColor(QFXBITheme.accent)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(QFXBITheme.surfaceElevated)
+                            .cornerRadius(8)
+                        }
+
+                        trendChartBody(height: 200)
+                    }
+                }
+
                 // Highlights
                 if let bm = kpi.bestMovie {
                     BISectionCard(title: "Highlights") {
@@ -337,47 +606,6 @@ private struct BIOverviewTab: View {
                             }
                         }
                         .font(.system(size: 12))
-                    }
-                }
-
-                // Interactive Daily Gross & Net Trend (Phase 3 Tooltip)
-                BISectionCard(title: "Daily Gross & Net Trend", subtitle: "Tap or drag across chart to inspect a date") {
-                    VStack(spacing: 8) {
-                        if let pt = activePoint {
-                            HStack {
-                                Text(pt.date)
-                                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                                Spacer()
-                                Text("Gross \(QFXBITheme.fmtNPR(pt.gross, compact: true))")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundColor(QFXBITheme.positive)
-                                Text("• \(QFXBITheme.fmtInt(pt.sold)) tix • \(pt.shows) sh")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(QFXBITheme.surfaceElevated)
-                            .cornerRadius(8)
-                        }
-
-                        Chart(daily) { pt in
-                            LineMark(x: .value("Date", pt.date), y: .value("Gross", pt.gross))
-                                .foregroundStyle(QFXBITheme.positive)
-                            LineMark(x: .value("Date", pt.date), y: .value("Net", pt.net))
-                                .foregroundStyle(QFXBITheme.accent)
-                            if let selected = selectedChartDate, selected == pt.date {
-                                RuleMark(x: .value("Selected", selected))
-                                    .foregroundStyle(Color.white.opacity(0.4))
-                                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                                PointMark(x: .value("Date", pt.date), y: .value("Gross", pt.gross))
-                                    .foregroundStyle(QFXBITheme.positive)
-                                    .symbolSize(60)
-                            }
-                        }
-                        .frame(height: 190)
-                        .chartXAxis(.hidden)
-                        .chartXSelection(value: $selectedChartDate)
                     }
                 }
 
@@ -413,6 +641,94 @@ private struct BIOverviewTab: View {
             .padding(12)
         }
         .background(QFXBITheme.canvas)
+        .sheet(isPresented: $showFullScreenChart) {
+            NavigationStack {
+                VStack(spacing: 12) {
+                    Picker("Granularity", selection: $granularity) {
+                        ForEach(BIChartGranularity.allCases) { g in
+                            Text(g.rawValue).tag(g)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal)
+
+                    if let pt = activePoint {
+                        HStack {
+                            Text(pt.label).bold().monospaced()
+                            Spacer()
+                            Text("Gross \(QFXBITheme.fmtNPR(pt.gross, compact: true))").foregroundColor(QFXBITheme.positive).bold()
+                            Button("View Shows") { drillDownPoint = pt }
+                                .font(.caption.bold())
+                        }
+                        .padding(.horizontal)
+                    }
+
+                    trendChartBody(height: 360)
+                        .padding()
+                    Spacer()
+                }
+                .navigationTitle("Trend Explorer")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Done") { showFullScreenChart = false }.bold()
+                    }
+                }
+            }
+        }
+        .sheet(item: $drillDownPoint) { pt in
+            let subset = filteredShows.filter { pt.dateKeys.contains($0.date) }
+                .sorted { $0.gross_npr > $1.gross_npr }
+            NavigationStack {
+                List(subset.prefix(150)) { s in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text(s.movie).font(.system(size: 13.5, weight: .bold)).lineLimit(1)
+                            Spacer()
+                            Text(QFXBITheme.fmtNPR(s.gross_npr)).font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundColor(QFXBITheme.positive)
+                        }
+                        Text("\(s.date) • \(s.show_time) • \(s.cinema) (\(s.hall))")
+                            .font(.caption).foregroundColor(.secondary)
+                        Text("Sold \(s.sold)/\(s.capacity) (\(QFXBITheme.fmtPct(s.occupancy_pct))) • BO \(s.boxoffice_sold) • ONL \(s.online_sold)")
+                            .font(.caption2).foregroundColor(.secondary)
+                    }
+                }
+                .navigationTitle("\(pt.label) (\(subset.count) shows)")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Close") { drillDownPoint = nil }.bold()
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func trendChartBody(height: CGFloat) -> some View {
+        Chart(chartPoints) { pt in
+            if showGrossSeries {
+                LineMark(x: .value("Period", pt.label), y: .value("Gross", pt.gross))
+                    .foregroundStyle(QFXBITheme.positive)
+            }
+            if showNetSeries {
+                LineMark(x: .value("Period", pt.label), y: .value("Net", pt.net))
+                    .foregroundStyle(QFXBITheme.accent)
+            }
+            if let selected = selectedLabel, selected == pt.label {
+                RuleMark(x: .value("Selected", selected))
+                    .foregroundStyle(Color.white.opacity(0.4))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                if showGrossSeries {
+                    PointMark(x: .value("Period", pt.label), y: .value("Gross", pt.gross))
+                        .foregroundStyle(QFXBITheme.positive)
+                        .symbolSize(60)
+                }
+            }
+        }
+        .frame(height: height)
+        .chartXAxis(.hidden)
+        .chartXSelection(value: $selectedLabel)
     }
 }
 
@@ -436,13 +752,17 @@ private struct BIBoxOfficeTab: View {
                     .frame(height: 220)
                 }
 
-                BISectionCard(title: "Select Movies to Compare") {
+                BISectionCard(title: "Select Movies to Compare (up to 10)") {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack {
-                            ForEach(movies.prefix(12)) { m in
+                            ForEach(movies.prefix(15)) { m in
                                 let isOn = compareList.contains(m.movie)
                                 Button {
-                                    if isOn { selectedCompare.remove(m.movie) } else { selectedCompare.insert(m.movie) }
+                                    if isOn {
+                                        selectedCompare.remove(m.movie)
+                                    } else if selectedCompare.count < 10 {
+                                        selectedCompare.insert(m.movie)
+                                    }
                                 } label: {
                                     Text(m.movie)
                                         .font(.caption.bold())
