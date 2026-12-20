@@ -10,72 +10,78 @@ struct QFXCinemaIntelligenceView: View {
     @State private var selectedBranch: String = "ALL"
     @State private var showCustomDates = false
 
-    private var filteredShows: [ShowRecord] {
-        var list = QFXBIEngine.filterByDate(storage.cachedShowsList, preset: preset, customStart: customStart, customEnd: customEnd)
-        if selectedCity != "ALL" { list = list.filter { $0.city == selectedCity } }
-        if selectedBranch != "ALL" { list = list.filter { $0.cinema == selectedBranch } }
-        return list
+    @State private var snapshot: BISnapshot = .empty
+    @State private var isComputing = false
+
+    private var computeKey: String {
+        "\(preset.rawValue)|\(customStart)|\(customEnd)|\(selectedCity)|\(selectedBranch)|\(storage.cachedShowsList.count)"
     }
 
     var body: some View {
-        let shows = filteredShows
-        let kpi = QFXBIEngine.computeOverview(shows)
-        let daily = QFXBIEngine.computeDailySeries(shows)
-        let movies = QFXBIEngine.computeMovieMetrics(shows)
-        let branches = QFXBIEngine.computeBranchMetrics(shows)
+        ZStack {
+            TabView {
+                // 1. OVERVIEW
+                BIOverviewTab(
+                    preset: $preset,
+                    kpi: snapshot.kpi,
+                    daily: snapshot.daily,
+                    movies: snapshot.movies,
+                    branches: snapshot.branches,
+                    onCustomTap: { showCustomDates = true }
+                )
+                .tabItem { Label("Overview", systemImage: "chart.xyaxis.line") }
 
-        TabView {
-            // 1. OVERVIEW
-            BIOverviewTab(
-                preset: $preset,
-                kpi: kpi,
-                daily: daily,
-                movies: movies,
-                branches: branches,
-                onCustomTap: { showCustomDates = true }
-            )
-            .tabItem { Label("Overview", systemImage: "chart.xyaxis.line") }
+                // 2. BOX OFFICE & COMPARISON
+                BIBoxOfficeTab(shows: snapshot.shows, movies: snapshot.movies)
+                    .tabItem { Label("Box Office", systemImage: "banknote") }
 
-            // 2. BOX OFFICE & COMPARISON
-            BIBoxOfficeTab(shows: shows, movies: movies)
-                .tabItem { Label("Box Office", systemImage: "banknote") }
+                // 3. MOVIES & LIFECYCLE
+                BIMoviesTab(movies: snapshot.movies, allShows: snapshot.shows)
+                    .tabItem { Label("Movies", systemImage: "film") }
 
-            // 3. MOVIES & LIFECYCLE
-            BIMoviesTab(movies: movies, allShows: shows)
-                .tabItem { Label("Movies", systemImage: "film") }
+                // 4. SHOWTIME ANALYTICS HEATMAP
+                BIShowtimeTab(shows: snapshot.shows)
+                    .tabItem { Label("Showtimes", systemImage: "clock.fill") }
 
-            // 4. SHOWTIME ANALYTICS HEATMAP
-            BIShowtimeTab(shows: shows)
-                .tabItem { Label("Showtimes", systemImage: "clock.fill") }
+                // 5. MORE (Branches, Market Intelligence, Data Explorer)
+                List {
+                    NavigationLink {
+                        BIBranchesTab(branches: snapshot.branches)
+                            .navigationTitle("Cinema & Branches")
+                    } label: {
+                        Label("Cinema & Branches", systemImage: "building.2.fill")
+                    }
 
-            // 5. MORE (Branches, Market Intelligence, Data Explorer)
-            List {
-                NavigationLink {
-                    BIBranchesTab(branches: branches)
-                        .navigationTitle("Cinema & Branches")
-                } label: {
-                    Label("Cinema & Branches", systemImage: "building.2.fill")
+                    NavigationLink {
+                        BIMarketIntelTab(movies: snapshot.movies)
+                            .navigationTitle("Market Intelligence")
+                    } label: {
+                        Label("Market Intelligence", systemImage: "sparkles.rectangle.stack")
+                    }
+
+                    NavigationLink {
+                        BIDataExplorerTab(shows: snapshot.shows)
+                            .navigationTitle("Data Explorer")
+                    } label: {
+                        Label("Data Explorer", systemImage: "tablecells")
+                    }
                 }
-
-                NavigationLink {
-                    BIMarketIntelTab(movies: movies)
-                        .navigationTitle("Market Intelligence")
-                } label: {
-                    Label("Market Intelligence", systemImage: "sparkles.rectangle.stack")
-                }
-
-                NavigationLink {
-                    BIDataExplorerTab(shows: shows)
-                        .navigationTitle("Data Explorer")
-                } label: {
-                    Label("Data Explorer", systemImage: "tablecells")
-                }
+                .tabItem { Label("More", systemImage: "ellipsis.circle") }
             }
-            .tabItem { Label("More", systemImage: "ellipsis.circle") }
+
+            if isComputing {
+                ProgressView("Calculating...")
+                    .padding(14)
+                    .background(.ultraThinMaterial)
+                    .cornerRadius(12)
+            }
         }
         .navigationTitle("QFX Intelligence")
         .navigationBarTitleDisplayMode(.inline)
         .tint(QFXBITheme.accent)
+        .task(id: computeKey) {
+            await reloadSnapshotAsync()
+        }
         .sheet(isPresented: $showCustomDates) {
             AnalyticsCustomRangeSheet(
                 startDate: $customStart,
@@ -84,6 +90,32 @@ struct QFXCinemaIntelligenceView: View {
                 onApply: { preset = .custom }
             )
             .presentationDetents([.medium])
+        }
+    }
+
+    private func reloadSnapshotAsync() async {
+        isComputing = true
+        let all = storage.cachedShowsList
+        let p = preset
+        let cs = customStart
+        let ce = customEnd
+        let city = selectedCity
+        let branch = selectedBranch
+
+        let result = await Task.detached(priority: .userInitiated) {
+            QFXBIEngine.computeSnapshot(
+                allShows: all,
+                preset: p,
+                customStart: cs,
+                customEnd: ce,
+                city: city,
+                branch: branch
+            )
+        }.value
+
+        if !Task.isCancelled {
+            snapshot = result
+            isComputing = false
         }
     }
 }
@@ -123,7 +155,12 @@ private struct BIOverviewTab: View {
                     BIKPICard(title: "Total Gross", value: QFXBITheme.fmtNPR(kpi.totalGross, compact: true), subtitle: "Net: \(QFXBITheme.fmtNPR(kpi.totalNet, compact: true))", accentColor: QFXBITheme.positive)
                     BIKPICard(title: "Tickets Sold", value: QFXBITheme.fmtInt(kpi.totalSold), subtitle: "Cap: \(QFXBITheme.fmtInt(kpi.totalCapacity))", accentColor: QFXBITheme.accent)
                     BIKPICard(title: "Avg Occupancy", value: QFXBITheme.fmtPct(kpi.avgOccupancy), subtitle: "\(kpi.totalShows) shows • \(kpi.moviesTracked) movies")
-                    BIKPICard(title: "Avg Ticket (ATP)", value: QFXBITheme.fmtNPR(kpi.avgTicketPrice), subtitle: "Rev/show: \(QFXBITheme.fmtNPR(kpi.avgRevenuePerShow, compact: true))", badge: kpi.pricePendingShows > 0 ? "\(kpi.pricePendingShows) pending" : nil)
+                    BIKPICard(
+                        title: "Avg Ticket (ATP)",
+                        value: QFXBITheme.fmtNPR(kpi.avgTicketPrice),
+                        subtitle: "Rev/show: \(QFXBITheme.fmtNPR(kpi.avgRevenuePerShow, compact: true))",
+                        badge: kpi.pricePendingShows > 0 ? "\(kpi.pricePendingShows) pending" : nil
+                    )
                 }
 
                 if let bm = kpi.bestMovie {
@@ -450,9 +487,14 @@ private struct BIDataExplorerTab: View {
                     HStack {
                         Text(s.movie).font(.system(size: 13.5, weight: .bold)).lineLimit(1)
                         Spacer()
-                        if QFXBIEngine.isPricePending(s) {
+                        switch QFXPricingAudit.classify(s) {
+                        case .pricePending:
                             Text("PRICE PENDING").font(.system(size: 9, weight: .bold)).foregroundColor(QFXBITheme.warning)
-                        } else {
+                        case .freeOrComp:
+                            Text("FREE / COMP").font(.system(size: 9, weight: .bold)).foregroundColor(.cyan)
+                        case .cancelledOrInvalid:
+                            Text("CANCELLED").font(.system(size: 9, weight: .bold)).foregroundColor(.red)
+                        default:
                             Text(QFXBITheme.fmtNPR(s.gross_npr)).font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundColor(QFXBITheme.positive)
                         }
                     }
