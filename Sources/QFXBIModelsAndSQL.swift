@@ -92,6 +92,7 @@ enum BIShowtimeSlotFilter: String, CaseIterable, Identifiable, Sendable {
 
 struct BIGlobalFilter: Equatable, Sendable {
     var preset: BIDatePreset = .last30
+    var selectedNepalFY: String = "CURRENT" // e.g. "2081/82", "2082/83", "2083/84"
     var customStart: String = QFXHelpers.todayString()
     var customEnd: String = QFXHelpers.todayString()
     var city: String = "ALL"
@@ -117,12 +118,13 @@ struct BIGlobalFilter: Equatable, Sendable {
     }
 
     var signature: String {
-        "\(preset.rawValue)|\(customStart)|\(customEnd)|\(city)|\(branch)|\(movie)|\(language)|\(genre)|\(screen)|\(showtime.rawValue)|\(channel.rawValue)"
+        "\(preset.rawValue)|\(selectedNepalFY)|\(customStart)|\(customEnd)|\(city)|\(branch)|\(movie)|\(language)|\(genre)|\(screen)|\(showtime.rawValue)|\(channel.rawValue)"
     }
 
     mutating func clearAll(keepDatePreset: Bool = true) {
         if !keepDatePreset {
             preset = .last30
+            selectedNepalFY = "CURRENT"
         }
         city = "ALL"
         branch = "ALL"
@@ -321,7 +323,44 @@ enum QFXBIEngine {
         QFXPricingAudit.classify(show) == .pricePending
     }
 
-    static func filterByDate(_ shows: [ShowRecord], preset: BIDatePreset, customStart: String, customEnd: String) -> [ShowRecord] {
+    /// Returns the BS Fiscal Year label (e.g. "2082/83") for a given "yyyy-MM-dd" string.
+    /// Nepal FY begins on Shrawan 1 (~July 16 in AD).
+    static func nepalFYLabel(forDateStr dateStr: String) -> String? {
+        let parts = dateStr.split(separator: "-")
+        guard parts.count >= 3,
+              let y = Int(parts[0]),
+              let m = Int(parts[1]),
+              let d = Int(parts[2]) else { return nil }
+        let startYearAD = (m > 7 || (m == 7 && d >= 16)) ? y : y - 1
+        let bsStart = startYearAD + 57
+        let bsEndShort = (bsStart + 1) % 100
+        return String(format: "%d/%02d", bsStart, bsEndShort)
+    }
+
+    /// Lists all distinct Nepal Fiscal Years available in the dataset (newest first).
+    static func availableNepalFYs(from shows: [ShowRecord]) -> [String] {
+        let labels = Set(shows.compactMap { nepalFYLabel(forDateStr: $0.date) })
+        return labels.sorted(by: >)
+    }
+
+    /// Returns the inclusive AD date range ("yyyy-MM-dd") for a "2082/83" style FY label.
+    static func nepalFYDateRange(for label: String) -> (start: String, end: String)? {
+        let parts = label.split(separator: "/")
+        guard let bsStart = Int(parts[0]) else { return nil }
+        let adStart = bsStart - 57
+        return (
+            start: String(format: "%04d-07-16", adStart),
+            end: String(format: "%04d-07-15", adStart + 1)
+        )
+    }
+
+    static func filterByDate(
+        _ shows: [ShowRecord],
+        preset: BIDatePreset,
+        selectedNepalFY: String = "CURRENT",
+        customStart: String,
+        customEnd: String
+    ) -> [ShowRecord] {
         let deduped = QFXPricingAudit.deduplicate(shows)
         guard !deduped.isEmpty else { return [] }
         let df = DateFormatter()
@@ -351,6 +390,10 @@ enum QFXBIEngine {
             let start = String(format: "%04d-01-01", year)
             return deduped.filter { $0.date >= start }
         case .nepalFY:
+            if selectedNepalFY != "CURRENT",
+               let range = nepalFYDateRange(for: selectedNepalFY) {
+                return deduped.filter { $0.date >= range.start && $0.date <= range.end }
+            }
             let month = cal.component(.month, from: today)
             let day = cal.component(.day, from: today)
             let year = cal.component(.year, from: today)
@@ -366,7 +409,13 @@ enum QFXBIEngine {
         filter: BIGlobalFilter,
         metadataMap: [String: BIMovieMetadata]
     ) -> [ShowRecord] {
-        var list = filterByDate(shows, preset: filter.preset, customStart: filter.customStart, customEnd: filter.customEnd)
+        var list = filterByDate(
+            shows,
+            preset: filter.preset,
+            selectedNepalFY: filter.selectedNepalFY,
+            customStart: filter.customStart,
+            customEnd: filter.customEnd
+        )
         if filter.city != "ALL" { list = list.filter { $0.city == filter.city } }
         if filter.branch != "ALL" { list = list.filter { $0.cinema == filter.branch } }
         if filter.movie != "ALL" { list = list.filter { $0.movie == filter.movie } }
@@ -713,7 +762,7 @@ enum QFXBICSVExporter {
                 esc(s.cinema),
                 esc(s.hall),
                 esc(s.movie),
-                esc(s.show_time),
+                s.show_time,
                 String(s.capacity),
                 String(s.sold),
                 String(s.boxoffice_sold),
