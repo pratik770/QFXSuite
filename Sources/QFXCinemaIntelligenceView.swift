@@ -429,6 +429,16 @@ private struct BIGlobalFilterSheet: View {
                     }
                     .pickerStyle(.segmented)
 
+                    if filter.preset == .nepalFY {
+                        let fys = QFXBIEngine.availableNepalFYs(from: allShows)
+                        Picker("Nepal Fiscal Year", selection: $filter.selectedNepalFY) {
+                            Text("Current FY").tag("CURRENT")
+                            ForEach(fys, id: \.self) { fy in
+                                Text("FY \(fy)").tag(fy)
+                            }
+                        }
+                    }
+
                     if filter.preset == .custom {
                         Button("Edit Custom Range (\(filter.customStart) → \(filter.customEnd))") {
                             onCustomDateTap()
@@ -555,16 +565,46 @@ private struct BIOverviewTab: View {
                     HStack(spacing: 6) {
                         ForEach(BIDatePreset.allCases) { p in
                             let active = filter.preset == p
-                            Button {
-                                if p == .custom { onCustomTap() } else { filter.preset = p }
-                            } label: {
-                                Text(p.rawValue)
+                            if p == .nepalFY {
+                                let fys = QFXBIEngine.availableNepalFYs(from: allShowsForFilter)
+                                Menu {
+                                    ForEach(fys, id: \.self) { fy in
+                                        Button {
+                                            filter.selectedNepalFY = fy
+                                            filter.preset = .nepalFY
+                                        } label: {
+                                            if active && filter.selectedNepalFY == fy {
+                                                Label("FY \(fy)", systemImage: "checkmark")
+                                            } else {
+                                                Text("FY \(fy)")
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text(active && filter.selectedNepalFY != "CURRENT" ? "FY \(filter.selectedNepalFY)" : p.rawValue)
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 9, weight: .bold))
+                                    }
                                     .font(.system(size: 11.5, weight: .bold))
                                     .foregroundColor(active ? .white : .secondary)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
                                     .background(active ? QFXBITheme.accent : QFXBITheme.surface)
                                     .cornerRadius(8)
+                                }
+                            } else {
+                                Button {
+                                    if p == .custom { onCustomTap() } else { filter.preset = p }
+                                } label: {
+                                    Text(p.rawValue)
+                                        .font(.system(size: 11.5, weight: .bold))
+                                        .foregroundColor(active ? .white : .secondary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(active ? QFXBITheme.accent : QFXBITheme.surface)
+                                        .cornerRadius(8)
+                                }
                             }
                         }
 
@@ -679,6 +719,10 @@ private struct BIOverviewTab: View {
                             Spacer()
                         }
 
+                        // Chart FIRST so scrubbing never jumps vertically
+                        trendChartBody(height: 200)
+
+                        // Detail popup BELOW the chart
                         if let pt = activePoint {
                             VStack(spacing: 6) {
                                 HStack {
@@ -703,8 +747,6 @@ private struct BIOverviewTab: View {
                             .background(QFXBITheme.surfaceElevated)
                             .cornerRadius(8)
                         }
-
-                        trendChartBody(height: 200)
                     }
                 }
 
@@ -764,6 +806,8 @@ private struct BIOverviewTab: View {
                     .pickerStyle(.segmented)
                     .padding(.horizontal)
 
+                    trendChartBody(height: 360).padding()
+
                     if let pt = activePoint {
                         HStack {
                             Text(pt.label).bold().monospaced()
@@ -772,10 +816,13 @@ private struct BIOverviewTab: View {
                             Button("View Shows") { drillDownPoint = pt }
                                 .font(.caption.bold())
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(QFXBITheme.surfaceElevated)
+                        .cornerRadius(8)
                         .padding(.horizontal)
                     }
 
-                    trendChartBody(height: 360).padding()
                     Spacer()
                 }
                 .navigationTitle("Trend Explorer")
@@ -839,7 +886,40 @@ private struct BIOverviewTab: View {
         }
         .frame(height: height)
         .chartXAxis(.hidden)
+        .chartYAxis {
+            AxisMarks(position: .trailing) { value in
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                    .foregroundStyle(Color.white.opacity(0.12))
+                AxisValueLabel {
+                    if let val = value.as(Double.self) {
+                        Text(formatAxisNPR(val))
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Color.secondary)
+                    }
+                }
+            }
+        }
         .chartXSelection(value: $selectedLabel)
+    }
+
+    private func formatAxisNPR(_ value: Double) -> String {
+        if value <= 0 { return "0" }
+        if value >= 10_000_000 { // Crore (1 Cr = 1e7)
+            let cr = value / 10_000_000
+            return cr.truncatingRemainder(dividingBy: 1) == 0
+                ? String(format: "%.0fCr", cr)
+                : String(format: "%.1fCr", cr)
+        }
+        if value >= 100_000 { // Lakh (1 L = 1e5)
+            let l = value / 100_000
+            return l.truncatingRemainder(dividingBy: 1) == 0
+                ? String(format: "%.0fL", l)
+                : String(format: "%.1fL", l)
+        }
+        if value >= 1_000 {
+            return String(format: "%.0fK", value / 1_000)
+        }
+        return String(format: "%.0f", value)
     }
 }
 
