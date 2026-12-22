@@ -51,12 +51,13 @@ enum QFXPricingAudit {
     }
 }
 
-// MARK: - Date Presets & Global Filter System (Subphase 3A)
+// MARK: - Date Presets & Global Filter System (Subphase 3A + Nepal FY)
 enum BIDatePreset: String, CaseIterable, Identifiable, Sendable {
     case last7 = "7D"
     case last30 = "30D"
     case last90 = "90D"
     case ytd = "YTD"
+    case nepalFY = "FY (NP)"
     case all = "All"
     case custom = "Custom"
 
@@ -348,6 +349,14 @@ enum QFXBIEngine {
         case .ytd:
             let year = cal.component(.year, from: today)
             let start = String(format: "%04d-01-01", year)
+            return deduped.filter { $0.date >= start }
+        case .nepalFY:
+            let month = cal.component(.month, from: today)
+            let day = cal.component(.day, from: today)
+            let year = cal.component(.year, from: today)
+            // Nepal FY starts on Shrawan 1 (~July 16/17 in Gregorian AD)
+            let startYear = (month > 7 || (month == 7 && day >= 16)) ? year : year - 1
+            let start = String(format: "%04d-07-16", startYear)
             return deduped.filter { $0.date >= start }
         }
     }
