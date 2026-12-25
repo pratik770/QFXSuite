@@ -398,177 +398,8 @@ struct SSIDLookupAndGapView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
-                    // 1. Search by SSID
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Search Show by SSID")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(.white)
-
-                        HStack(spacing: 8) {
-                            TextField("e.g. 206400", text: $searchText)
-                                .font(.system(size: 15, weight: .bold, design: .monospaced))
-                                .foregroundColor(.white)
-                                .keyboardType(.numberPad)
-                                .padding(.horizontal, 12)
-                                .frame(height: 42)
-                                .background(Color(hex: "#1F2937"))
-                                .cornerRadius(9)
-
-                            Button("Search") {
-                                if let id = Int(searchText.trimmingCharacters(in: .whitespaces)) {
-                                    searchResults = storage.cachedShowsList.filter { $0.ss_id == id }
-                                    hasSearched = true
-                                }
-                            }
-                            .font(.system(size: 13.5, weight: .bold))
-                            .foregroundColor(.white)
-                            .frame(width: 84, height: 42)
-                            .background(Color(hex: "#2563EB"))
-                            .cornerRadius(9)
-                        }
-
-                        if hasSearched {
-                            if searchResults.isEmpty {
-                                Text("No show found in database for SSID \(searchText).")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(Color(hex: "#F87171"))
-                            } else {
-                                ForEach(searchResults, id: \.ss_id) { show in
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack {
-                                            Text("\(show.movie) (SSID: \(show.ss_id))")
-                                                .font(.system(size: 13.5, weight: .bold))
-                                                .foregroundColor(.white)
-                                            Spacer()
-                                            Button {
-                                                UIPasteboard.general.string = "\(show.ss_id)"
-                                                showCopied("Copied SSID \(show.ss_id)")
-                                            } label: {
-                                                Image(systemName: "doc.on.doc")
-                                                    .font(.system(size: 13))
-                                                    .foregroundColor(Color(hex: "#93C5FD"))
-                                            }
-                                        }
-                                        Text("\(show.date) • \(show.cinema) • \(show.show_time)")
-                                            .font(.system(size: 11.5))
-                                            .foregroundColor(Color(hex: "#9CA3AF"))
-                                        Text("Gross: NPR \(QFXHelpers.fmtNp(show.gross_npr))")
-                                            .font(.system(size: 11.5, weight: .semibold))
-                                            .foregroundColor(Color(hex: "#34D399"))
-                                    }
-                                    .padding(10)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Color(hex: "#1F2937"))
-                                    .cornerRadius(8)
-                                }
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .background(Color(hex: "#131926"))
-                    .cornerRadius(12)
-
-                    // 2. Missing SSIDs in Range
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Find Missing SSIDs in Range")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(.white)
-
-                        HStack(spacing: 8) {
-                            TextField("Start SSID", text: $rangeStartText)
-                                .font(.system(size: 14, weight: .bold, design: .monospaced))
-                                .foregroundColor(.white)
-                                .keyboardType(.numberPad)
-                                .padding(.horizontal, 10)
-                                .frame(height: 42)
-                                .background(Color(hex: "#1F2937"))
-                                .cornerRadius(9)
-
-                            Text("→")
-                                .foregroundColor(Color(hex: "#9CA3AF"))
-
-                            TextField("End SSID", text: $rangeEndText)
-                                .font(.system(size: 14, weight: .bold, design: .monospaced))
-                                .foregroundColor(.white)
-                                .keyboardType(.numberPad)
-                                .padding(.horizontal, 10)
-                                .frame(height: 42)
-                                .background(Color(hex: "#1F2937"))
-                                .cornerRadius(9)
-                        }
-
-                        Button("Scan Range for Missing SSIDs") {
-                            if let s = Int(rangeStartText.trimmingCharacters(in: .whitespaces)),
-                               let e = Int(rangeEndText.trimmingCharacters(in: .whitespaces)) {
-                                let lo = min(s, e)
-                                let hi = max(s, e)
-                                let existing = Set(storage.cachedShowsList.map(\.ss_id))
-                                missingSSIDs = (lo...hi).filter { !existing.contains($0) }
-                                checkedRange = true
-                            }
-                        }
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(Color(hex: "#D97706"))
-                        .cornerRadius(9)
-
-                        if checkedRange {
-                            if missingSSIDs.isEmpty {
-                                Text("✅ No missing SSIDs in this range!")
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundColor(Color(hex: "#34D399"))
-                            } else {
-                                Text("Missing \(QFXHelpers.fmtNp(missingSSIDs.count)) SSIDs:")
-                                    .font(.system(size: 12.5, weight: .bold))
-                                    .foregroundColor(Color(hex: "#FBBF24"))
-
-                                HStack(spacing: 8) {
-                                    Button {
-                                        let listText = missingSSIDs.map(String.init).joined(separator: ", ")
-                                        UIPasteboard.general.string = listText
-                                        showCopied("Copied \(QFXHelpers.fmtNp(missingSSIDs.count)) SSIDs!")
-                                    } label: {
-                                        Label("Copy List", systemImage: "doc.on.doc")
-                                            .font(.system(size: 12.5, weight: .bold))
-                                            .foregroundColor(.white)
-                                            .frame(maxWidth: .infinity)
-                                            .frame(height: 36)
-                                            .background(Color(hex: "#2563EB"))
-                                            .cornerRadius(8)
-                                    }
-
-                                    Button {
-                                        let compact = Self.compactRanges(from: missingSSIDs)
-                                        UIPasteboard.general.string = compact
-                                        showCopied("Copied compact ranges!")
-                                    } label: {
-                                        Label("Copy Ranges", systemImage: "text.badge.checkmark")
-                                            .font(.system(size: 12.5, weight: .bold))
-                                            .foregroundColor(.white)
-                                            .frame(maxWidth: .infinity)
-                                            .frame(height: 36)
-                                            .background(Color(hex: "#059669"))
-                                            .cornerRadius(8)
-                                    }
-                                }
-
-                                Text(missingSSIDs.prefix(200).map(String.init).joined(separator: ", ")
-                                     + (missingSSIDs.count > 200 ? " … (+\(missingSSIDs.count - 200) more)" : ""))
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundColor(Color(hex: "#D1D5DB"))
-                                    .textSelection(.enabled)
-                                    .padding(10)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Color(hex: "#1F2937"))
-                                    .cornerRadius(8)
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .background(Color(hex: "#131926"))
-                    .cornerRadius(12)
+                    searchBySSIDCard
+                    missingSSIDsCard
 
                     if let msg = copyFeedback {
                         Text(msg)
@@ -590,6 +421,191 @@ struct SSIDLookupAndGapView: View {
                     Button("Done") { dismiss() }
                 }
             }
+        }
+    }
+
+    private var searchBySSIDCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Search Show by SSID")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white)
+
+            HStack(spacing: 8) {
+                TextField("e.g. 206400", text: $searchText)
+                    .font(.system(size: 15, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white)
+                    .keyboardType(.numberPad)
+                    .padding(.horizontal, 12)
+                    .frame(height: 42)
+                    .background(Color(hex: "#1F2937"))
+                    .cornerRadius(9)
+
+                Button("Search") {
+                    if let id = Int(searchText.trimmingCharacters(in: .whitespaces)) {
+                        searchResults = storage.cachedShowsList.filter { $0.ss_id == id }
+                        hasSearched = true
+                    }
+                }
+                .font(.system(size: 13.5, weight: .bold))
+                .foregroundColor(.white)
+                .frame(width: 84, height: 42)
+                .background(Color(hex: "#2563EB"))
+                .cornerRadius(9)
+            }
+
+            if hasSearched {
+                if searchResults.isEmpty {
+                    Text("No show found in database for SSID \(searchText).")
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(hex: "#F87171"))
+                } else {
+                    ForEach(searchResults, id: \.ss_id) { show in
+                        searchResultRow(show)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(Color(hex: "#131926"))
+        .cornerRadius(12)
+    }
+
+    private func searchResultRow(_ show: ShowRecord) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("\(show.movie) (SSID: \(show.ss_id))")
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundColor(.white)
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = "\(show.ss_id)"
+                    showCopied("Copied SSID \(show.ss_id)")
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 13))
+                        .foregroundColor(Color(hex: "#93C5FD"))
+                }
+            }
+            Text("\(show.date) • \(show.cinema) • \(show.show_time)")
+                .font(.system(size: 11.5))
+                .foregroundColor(Color(hex: "#9CA3AF"))
+            Text("Gross: NPR \(QFXHelpers.fmtNp(show.gross_npr))")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(Color(hex: "#34D399"))
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(hex: "#1F2937"))
+        .cornerRadius(8)
+    }
+
+    private var missingSSIDsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Find Missing SSIDs in Range")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white)
+
+            HStack(spacing: 8) {
+                TextField("Start SSID", text: $rangeStartText)
+                    .font(.system(size: 14, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white)
+                    .keyboardType(.numberPad)
+                    .padding(.horizontal, 10)
+                    .frame(height: 42)
+                    .background(Color(hex: "#1F2937"))
+                    .cornerRadius(9)
+
+                Text("→")
+                    .foregroundColor(Color(hex: "#9CA3AF"))
+
+                TextField("End SSID", text: $rangeEndText)
+                    .font(.system(size: 14, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white)
+                    .keyboardType(.numberPad)
+                    .padding(.horizontal, 10)
+                    .frame(height: 42)
+                    .background(Color(hex: "#1F2937"))
+                    .cornerRadius(9)
+            }
+
+            Button("Scan Range for Missing SSIDs") {
+                if let s = Int(rangeStartText.trimmingCharacters(in: .whitespaces)),
+                   let e = Int(rangeEndText.trimmingCharacters(in: .whitespaces)) {
+                    let lo = min(s, e)
+                    let hi = max(s, e)
+                    let existing = Set(storage.cachedShowsList.map(\.ss_id))
+                    missingSSIDs = (lo...hi).filter { !existing.contains($0) }
+                    checkedRange = true
+                }
+            }
+            .font(.system(size: 14, weight: .bold))
+            .foregroundColor(.white)
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .background(Color(hex: "#D97706"))
+            .cornerRadius(9)
+
+            if checkedRange {
+                missingSSIDsResultView
+            }
+        }
+        .padding(14)
+        .background(Color(hex: "#131926"))
+        .cornerRadius(12)
+    }
+
+    @ViewBuilder
+    private var missingSSIDsResultView: some View {
+        if missingSSIDs.isEmpty {
+            Text("✅ No missing SSIDs in this range!")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundColor(Color(hex: "#34D399"))
+        } else {
+            Text("Missing \(QFXHelpers.fmtNp(missingSSIDs.count)) SSIDs:")
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundColor(Color(hex: "#FBBF24"))
+
+            HStack(spacing: 8) {
+                Button {
+                    let listText = missingSSIDs.map(String.init).joined(separator: ", ")
+                    UIPasteboard.general.string = listText
+                    showCopied("Copied \(QFXHelpers.fmtNp(missingSSIDs.count)) SSIDs!")
+                } label: {
+                    Label("Copy List", systemImage: "doc.on.doc")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
+                        .background(Color(hex: "#2563EB"))
+                        .cornerRadius(8)
+                }
+
+                Button {
+                    let compact = Self.compactRanges(from: missingSSIDs)
+                    UIPasteboard.general.string = compact
+                    showCopied("Copied compact ranges!")
+                } label: {
+                    Label("Copy Ranges", systemImage: "text.badge.checkmark")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
+                        .background(Color(hex: "#059669"))
+                        .cornerRadius(8)
+                }
+            }
+
+            let previewText = missingSSIDs.prefix(200).map(String.init).joined(separator: ", ")
+                + (missingSSIDs.count > 200 ? " … (+\(missingSSIDs.count - 200) more)" : "")
+
+            Text(previewText)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundColor(Color(hex: "#D1D5DB"))
+                .textSelection(.enabled)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(hex: "#1F2937"))
+                .cornerRadius(8)
         }
     }
 
