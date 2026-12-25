@@ -20,6 +20,7 @@ struct QFXSuiteApp: App {
     @State private var targetDate: String = QFXHelpers.todayString()
     @State private var rangeEndDate: String? = nil
 
+    @State private var showScanProgress = false
     @State private var showLauncherCalendar = false
     @State private var showSSIDModal = false
     @State private var showPortModal = false
@@ -32,8 +33,10 @@ struct QFXSuiteApp: App {
                 ZStack {
                     Color(hex: "#0B0F17").ignoresSafeArea()
 
-                    if scraper.isScanning {
-                        ScanningProgressView(scraper: scraper)
+                    if scraper.isScanning || showScanProgress {
+                        ScanningProgressView(scraper: scraper) {
+                            showScanProgress = false
+                        }
                     } else {
                         LauncherView(
                             targetDate: $targetDate,
@@ -96,10 +99,10 @@ struct QFXSuiteApp: App {
             .sheet(isPresented: $showSSIDModal) {
                 ScanBySSIDModalView(defaultDate: targetDate.count == 10 ? targetDate : QFXHelpers.todayString()) { ssids, skipCached in
                     let fallback = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
+                    showScanProgress = true
                     scraper.runSSIDScan(ssids: ssids, skipCached: skipCached, fallbackDate: fallback) { completedDate in
                         if let navDate = completedDate, !navDate.isEmpty {
                             targetDate = navDate
-                            navPath.append(AppRoute.dashboard(navDate))
                         }
                     }
                 }
@@ -135,6 +138,7 @@ struct QFXSuiteApp: App {
             dates = [start]
         }
 
+        showScanProgress = true
         scraper.runDateRangeScan(dates: dates, optimized: false) { completedDates in
             lastFullScanTimestamp = Date().timeIntervalSince1970
             if autoSyncAfterFullScan && driveSync.hasCredentials && !driveSync.isSyncing {
@@ -142,7 +146,6 @@ struct QFXSuiteApp: App {
             }
             if let lastDate = completedDates.last {
                 targetDate = lastDate
-                navPath.append(AppRoute.dashboard(lastDate))
             }
         }
     }
