@@ -722,18 +722,29 @@ struct ActionCardButton: View {
 
 struct ScanningProgressView: View {
     @ObservedObject var scraper: QFXScraperEngine
+    var onDismiss: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
                 Text(scraper.statusBanner)
                     .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(Color(hex: "#93C5FD"))
-                    .lineLimit(1)
+                    .foregroundColor(scraper.isScanning ? Color(hex: "#93C5FD") : Color(hex: "#34D399"))
+                    .lineLimit(2)
                 Spacer()
-                Button("Cancel") { scraper.cancelScan() }
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundColor(.red)
+                if scraper.isScanning {
+                    Button("Cancel") { scraper.cancelScan() }
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.red)
+                } else {
+                    Button("Done") { onDismiss() }
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color(hex: "#059669"))
+                        .cornerRadius(8)
+                }
             }
             .padding(12)
             .background(Color(hex: "#131926"))
