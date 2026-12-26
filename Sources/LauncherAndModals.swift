@@ -441,8 +441,9 @@ struct SSIDLookupAndGapView: View {
                     .cornerRadius(9)
 
                 Button("Search") {
-                    if let id = Int(searchText.trimmingCharacters(in: .whitespaces)) {
-                        searchResults = storage.cachedShowsList.filter { $0.ss_id == id }
+                    let queryID = searchText.trimmingCharacters(in: .whitespaces)
+                    if !queryID.isEmpty {
+                        searchResults = storage.cachedShowsList.filter { $0.ss_id == queryID }
                         hasSearched = true
                     }
                 }
@@ -534,7 +535,7 @@ struct SSIDLookupAndGapView: View {
                     let lo = min(s, e)
                     let hi = max(s, e)
                     let existing = Set(storage.cachedShowsList.map(\.ss_id))
-                    missingSSIDs = (lo...hi).filter { !existing.contains($0) }
+                    missingSSIDs = (lo...hi).filter { !existing.contains(String($0)) }
                     checkedRange = true
                 }
             }
