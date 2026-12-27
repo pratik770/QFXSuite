@@ -260,13 +260,6 @@ struct QFXCinemaIntelligenceView: View {
                     } label: {
                         Label("Cinema & Branches", systemImage: "building.2.fill")
                     }
-                    
-                    NavigationLink {
-                        QFXGeoIntelligenceView()
-                            .navigationTitle("Geo Map")
-                    } label: {
-                        Label("Geospatial Map", systemImage: "map.fill")
-                    }
 
                     NavigationLink {
                         BIMarketIntelTab(movies: snapshot.movies)
