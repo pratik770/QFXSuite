@@ -357,11 +357,11 @@ struct QFXGeoIntelligenceView: View {
             guard let valid = resolved else { continue }
             var entry = buckets[key] ?? (name, subtitle, valid.coord, valid.isVerified, 0, 0, 0, 0, 0, 0)
             entry.gross += show.gross_npr
-            entry.sold += show.sold_seats
-            entry.cap += show.total_seats
+            entry.sold += show.sold
+            entry.cap += show.capacity
             entry.count += 1
             entry.online += show.online_sold
-            entry.bo += show.walkin_sold
+            entry.bo += show.boxoffice_sold
             buckets[key] = entry
         }
 
