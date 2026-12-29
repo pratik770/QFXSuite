@@ -104,15 +104,25 @@ struct QFXSuiteApp: App {
                 .presentationDetents([.medium])
             }
             .sheet(isPresented: $showSSIDModal) {
-                ScanBySSIDModalView(defaultDate: targetDate.count == 10 ? targetDate : QFXHelpers.todayString()) { ssids, skipCached in
-                    let fallback = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
-                    showScanProgress = true
-                    scraper.runSSIDScan(ssids: ssids, skipCached: skipCached, fallbackDate: fallback) { completedDate in
-                        if let navDate = completedDate, !navDate.isEmpty {
-                            targetDate = navDate
+                ScanBySSIDModalView(
+                    defaultDate: targetDate.count == 10 ? targetDate : QFXHelpers.todayString(),
+                    onStartScan: { ssids, skipCached in
+                        let fallback = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
+                        showScanProgress = true
+                        scraper.runSSIDScan(ssids: ssids, skipCached: skipCached, fallbackDate: fallback) { completedDate in
+                            if let navDate = completedDate, !navDate.isEmpty {
+                                targetDate = navDate
+                            }
                         }
+                    },
+                    onStartTillEndScan: { startSSID, maxEmpty, skipCached in
+                        startSSIDScanTillEnd(
+                            requestedStartSSID: startSSID,
+                            maxConsecutiveEmpty: maxEmpty,
+                            skipCached: skipCached
+                        )
                     }
-                }
+                )
                 .presentationDetents([.medium])
             }
             .sheet(isPresented: $showPortModal) {
@@ -194,31 +204,33 @@ struct QFXSuiteApp: App {
         }
     }
 
-    /// Call this from your "Scan Till End" button in `ScanBySSIDModalView` or `LauncherView`
-    func startSSIDScanTillEnd(requestedStartSSID: Int, skipCached: Bool = true) {
+    private func startSSIDScanTillEnd(
+        requestedStartSSID: Int,
+        maxConsecutiveEmpty: Int = QFXScraperEngine.defaultConsecutiveEmptyLimit,
+        skipCached: Bool = true
+    ) {
         let fallback = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
         showScanProgress = true
-        Task {
-            await scraper.runSSIDScanTillEnd(
-                requestedStartSSID: requestedStartSSID,
-                skipCached: skipCached,
-                fallbackDate: fallback,
-                onNotice: { message in
-                    appAlertMsg = message
-                },
-                onCheckpoint: { info in
-                    await withCheckedContinuation { continuation in
-                        self.checkpointInfo = info
-                        self.checkpointContinuation = continuation
-                        self.showCheckpointAlert = true
-                    }
-                },
-                onComplete: { lastDate in
-                    if let d = lastDate, !d.isEmpty {
-                        targetDate = d
-                    }
+        scraper.runSSIDScanTillEnd(
+            requestedStartSSID: requestedStartSSID,
+            maxConsecutiveEmpty: maxConsecutiveEmpty,
+            skipCached: skipCached,
+            fallbackDate: fallback,
+            onNotice: { message in
+                appAlertMsg = message
+            },
+            onCheckpoint: { info in
+                await withCheckedContinuation { continuation in
+                    self.checkpointInfo = info
+                    self.checkpointContinuation = continuation
+                    self.showCheckpointAlert = true
                 }
-            )
-        }
+            },
+            onComplete: { lastDate in
+                if let d = lastDate, !d.isEmpty {
+                    targetDate = d
+                }
+            }
+        )
     }
 }
