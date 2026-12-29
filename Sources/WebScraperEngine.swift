@@ -116,6 +116,24 @@ final class QFXWebSession: NSObject, ObservableObject, WKNavigationDelegate {
 
 @MainActor
 final class QFXScraperEngine: ObservableObject {
+    static let lowestValidSSID = 106_533
+    static let defaultConsecutiveEmptyLimit = 5
+    static let scanCheckpointInterval = 5_000
+
+    struct ScanCheckpointInfo {
+        let scannedCount: Int
+        let currentSSID: Int
+        let highestFoundSSID: Int
+        let foundCount: Int
+        let etaDescription: String
+    }
+
+    enum ScanCheckpointDecision {
+        case continueScan
+        case newStartPoint(Int)
+        case stop
+    }
+
     @Published var isScanning = false
     @Published var statusBanner = ""
     @Published var logs: [String] = []
@@ -414,15 +432,17 @@ final class QFXScraperEngine: ObservableObject {
         }
     }
 
-    // MARK: - Scan by SSID Till End (Auto-Stop After N Consecutive Empties)
+    // MARK: - Scan by SSID Till End (Clamp 106,533 • Stop on N Empties • 5,000 Checkpoint ETA)
     func runSSIDScanTillEnd(
-        startSSID: Int,
-        maxConsecutiveEmpty: Int = 25,
+        requestedStartSSID: Int,
+        maxConsecutiveEmpty: Int = QFXScraperEngine.defaultConsecutiveEmptyLimit,
         skipCached: Bool = true,
         fallbackDate: String,
-        onComplete: @escaping (String?) -> Void
+        onNotice: @escaping @MainActor (String) -> Void,
+        onCheckpoint: @escaping @MainActor (ScanCheckpointInfo) async -> ScanCheckpointDecision,
+        onComplete: @escaping @MainActor (String?) -> Void
     ) {
-        guard !isScanning, startSSID > 0 else { return }
+        guard !isScanning else { return }
         isScanning = true
         logs.removeAll()
         statusBanner = "⏳ SSID Till-End: Initializing QFX session..."
@@ -436,6 +456,14 @@ final class QFXScraperEngine: ObservableObject {
             }
 
             let storage = QFXStorage.shared
+            var cursor = requestedStartSSID
+            if cursor < Self.lowestValidSSID {
+                let msg = "Start point \(requestedStartSSID) is below lowest known SSID (\(Self.lowestValidSSID)). Shifted start point to \(Self.lowestValidSSID)."
+                cursor = Self.lowestValidSSID
+                appendLog("⚠️ [SSID-TILL-END] \(msg)")
+                onNotice(msg)
+            }
+
             await storage.refreshCache()
 
             var allExistingLayoutPaths = storage.allCachedSeatLayoutIDs()
@@ -450,43 +478,110 @@ final class QFXScraperEngine: ObservableObject {
 
             let stopThreshold = max(1, maxConsecutiveEmpty)
             let batchSize = QFXConfig.batchConcurrency
-            var cursor = startSSID
             var consecutiveEmpty = 0
+            var scannedCount = 0
             var newSavedCount = 0
             var updatedCachedCount = 0
             var skippedCachedCount = 0
             var emptyCount = 0
-            var lastValidSSID: Int? = nil
+            var highestValidSSID = 0
+            var nextCheckpoint = Self.scanCheckpointInterval
             var touchedDates = Set<String>()
             var stateCacheByDate: [String: [String: ShowRecord]] = [:]
 
-            appendLog("[SSID-TILL-END] Starting from SSID \(startSSID) | Auto-stop after \(stopThreshold) consecutive empty | skipCached=\(skipCached)")
+            func flushStateCaches() async {
+                guard !touchedDates.isEmpty else { return }
+                for d in touchedDates.sorted() {
+                    if let dayDict = stateCacheByDate[d] {
+                        let stateURL = storage.exportURL(category: "state", filename: "qfxb_state_\(d).json")
+                        try? storage.atomicWriteJSON(dayDict, to: stateURL)
+                        storage.regenerateDailyCSVs(targetDate: d, showsDict: dayDict)
+                    }
+                }
+                touchedDates.removeAll()
+                storage.invalidateLocalIndex()
+                await storage.refreshCache(force: true)
+            }
+
+            func formatETA(seconds: Int) -> String {
+                let mins = seconds / 60
+                let secs = seconds % 60
+                if mins >= 60 {
+                    return "\(mins / 60)h \(mins % 60)m"
+                }
+                return mins > 0 ? "\(mins)m \(secs)s" : "\(secs)s"
+            }
+
+            appendLog("[SSID-TILL-END] Starting from SSID \(cursor) | Auto-stop: \(stopThreshold) consecutive empty | skipCached=\(skipCached)")
 
             outerLoop: while !Task.isCancelled && consecutiveEmpty < stopThreshold {
+                // 5,000-SSID checkpoint prompt with ETA
+                if scannedCount >= nextCheckpoint {
+                    let elapsed = max(Date().timeIntervalSince(tStart), 0.1)
+                    let rate = Double(scannedCount) / elapsed
+                    let etaSeconds = Int((Double(Self.scanCheckpointInterval) / max(rate, 0.01)).rounded())
+                    let etaText = String(format: "%.2f SSID/s • ~%@ per 5,000 SSIDs", rate, formatETA(seconds: etaSeconds))
+
+                    await flushStateCaches()
+
+                    let info = ScanCheckpointInfo(
+                        scannedCount: scannedCount,
+                        currentSSID: cursor,
+                        highestFoundSSID: highestValidSSID,
+                        foundCount: newSavedCount + updatedCachedCount + skippedCachedCount,
+                        etaDescription: etaText
+                    )
+
+                    let decision = await onCheckpoint(info)
+                    switch decision {
+                    case .continueScan:
+                        nextCheckpoint += Self.scanCheckpointInterval
+                    case .newStartPoint(let newStart):
+                        let adjusted = max(newStart, Self.lowestValidSSID)
+                        if newStart < Self.lowestValidSSID {
+                            let msg = "New start point \(newStart) is below \(Self.lowestValidSSID). Shifted to \(adjusted)."
+                            appendLog("⚠️ [SSID-TILL-END] \(msg)")
+                            onNotice(msg)
+                        } else {
+                            appendLog("↪️ [SSID-TILL-END] Jumping to new start point: \(adjusted)")
+                        }
+                        cursor = adjusted
+                        consecutiveEmpty = 0
+                        nextCheckpoint = scannedCount + Self.scanCheckpointInterval
+                        continue
+                    case .stop:
+                        appendLog("🛑 [SSID-TILL-END] Stopped by user at SSID \(cursor). Highest valid: \(highestValidSSID)")
+                        break outerLoop
+                    }
+                }
+
                 var batchToFetch: [(Int, String, Bool)] = []
 
                 while batchToFetch.count < batchSize && !Task.isCancelled {
                     let idInt = cursor
                     cursor += 1
+                    scannedCount += 1
                     let sidKey = String(idInt)
                     let isAlreadyCached = (allExistingLayoutPaths[sidKey] != nil) || (cachedShowBySSID[sidKey]?.has_seat_snapshot == true)
 
                     if skipCached && isAlreadyCached {
                         skippedCachedCount += 1
                         consecutiveEmpty = 0
-                        lastValidSSID = idInt
+                        highestValidSSID = max(highestValidSSID, idInt)
                         if skippedCachedCount <= 50 {
                             appendLog("⏭️ [CACHED] SSID \(sidKey) skipped")
                         }
+                        if scannedCount >= nextCheckpoint { break }
                         continue
                     }
 
                     batchToFetch.append((idInt, sidKey, isAlreadyCached))
+                    if scannedCount >= nextCheckpoint { break }
                 }
 
                 if batchToFetch.isEmpty { continue }
 
-                statusBanner = "🎯 Till-End • SSID \(batchToFetch.first!.0)–\(batchToFetch.last!.0) | Empty streak: \(consecutiveEmpty)/\(stopThreshold) (\(newSavedCount) new)"
+                statusBanner = "🎯 Till-End • SSID \(batchToFetch.first!.0)–\(batchToFetch.last!.0) | Empty: \(consecutiveEmpty)/\(stopThreshold) (\(newSavedCount) new)"
 
                 let fetchedResults = await withTaskGroup(of: (Int, String, Bool, [String: Any]?, [String: Any]?).self) { group -> [(Int, String, Bool, [String: Any]?, [String: Any]?)] in
                     for (offset, item) in batchToFetch.enumerated() {
@@ -537,7 +632,7 @@ final class QFXScraperEngine: ObservableObject {
 
                     if applySeatPlan(layoutObj, to: &record) {
                         consecutiveEmpty = 0
-                        lastValidSSID = idInt
+                        highestValidSSID = max(highestValidSSID, idInt)
                         record = storage.normalizeShowRecord(record)
                         let showDate = record.date.isEmpty ? fallbackDate : record.date
                         record.date = showDate
@@ -578,26 +673,17 @@ final class QFXScraperEngine: ObservableObject {
                 }
             }
 
-            if !touchedDates.isEmpty {
-                statusBanner = "💾 Saving \(touchedDates.count) date(s) to state & CSVs..."
-                for d in touchedDates.sorted() {
-                    if let dayDict = stateCacheByDate[d] {
-                        let stateURL = storage.exportURL(category: "state", filename: "qfxb_state_\(d).json")
-                        try? storage.atomicWriteJSON(dayDict, to: stateURL)
-                        storage.regenerateDailyCSVs(targetDate: d, showsDict: dayDict)
-                    }
-                }
-                storage.invalidateLocalIndex()
-                await storage.refreshCache(force: true)
-            }
+            statusBanner = "💾 Saving scanned dates to state & CSVs..."
+            let lastSavedDates = Array(touchedDates).sorted(by: >)
+            await flushStateCaches()
 
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(tStart))
-            let endInfo = lastValidSSID.map { "Last valid SSID: \($0)" } ?? "No valid SSID found"
-            appendLog("🏁 [SSID-TILL-END] Done in \(elapsed)s! \(endInfo) • [NEW]: \(newSavedCount) • [CACHED SKIPPED]: \(skippedCachedCount) • [UPDATED]: \(updatedCachedCount) • Empty: \(emptyCount)")
+            let endInfo = highestValidSSID > 0 ? "Highest valid SSID: \(highestValidSSID)" : "No valid SSID found"
+            appendLog("🏁 [SSID-TILL-END] Done in \(elapsed)s! \(endInfo) • Scanned: \(scannedCount) • [NEW]: \(newSavedCount) • [CACHED SKIPPED]: \(skippedCachedCount) • [UPDATED]: \(updatedCachedCount) • Empty: \(emptyCount)")
 
             AudioServicesPlaySystemSound(1104)
-            let targetNavDate = touchedDates.sorted(by: >).first
-                ?? lastValidSSID.flatMap { cachedShowBySSID[String($0)]?.date }
+            let targetNavDate = lastSavedDates.first
+                ?? (highestValidSSID > 0 ? cachedShowBySSID[String(highestValidSSID)]?.date : nil)
             if let navDate = targetNavDate {
                 lastCompletedDate = navDate
             }
