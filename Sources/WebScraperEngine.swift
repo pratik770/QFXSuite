@@ -116,9 +116,9 @@ final class QFXWebSession: NSObject, ObservableObject, WKNavigationDelegate {
 
 @MainActor
 final class QFXScraperEngine: ObservableObject {
-    static let lowestValidSSID = 106_533
-    static let defaultConsecutiveEmptyLimit = 5
-    static let scanCheckpointInterval = 5_000
+    nonisolated static let lowestValidSSID = 106_533
+    nonisolated static let defaultConsecutiveEmptyLimit = 5
+    nonisolated static let scanCheckpointInterval = 5_000
 
     struct ScanCheckpointInfo {
         let scannedCount: Int
@@ -493,13 +493,13 @@ final class QFXScraperEngine: ObservableObject {
                 guard !touchedDates.isEmpty else { return }
                 for d in touchedDates.sorted() {
                     if let dayDict = stateCacheByDate[d] {
-                        let stateURL = storage.exportURL(category: "state", filename: "qfxb_state_\(d).json")
-                        try? storage.atomicWriteJSON(dayDict, to: stateURL)
-                        storage.regenerateDailyCSVs(targetDate: d, showsDict: dayDict)
+                        let stateURL = await storage.exportURL(category: "state", filename: "qfxb_state_\(d).json")
+                        try? await storage.atomicWriteJSON(dayDict, to: stateURL)
+                        await storage.regenerateDailyCSVs(targetDate: d, showsDict: dayDict)
                     }
                 }
                 touchedDates.removeAll()
-                storage.invalidateLocalIndex()
+                await storage.invalidateLocalIndex()
                 await storage.refreshCache(force: true)
             }
 
