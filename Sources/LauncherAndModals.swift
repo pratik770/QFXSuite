@@ -290,7 +290,7 @@ struct ToolsModalView: View {
                 VStack(spacing: 16) {
                     ActionCardButton(
                         title: "🎯 Scan by SSID",
-                        subtitle: "Fetch single ss_id or range (e.g. 206000-206400), skipping cached SSIDs",
+                        subtitle: "Single ID, range, or Till End (auto-stop after consecutive empties)",
                         color: Color(hex: "#D97706"),
                         action: {
                             onOpenSSIDScan()
@@ -828,31 +828,43 @@ struct PortArchiveModalView: View {
 struct ScanBySSIDModalView: View {
     let defaultDate: String
     let onStartScan: (_ ssids: [Int], _ skipCached: Bool) -> Void
+    var onStartTillEndScan: ((_ startSSID: Int, _ maxConsecutiveEmpty: Int, _ skipCached: Bool) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage("qfx_last_ssid_input") private var ssidInput: String = ""
     @AppStorage("qfx_ssid_skip_cached") private var skipCached: Bool = true
+    @AppStorage("qfx_ssid_till_end_mode") private var isTillEndMode: Bool = false
+    @AppStorage("qfx_ssid_stop_empty_count") private var maxConsecutiveEmpty: Int = QFXScraperEngine.defaultConsecutiveEmptyLimit
     @FocusState private var isInputFocused: Bool
 
     var body: some View {
         let parsedIDs = QFXScraperEngine.parseSSIDInput(ssidInput)
+        let startSSIDInt = Int(ssidInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? parsedIDs.first ?? 0
 
         NavigationStack {
             VStack(alignment: .leading, spacing: 14) {
+                Picker("Scan Mode", selection: $isTillEndMode) {
+                    Text("Range / List").tag(false)
+                    Text("Till End (Auto-Stop)").tag(true)
+                }
+                .pickerStyle(.segmented)
+
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Enter Show Schedule ID (ss_id) or Range")
+                    Text(isTillEndMode ? "Enter Starting Show Schedule ID (ss_id)" : "Enter Show Schedule ID (ss_id) or Range")
                         .font(.system(size: 13.5, weight: .bold))
                         .foregroundColor(.white)
 
-                    Text("Supports a single ID (e.g. 206400), an ascending or descending range (e.g. 206000-206400 or 206400-206000), or comma-separated values.")
+                    Text(isTillEndMode
+                         ? "Scans upward from the Start SSID (clamped to \(QFXScraperEngine.lowestValidSSID)) until it hits consecutive empty SSIDs. Prompts with ETA every 5,000 SSIDs."
+                         : "Supports a single ID (e.g. 206400), an ascending or descending range (e.g. 206000-206400 or 206400-206000), or comma-separated values.")
                         .font(.system(size: 11.5))
                         .foregroundColor(Color(hex: "#9CA3AF"))
 
                     HStack(spacing: 8) {
-                        TextField("e.g. 206000-206400", text: $ssidInput)
+                        TextField(isTillEndMode ? "e.g. 106533" : "e.g. 206000-206400", text: $ssidInput)
                             .font(.system(size: 15, weight: .bold, design: .monospaced))
                             .foregroundColor(.white)
-                            .keyboardType(.numbersAndPunctuation)
+                            .keyboardType(isTillEndMode ? .numberPad : .numbersAndPunctuation)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                             .focused($isInputFocused)
@@ -873,7 +885,21 @@ struct ScanBySSIDModalView: View {
                     .cornerRadius(9)
 
                     if !ssidInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        if parsedIDs.isEmpty {
+                        if isTillEndMode {
+                            if startSSIDInt <= 0 {
+                                Text("⚠️ Enter a valid positive Start SSID number.")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(Color(hex: "#F87171"))
+                            } else if startSSIDInt < QFXScraperEngine.lowestValidSSID {
+                                Text("ℹ️ Below \(QFXScraperEngine.lowestValidSSID) — will shift start to \(QFXScraperEngine.lowestValidSSID) and stop after \(maxConsecutiveEmpty) consecutive empties")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(Color(hex: "#FBBF24"))
+                            } else {
+                                Text("✓ Will scan from \(startSSIDInt) upward until \(maxConsecutiveEmpty) consecutive empties")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(Color(hex: "#34D399"))
+                            }
+                        } else if parsedIDs.isEmpty {
                             Text("⚠️ Invalid format. Use numbers or ranges like 206000-206100.")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundColor(Color(hex: "#F87171"))
@@ -892,6 +918,22 @@ struct ScanBySSIDModalView: View {
                 .background(Color(hex: "#131926"))
                 .cornerRadius(12)
 
+                if isTillEndMode {
+                    Stepper(value: $maxConsecutiveEmpty, in: 1...100, step: 1) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Auto-stop threshold: \(maxConsecutiveEmpty) empties")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundColor(.white)
+                            Text("Stops scanning after \(maxConsecutiveEmpty) empty/missing SSIDs in a row")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(hex: "#9CA3AF"))
+                        }
+                    }
+                    .padding(12)
+                    .background(Color(hex: "#131926"))
+                    .cornerRadius(12)
+                }
+
                 Toggle(isOn: $skipCached) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Skip already-cached SSIDs")
@@ -908,20 +950,28 @@ struct ScanBySSIDModalView: View {
                 .cornerRadius(12)
 
                 Button {
-                    guard !parsedIDs.isEmpty else { return }
                     isInputFocused = false
-                    dismiss()
-                    onStartScan(parsedIDs, skipCached)
+                    if isTillEndMode {
+                        guard startSSIDInt > 0 else { return }
+                        dismiss()
+                        onStartTillEndScan?(startSSIDInt, maxConsecutiveEmpty, skipCached)
+                    } else {
+                        guard !parsedIDs.isEmpty else { return }
+                        dismiss()
+                        onStartScan(parsedIDs, skipCached)
+                    }
                 } label: {
-                    Text(parsedIDs.count > 1 ? "🎯 Start Range Scan (\(QFXHelpers.fmtNp(parsedIDs.count)) SSIDs)" : "🎯 Start SSID Scan")
+                    Text(isTillEndMode
+                         ? "🎯 Start Till-End Scan from \(startSSIDInt > 0 ? String(max(startSSIDInt, QFXScraperEngine.lowestValidSSID)) : "...")"
+                         : (parsedIDs.count > 1 ? "🎯 Start Range Scan (\(QFXHelpers.fmtNp(parsedIDs.count)) SSIDs)" : "🎯 Start SSID Scan"))
                         .font(.system(size: 15, weight: .bold))
                         .foregroundColor(.white)
                         .frame(maxWidth: .infinity)
                         .frame(height: 48)
-                        .background(parsedIDs.isEmpty ? Color(hex: "#374151") : Color(hex: "#D97706"))
+                        .background((isTillEndMode ? startSSIDInt <= 0 : parsedIDs.isEmpty) ? Color(hex: "#374151") : Color(hex: "#D97706"))
                         .cornerRadius(11)
                 }
-                .disabled(parsedIDs.isEmpty)
+                .disabled(isTillEndMode ? startSSIDInt <= 0 : parsedIDs.isEmpty)
 
                 Spacer()
             }
