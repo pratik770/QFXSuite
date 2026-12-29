@@ -27,6 +27,13 @@ struct QFXSuiteApp: App {
     @State private var showDriveSheet = false
     @State private var appAlertMsg: String?
 
+    // Scan Till End checkpoint & new start point alerts
+    @State private var showCheckpointAlert = false
+    @State private var checkpointInfo: QFXScraperEngine.ScanCheckpointInfo?
+    @State private var checkpointContinuation: CheckedContinuation<QFXScraperEngine.ScanCheckpointDecision, Never>?
+    @State private var showNewStartPrompt = false
+    @State private var customNewStartText = ""
+
     var body: some Scene {
         WindowGroup {
             NavigationStack(path: $navPath) {
@@ -122,6 +129,43 @@ struct QFXSuiteApp: App {
             } message: {
                 Text(appAlertMsg ?? "")
             }
+            .alert("5,000+ SSIDs Scanned", isPresented: $showCheckpointAlert, presenting: checkpointInfo) { _ in
+                Button("Continue Scan") {
+                    checkpointContinuation?.resume(returning: .continueScan)
+                    checkpointContinuation = nil
+                }
+                Button("New Start Point") {
+                    customNewStartText = ""
+                    showNewStartPrompt = true
+                }
+                Button("Stop & Save", role: .destructive) {
+                    checkpointContinuation?.resume(returning: .stop)
+                    checkpointContinuation = nil
+                }
+            } message: { info in
+                Text("""
+                Scanned: \(info.scannedCount) SSIDs
+                Current SSID: \(info.currentSSID)
+                Highest Found: \(info.highestFoundSSID)
+                Found Shows: \(info.foundCount)
+                ETA: \(info.etaDescription)
+
+                Do you want to continue scanning or enter a new start point?
+                """)
+            }
+            .alert("Enter New Start SSID", isPresented: $showNewStartPrompt) {
+                TextField("SSID (min 106533)", text: $customNewStartText)
+                    .keyboardType(.numberPad)
+                Button("Jump & Continue") {
+                    let parsed = Int(customNewStartText.trimmingCharacters(in: .whitespaces)) ?? QFXScraperEngine.lowestValidSSID
+                    checkpointContinuation?.resume(returning: .newStartPoint(parsed))
+                    checkpointContinuation = nil
+                }
+                Button("Cancel", role: .cancel) {
+                    checkpointContinuation?.resume(returning: .continueScan)
+                    checkpointContinuation = nil
+                }
+            }
             .task {
                 storage.ensureBaseFoldersExist()
                 await storage.refreshCache()
@@ -147,6 +191,34 @@ struct QFXSuiteApp: App {
             if let lastDate = completedDates.last {
                 targetDate = lastDate
             }
+        }
+    }
+
+    /// Call this from your "Scan Till End" button in `ScanBySSIDModalView` or `LauncherView`
+    func startSSIDScanTillEnd(requestedStartSSID: Int, skipCached: Bool = true) {
+        let fallback = targetDate.count == 10 ? targetDate : QFXHelpers.todayString()
+        showScanProgress = true
+        Task {
+            await scraper.runSSIDScanTillEnd(
+                requestedStartSSID: requestedStartSSID,
+                skipCached: skipCached,
+                fallbackDate: fallback,
+                onNotice: { message in
+                    appAlertMsg = message
+                },
+                onCheckpoint: { info in
+                    await withCheckedContinuation { continuation in
+                        self.checkpointInfo = info
+                        self.checkpointContinuation = continuation
+                        self.showCheckpointAlert = true
+                    }
+                },
+                onComplete: { lastDate in
+                    if let d = lastDate, !d.isEmpty {
+                        targetDate = d
+                    }
+                }
+            )
         }
     }
 }
