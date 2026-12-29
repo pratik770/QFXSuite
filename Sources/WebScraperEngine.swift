@@ -219,6 +219,7 @@ final class QFXScraperEngine: ObservableObject {
         return (rawRecords, cinemaLookup)
     }
 
+    // MARK: - Scan by SSID (Fixed List / Range)
     func runSSIDScan(
         ssids: [Int],
         skipCached: Bool = true,
@@ -406,6 +407,197 @@ final class QFXScraperEngine: ObservableObject {
             AudioServicesPlaySystemSound(1104)
             let targetNavDate = touchedDates.sorted(by: >).first
                 ?? ssids.reversed().compactMap { cachedShowBySSID[String($0)]?.date }.first
+            if let navDate = targetNavDate {
+                lastCompletedDate = navDate
+            }
+            onComplete(targetNavDate)
+        }
+    }
+
+    // MARK: - Scan by SSID Till End (Auto-Stop After N Consecutive Empties)
+    func runSSIDScanTillEnd(
+        startSSID: Int,
+        maxConsecutiveEmpty: Int = 25,
+        skipCached: Bool = true,
+        fallbackDate: String,
+        onComplete: @escaping (String?) -> Void
+    ) {
+        guard !isScanning, startSSID > 0 else { return }
+        isScanning = true
+        logs.removeAll()
+        statusBanner = "⏳ SSID Till-End: Initializing QFX session..."
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        scanTask = Task {
+            let tStart = Date()
+            defer {
+                UIApplication.shared.isIdleTimerDisabled = false
+                isScanning = false
+            }
+
+            let storage = QFXStorage.shared
+            await storage.refreshCache()
+
+            var allExistingLayoutPaths = storage.allCachedSeatLayoutIDs()
+            var cachedShowBySSID: [String: ShowRecord] = [:]
+            for rec in storage.cachedShowsList {
+                cachedShowBySSID[rec.ss_id] = rec
+            }
+
+            await webSession.ensureSessionReady()
+            let token = await webSession.extractToken()
+            let (_, cinemaLookup) = await fetchAndSyncCinemaDirectory(token: token)
+
+            let stopThreshold = max(1, maxConsecutiveEmpty)
+            let batchSize = QFXConfig.batchConcurrency
+            var cursor = startSSID
+            var consecutiveEmpty = 0
+            var newSavedCount = 0
+            var updatedCachedCount = 0
+            var skippedCachedCount = 0
+            var emptyCount = 0
+            var lastValidSSID: Int? = nil
+            var touchedDates = Set<String>()
+            var stateCacheByDate: [String: [String: ShowRecord]] = [:]
+
+            appendLog("[SSID-TILL-END] Starting from SSID \(startSSID) | Auto-stop after \(stopThreshold) consecutive empty | skipCached=\(skipCached)")
+
+            outerLoop: while !Task.isCancelled && consecutiveEmpty < stopThreshold {
+                var batchToFetch: [(Int, String, Bool)] = []
+
+                while batchToFetch.count < batchSize && !Task.isCancelled {
+                    let idInt = cursor
+                    cursor += 1
+                    let sidKey = String(idInt)
+                    let isAlreadyCached = (allExistingLayoutPaths[sidKey] != nil) || (cachedShowBySSID[sidKey]?.has_seat_snapshot == true)
+
+                    if skipCached && isAlreadyCached {
+                        skippedCachedCount += 1
+                        consecutiveEmpty = 0
+                        lastValidSSID = idInt
+                        if skippedCachedCount <= 50 {
+                            appendLog("⏭️ [CACHED] SSID \(sidKey) skipped")
+                        }
+                        continue
+                    }
+
+                    batchToFetch.append((idInt, sidKey, isAlreadyCached))
+                }
+
+                if batchToFetch.isEmpty { continue }
+
+                statusBanner = "🎯 Till-End • SSID \(batchToFetch.first!.0)–\(batchToFetch.last!.0) | Empty streak: \(consecutiveEmpty)/\(stopThreshold) (\(newSavedCount) new)"
+
+                let fetchedResults = await withTaskGroup(of: (Int, String, Bool, [String: Any]?, [String: Any]?).self) { group -> [(Int, String, Bool, [String: Any]?, [String: Any]?)] in
+                    for (offset, item) in batchToFetch.enumerated() {
+                        let (idInt, sidKey, wasCached) = item
+                        group.addTask {
+                            try? await Task.sleep(nanoseconds: UInt64(offset) * 120_000_000)
+                            let layoutURL = "\(QFXConfig.seatLayoutURL)/\(sidKey)"
+                            let detailsURL = "\(QFXConfig.scheduleDetailsURL)/\(sidKey)"
+                            async let layoutTask = try? self.webSession.fetchJSON(url: layoutURL, token: token)
+                            async let detailsTask = try? self.webSession.fetchJSON(url: detailsURL, token: token)
+                            let (layoutPayload, detailsPayload) = await (layoutTask, detailsTask)
+                            return (idInt, sidKey, wasCached, layoutPayload, detailsPayload)
+                        }
+                    }
+
+                    var out: [(Int, String, Bool, [String: Any]?, [String: Any]?)] = []
+                    for await res in group {
+                        out.append(res)
+                    }
+                    return out.sorted { $0.0 < $1.0 }
+                }
+
+                for (idInt, sidKey, wasCached, rawLayout, rawDetails) in fetchedResults {
+                    guard let layoutObj = unwrapPayload(rawLayout),
+                          let records = layoutObj["Records"] as? [[String: Any]],
+                          !records.isEmpty else {
+                        emptyCount += 1
+                        consecutiveEmpty += 1
+                        appendLog("⚪ [EMPTY \(consecutiveEmpty)/\(stopThreshold)] SSID \(sidKey): No seat records")
+                        if consecutiveEmpty >= stopThreshold {
+                            break outerLoop
+                        }
+                        continue
+                    }
+
+                    let detailsObj = unwrapPayload(rawDetails)
+                    let prev = cachedShowBySSID[sidKey]
+
+                    var record = buildShowRecordFromSSID(
+                        ssId: sidKey,
+                        layoutPayload: layoutObj,
+                        detailsPayload: detailsObj,
+                        existingRecord: prev,
+                        wasCached: wasCached,
+                        cinemaLookup: cinemaLookup,
+                        fallbackDate: fallbackDate
+                    )
+
+                    if applySeatPlan(layoutObj, to: &record) {
+                        consecutiveEmpty = 0
+                        lastValidSSID = idInt
+                        record = storage.normalizeShowRecord(record)
+                        let showDate = record.date.isEmpty ? fallbackDate : record.date
+                        record.date = showDate
+                        touchedDates.insert(showDate)
+
+                        if wasCached {
+                            updatedCachedCount += 1
+                        } else {
+                            newSavedCount += 1
+                        }
+
+                        if let snap = record.transient_snapshot, !snap.isEmpty {
+                            let targetFile = storage.seatLayoutURL(for: record)
+                            if let old = allExistingLayoutPaths[sidKey], old.path != targetFile.path {
+                                try? FileManager.default.removeItem(at: old)
+                            }
+                            let filePayload = storage.buildDeduplicatedSeatLayoutFile(for: record, snapshot: snap)
+                            try? storage.atomicWriteJSON(filePayload, to: targetFile)
+                            allExistingLayoutPaths[sidKey] = targetFile
+                        }
+
+                        if stateCacheByDate[showDate] == nil {
+                            stateCacheByDate[showDate] = storage.loadDailyState(date: showDate)
+                        }
+                        stateCacheByDate[showDate]?[sidKey] = record
+                        cachedShowBySSID[sidKey] = record
+
+                        let statusTag = wasCached ? "♻️ [CACHED • UPDATED]" : "🆕 [NEW]"
+                        appendLog("\(statusTag) SSID \(sidKey) • [\(showDate)] \(record.cinema) • \(record.hall) • \(record.show_time) — \(record.movie) (\(record.sold)/\(record.capacity), NPR \(QFXHelpers.fmtNp(record.gross_npr)))")
+                    } else {
+                        emptyCount += 1
+                        consecutiveEmpty += 1
+                        appendLog("⚪ [EMPTY \(consecutiveEmpty)/\(stopThreshold)] SSID \(sidKey): No valid seats")
+                        if consecutiveEmpty >= stopThreshold {
+                            break outerLoop
+                        }
+                    }
+                }
+            }
+
+            if !touchedDates.isEmpty {
+                statusBanner = "💾 Saving \(touchedDates.count) date(s) to state & CSVs..."
+                for d in touchedDates.sorted() {
+                    if let dayDict = stateCacheByDate[d] {
+                        let stateURL = storage.exportURL(category: "state", filename: "qfxb_state_\(d).json")
+                        try? storage.atomicWriteJSON(dayDict, to: stateURL)
+                        storage.regenerateDailyCSVs(targetDate: d, showsDict: dayDict)
+                    }
+                }
+                storage.invalidateLocalIndex()
+                await storage.refreshCache(force: true)
+            }
+
+            let elapsed = String(format: "%.1f", Date().timeIntervalSince(tStart))
+            let endInfo = lastValidSSID.map { "Last valid SSID: \($0)" } ?? "No valid SSID found"
+            appendLog("🏁 [SSID-TILL-END] Done in \(elapsed)s! \(endInfo) • [NEW]: \(newSavedCount) • [CACHED SKIPPED]: \(skippedCachedCount) • [UPDATED]: \(updatedCachedCount) • Empty: \(emptyCount)")
+
+            AudioServicesPlaySystemSound(1104)
+            let targetNavDate = touchedDates.sorted(by: >).first
+                ?? lastValidSSID.flatMap { cachedShowBySSID[String($0)]?.date }
             if let navDate = targetNavDate {
                 lastCompletedDate = navDate
             }
@@ -911,7 +1103,6 @@ final class QFXScraperEngine: ObservableObject {
         info.cinema = resolved.cinema
         info.city = resolved.city
 
-        // Always sync totals & channel breakdowns directly from the live seat-layout snapshot
         info.capacity = realSeats.count
         info.sold = soldSeats
         info.gross_npr = (grossNPR * 100).rounded() / 100
