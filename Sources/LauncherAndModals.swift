@@ -183,8 +183,8 @@ struct LauncherView: View {
 
                     ActionCardButton(
                         title: "🛠️ Tools",
-                        trailingBadge: "5 utilities",
-                        subtitle: "Scan by SSID, SSID Lookup & Gaps, Port Archive, Rebuild SQLite & Repair Gross",
+                        trailingBadge: "6 utilities",
+                        subtitle: "Scan by SSID, SSID Lookup, Port Archive, Backup ZIP, Rebuild SQLite & Repair Gross",
                         color: Color(hex: "#334155"),
                         action: {
                             isDateFieldFocused = false
@@ -271,7 +271,7 @@ struct LauncherView: View {
     }
 }
 
-// MARK: - Tools Modal (Scan by SSID, SSID Lookup & Gaps, Port Archive, Rebuild Index, Repair NPR 0 Gross)
+// MARK: - Tools Modal (Scan by SSID, SSID Lookup & Gaps, Port Archive, Backup to ZIP, Rebuild Index, Repair NPR 0 Gross)
 struct ToolsModalView: View {
     let effectiveShowCount: Int
     let onOpenSSIDScan: () -> Void
@@ -283,6 +283,11 @@ struct ToolsModalView: View {
     @State private var showRebuildConfirm = false
     @State private var isRebuildingIndex = false
     @State private var rebuildStatusBanner: String? = nil
+
+    @State private var isCreatingBackupZIP = false
+    @State private var backupStatusBanner: String? = nil
+    @State private var backupZipURL: URL? = nil
+    @State private var showBackupShareSheet = false
 
     var body: some View {
         NavigationStack {
@@ -316,6 +321,17 @@ struct ToolsModalView: View {
                     )
 
                     ActionCardButton(
+                        title: isCreatingBackupZIP ? "⏳ Creating Backup ZIP..." : "🗜️ Backup Data to ZIP",
+                        subtitle: backupStatusBanner ?? "Compresses the entire local Documents folder into one .zip to save to Files",
+                        color: isCreatingBackupZIP ? Color(hex: "#374151") : Color(hex: "#0D9488"),
+                        action: {
+                            guard !isCreatingBackupZIP else { return }
+                            startBackupToZIP()
+                        }
+                    )
+                    .disabled(isCreatingBackupZIP)
+
+                    ActionCardButton(
                         title: isRebuildingIndex ? "⏳ Rebuilding SQLite Index..." : "🔄 Rebuild SQLite Index",
                         trailingBadge: "\(QFXHelpers.fmtNp(effectiveShowCount)) rows",
                         subtitle: rebuildStatusBanner ?? "Re-indexes all state/*.json files on disk into qfx_index.sqlite",
@@ -347,12 +363,17 @@ struct ToolsModalView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
-                        .disabled(isRebuildingIndex)
+                        .disabled(isRebuildingIndex || isCreatingBackupZIP)
                 }
             }
             .sheet(isPresented: $showSSIDLookup) {
                 SSIDLookupAndGapView()
                     .preferredColorScheme(.dark)
+            }
+            .sheet(isPresented: $showBackupShareSheet) {
+                if let url = backupZipURL {
+                    ZipShareSheet(url: url)
+                }
             }
             .alert("Rebuild SQLite Index?", isPresented: $showRebuildConfirm) {
                 Button("Cancel", role: .cancel) {}
@@ -377,6 +398,63 @@ struct ToolsModalView: View {
             }
         }
     }
+
+    private func startBackupToZIP() {
+        isCreatingBackupZIP = true
+        backupStatusBanner = "Compressing Documents folder..."
+
+        Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            guard let docsURL = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
+                await MainActor.run {
+                    isCreatingBackupZIP = false
+                    backupStatusBanner = "⚠️ Could not locate Documents folder."
+                }
+                return
+            }
+
+            let df = DateFormatter()
+            df.dateFormat = "yyyy-MM-dd_HHmm"
+            let zipName = "QFXSuite_Backup_\(df.string(from: Date())).zip"
+            let destURL = fm.temporaryDirectory.appendingPathComponent(zipName)
+            try? fm.removeItem(at: destURL)
+
+            var coordError: NSError?
+            var copyError: Error?
+
+            let coordinator = NSFileCoordinator()
+            coordinator.coordinate(readingItemAt: docsURL, options: .forUploading, error: &coordError) { tempZipURL in
+                do {
+                    try fm.copyItem(at: tempZipURL, to: destURL)
+                } catch {
+                    copyError = error
+                }
+            }
+
+            await MainActor.run {
+                isCreatingBackupZIP = false
+                if let err = coordError ?? copyError {
+                    backupStatusBanner = "⚠️ ZIP failed: \(err.localizedDescription)"
+                    return
+                }
+                let sizeBytes = (try? fm.attributesOfItem(atPath: destURL.path)[.size] as? Int64) ?? 0
+                let sizeMB = String(format: "%.1f MB", Double(sizeBytes) / (1024.0 * 1024.0))
+                backupStatusBanner = "✅ Ready: \(zipName) (\(sizeMB))"
+                backupZipURL = destURL
+                showBackupShareSheet = true
+            }
+        }
+    }
+}
+
+private struct ZipShareSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 // MARK: - SSID Lookup & Missing Range Checker (with Copy Support)
